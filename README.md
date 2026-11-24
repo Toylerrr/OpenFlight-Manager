@@ -16,37 +16,6 @@ It installs, launches and monitors the OpenFlight launch monitor through OpenFli
 | **Settings** | OPS243 serial port (with scan), trigger mode, IWR6843, Bluetooth LE, and **every OpenFlight CLI flag**, grouped by subsystem |
 | **Logs** | Live app output with error parsing — failures pop up as on-screen alerts you have to dismiss |
 
-## Install
-
-### Option A — prebuilt binary with the desktop launcher
-
-1. Download **`openflight-manager.desktop`** from your file server's listing of this project and put it on your desktop
-3. Tap it once — it downloads the app into `~/.openflight`, marks it executable and starts it
-4. Every later launch just runs it
-
-### Option B — from source
-
-```bash
-cd ~/Desktop/Openflight-Manager
-python -m venv .venv
-.venv/bin/activate
-pip install -r requirements.txt
-python app.py
-```
-
-### Option C — build your own binary
-
-A GitHub Actions workflow (`.github/workflows/build-rpi.yml`) builds the **arm64 binary** on every `v*` tag push or manual run, using the free public ARM runner. Attach the release asset to the file server or download it from the run's artifacts. You can also build on the Pi directly:
-
-```bash
-pip install -r requirements.txt pyinstaller
-python -m PyInstaller --onefile --name openflight-manager \
-  --collect-all webview --collect-all serial --collect-all segno \
-  --collect-all nicegui \
-  --add-data "$(python -c 'import nicegui, os; print(os.path.dirname(nicegui.__file__) + os.pathsep + "nicegui")')" \
-  app.py
-```
-
 ## How running works
 
 **START** launches `scripts/start-kiosk.sh` from the OpenFlight install via `bash`. The script prepares dependencies with `uv`, starts `openflight-server`, and manages the kiosk browser. **OpenFlight stops itself** (from its own UI, or systemd on the Pi) — the manager never kills it; the Dashboard status follows the process and the Logs tab streams its output.
