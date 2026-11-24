@@ -1,6 +1,6 @@
 # OpenFlight Control Center
 
-A kiosk-style management interface for [OpenFlight](https://github.com/open-flight/openflight) simulations, built for the Raspberry Pi.
+A kiosk-style management interface for [OpenFlight](https://github.com/open-flight/openflight) Launch Monitor, built for the Raspberry Pi.
 
 ![OpenFlight Control Center](photos/Screenshot%202026-11-23%20085824.png)
 
