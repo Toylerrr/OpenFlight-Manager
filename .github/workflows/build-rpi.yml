@@ -1,0 +1,82 @@
+# Builds the PyInstaller binary for Raspberry Pi (linux/arm64).
+#
+# - Public repos: GitHub-hosted Arm runners are free.
+# - Why ubuntu-22.04-arm: the runner's glibc (2.35) is the
+#   maximum that is safe for Raspberry Pi OS Bookworm (2.36 is
+#   fine; newer runners build against newer glibc and the binary
+#   then refuses to start on Bookworm).
+# - Trigger on a vX.Y.Z tag to also publish the binary as a
+#   GitHub release, or run manually via workflow_dispatch.
+# - The desktop launcher pulls the binary from wherever
+#   openflight-manager.desktop points ([file server] today); either
+#   attach the release asset there or copy dist/ output to the
+#   file server after the run.
+
+name: Build RPi binary
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-arm64:
+    name: Build (linux/arm64)
+    runs-on: ubuntu-22.04-arm
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build binary
+        run: |
+          python -m PyInstaller \
+            --onefile \
+            --name openflight-manager \
+            --clean \
+            --noconfirm \
+            --collect-all webview \
+            --collect-all serial \
+            --collect-all segno \
+            --collect-all nicegui \
+            --add-data "$(python -c 'import nicegui, os; print(os.path.dirname(nicegui.__file__) + os.pathsep + "nicegui")')" \
+            app.py
+
+      - name: Smoke test
+        # Tolerant: the headless runner has no display, so the
+        # native window cannot open here. A successful build is
+        # proven when the bundle unpacks, starts and logs its
+        # build stamp before any window step.
+        run: |
+          set -o pipefail
+          output="$(timeout 30 ./dist/openflight-manager 2>&1 || true)"
+          echo "$output"
+          echo "$output" | grep -q "Control Center build"
+
+      - name: Package
+        run: |
+          tar -C dist -czf openflight-manager-linux-arm64.tar.gz openflight-manager
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openflight-manager-linux-arm64
+          path: openflight-manager-linux-arm64.tar.gz
+          retention-days: 14
+
+      - name: Attach to release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: openflight-manager-linux-arm64.tar.gz
