@@ -1,178 +1,105 @@
 # OpenFlight Control Center
 
-A kiosk-style management interface for [OpenFlight](https://github.com/open-flight/openflight) simulations.
+A kiosk-style management interface for [OpenFlight](https://github.com/open-flight/openflight) simulations, built for the Raspberry Pi.
 
-## Features
+![OpenFlight Control Center](photos/Screenshot%202026-11-23%20085824.png)
 
-- **Dashboard**: Launch the OpenFlight kiosk and monitor its status
-- **Install**: One-click installation and updating of OpenFlight from GitHub
-- **Hardware**: Read-only checks — OPS243 firmware and rolling-buffer mode,
-  Geekworm UPS battery state, and the OV9281/OV9282 camera driver
-- **Settings**: Configure hardware (OPS243, IWR6843), trigger modes, additional arguments, and the full OpenFlight CLI flag set
-- **Logs**: Real-time view of application output
-- **Theme**: Light/dark switch in the header, persisted in the same
-  `openflight.theme` key the OpenFlight kiosk UI uses
+It installs, launches and monitors the OpenFlight launch monitor through OpenFlight's own `start-kiosk.sh` wrapper — with a touch-friendly "instrument panel" theme matched to the OpenFlight web UI. Everything runs on-device; a phone is only needed if you want to transfer settings wirelessly.
 
-## Prerequisites
+## The five tabs
 
-- Python 3.9+
-- Git
+| Tab | What it does |
+| --- | --- |
+| **Dashboard** | One big START button, the exact configuration the next launch will use, and the installed branch/commit |
+| **Install** | Clone and update OpenFlight from GitHub (fast-forward only), plus dependency setup and full interactive hardware setup |
+| **Hardware** | Read-only checks: OPS243 firmware and rolling-buffer mode, Geekworm UPS battery state, OV9281 camera driver |
+| **Settings** | OPS243 serial port (with scan), trigger mode, IWR6843, Bluetooth LE, and **every OpenFlight CLI flag**, grouped by subsystem |
+| **Logs** | Live app output with error parsing — failures pop up as on-screen alerts you have to dismiss |
 
-## Installation
+## Install
 
-1. Clone this repository to your desired location:
-   ```bash
-   cd C:\Users\Tyler\Desktop\OpenFlight Manager
-   ```
+### Option A — prebuilt binary with the desktop launcher
 
-2. Create and activate a virtual environment:
-   ```bash
-   python -m venv .venv
-   .venv\Scripts\activate
-   ```
+1. Open the file browser for this project (`[file server]/files/Openflight-Manager`)
+2. Download **`openflight-manager.desktop`** from the page header and put it on your desktop
+3. Tap it once — it downloads the app into `~/.openflight`, marks it executable and starts it
+4. Every later launch just runs it
 
-3. Install dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
+### Option B — from source
 
-4. Run the application:
-   ```bash
-   python app.py
-   ```
-
-The application will start in native desktop mode with a window.
-
-## Usage
-
-### Starting OpenFlight
-
-1. Go to the **Dashboard** tab
-2. Click **START** button
-3. Wait for "OpenFlight started" message in logs
-4. The kiosk launches on http://127.0.0.1:8080 (or your configured port)
-
-START runs `scripts/start-kiosk.sh` from the OpenFlight install via
-`bash`. The script prepares dependencies with `uv`, starts the OpenFlight
-server, and manages the kiosk browser.
-
-### Stopping OpenFlight
-
-The manager does not stop OpenFlight — OpenFlight manages its own
-shutdown (from its own UI; on the Pi, the systemd service also stops
-it on shutdown or `sudo systemctl stop openflight`). The Dashboard
-status light follows the process: when OpenFlight exits, the manager
-shows **STOPPED** again.
-
-### Installing OpenFlight
-
-1. Go to **Install** tab
-2. Configure Git branch if desired (default: main)
-3. Click **INSTALL** to clone OpenFlight repository
-4. Click **RUN SETUP (DEPS)** — it runs
-   `scripts/setup/setup.sh --deps-only`, which installs all Python
-   (uv/pip), Node, and UI-build dependencies without any prompts
-5. For the one-time hardware walkthrough (OPS243 flash config, K-LD7
-   rules, battery, BLE, systemd auto-start), click
-   **FULL SETUP (INTERACTIVE)** — it opens `scripts/setup/setup.sh` in
-   its own terminal window with the OPS243 port prefilled. Answer the
-   prompts there; `sudo` may ask for a password.
-6. After installation, you can Start from Dashboard
-
-### Updating OpenFlight
-
-From **Install** tab:
-- **UPDATE** pulls latest changes from GitHub
-- Settings are automatically backed up before updating
-- Local source modifications will NOT be overwritten (uses `git pull --ff-only`)
-
-## Configuration
-
-### Settings Tab Options
-
-#### OPS243 Radar
-- **Serial port**: Leave blank for auto-detection, or specify port like `COM3`
-- **Trigger mode**: `sound` (default), `speed`, or `hardware`
-
-#### IWR6843 Angle Radar
-- Enable/disable IWR6843 support
-- Various technical parameters available via command-line arguments
-
-#### Bluetooth
-- **Advertise shots over Bluetooth LE**: broadcast completed shots to the
-  OpenFlight mobile app. Launching through `start-kiosk.sh` also installs the
-  `ble` dependency extra automatically when this is enabled.
-
-#### Server Settings
-- **Control Center port**: Default **8081** — OpenFlight's kiosk UI owns
-  8080 by default, so the manager sits alongside it. (Applies after a
-  restart.)
-- **Mock mode**: Run without radar hardware for testing
-
-#### Additional Arguments
-Example: `--debug --radar-log`
-
-### Advanced Flags (OpenFlight CLI)
-
-The **Settings** tab includes every OpenFlight server flag, grouped by
-subsystem (kiosk wrapper, server & web, trigger & capture, OPS243, IWR6843,
-inclinometer, ballistics & spin, swing speed, camera, logging, simulators &
-power, and the deprecated K-LD7).
-
-- Leave a field blank (or unchecked) to use the OpenFlight default
-- Only explicitly set flags are passed to the launcher
-- Kiosk-wrapper flags (`--startup-splash`, `--startup-splash-port`,
-  `--buffer-split`) are consumed by `start-kiosk.sh`; everything else is
-  forwarded verbatim to `openflight-server`
-- The OPS243 serial port is passed as the wrapper's `--ops-port`, which
-  the script forwards as the server's `--port`
-
-The active flags are summarized on the **Dashboard** under
-"Current configuration".
-
-## Directory Structure
-
-```
-OpenFlight Manager/
-├── app.py              # Main application
-├── pyproject.toml      # Project configuration
-├── requirements.txt    # Python dependencies
-├── README.md           # This file
-└── .venv/              # Virtual environment (created after installation)
-
-~/.openflight/         # User data directory
-├── source/            # OpenFlight source code
-├── config/            # Application configuration
-│   └── settings.json  # Saved settings
-├── logs/              # Application log files
-└── backups/           # Settings backup copies
+```bash
+cd ~/Desktop/Openflight-Manager
+python -m venv .venv
+.venv/bin/activate
+pip install -r requirements.txt
+python app.py
 ```
 
-## Troubleshooting
+### Option C — build your own binary
 
-### Cannot start OpenFlight
-- Ensure OpenFlight is installed (check **Install** tab)
-- Check logs for error messages
-- Verify you have permissions to run Python subprocesses
+A GitHub Actions workflow (`.github/workflows/build-rpi.yml`) builds the **arm64 binary** on every `v*` tag push or manual run, using the free public ARM runner. Attach the release asset to the file server or download it from the run's artifacts. You can also build on the Pi directly:
 
-### Port already in use
-- The Control Center runs on **8081**, the OpenFlight kiosk on **8080**
-- Change either port in **Settings** (Control Center port applies after a
-  restart; the kiosk's `--web-port` lives in the Kiosk wrapper flag group)
-- Or stop the process holding the port
+```bash
+pip install -r requirements.txt pyinstaller
+python -m PyInstaller --onefile --name openflight-manager \
+  --collect-all webview --collect-all serial --collect-all segno \
+  --collect-all nicegui \
+  --add-data "$(python -c 'import nicegui, os; print(os.path.dirname(nicegui.__file__) + os.pathsep + "nicegui")')" \
+  app.py
+```
 
-### Cannot install dependencies
-- Ensure `bash`, `uv`, `python3`, and `npm` are on PATH on the target machine
-- Re-run **RUN SETUP (DEPENDENCIES)** and check the Logs tab for the failing step
-- Run `scripts/setup/setup.sh --deps-only` in a terminal once for a full error view
+## How running works
+
+**START** launches `scripts/start-kiosk.sh` from the OpenFlight install via `bash`. The script prepares dependencies with `uv`, starts `openflight-server`, and manages the kiosk browser. **OpenFlight stops itself** (from its own UI, or systemd on the Pi) — the manager never kills it; the Dashboard status follows the process and the Logs tab streams its output.
+
+While OpenFlight runs, the manager **minimizes itself** and comes back when OpenFlight exits.
+
+## Ports
+
+| Port | Used by | Where to change |
+| --- | --- | --- |
+| **8081** | Control Center (this manager) | Settings → Control Center port (restart to apply) |
+| **8080** | OpenFlight kiosk UI | Settings → Kiosk wrapper → `--web-port` |
+| **8082** | Startup splash | auto (kiosk port + 1) or `--startup-splash-port` |
+
+## Settings
+
+Everything on the Settings tab **autosaves** once you stop touching the form — there is no save button. Unset/blank fields fall back to OpenFlight's own defaults; anything you type is stored explicitly and never resurrects a default after a restart.
+
+- **Serial port scan**: USB + on-board UARTs, including `/dev/ttyAMA0` and `/dev/serial0` aliases
+- **Bluetooth LE** (`--ble`): first-class switch; launching through the wrapper auto-installs its dependency extra
+- **Advanced flags**: every OpenFlight server flag, grouped like the official docs
+- **Export/Import**: file-based JSON, load and save settings between rigs
+- **QR transfer**: SHOW SETTINGS QR to photograph; SCAN QR FROM CAMERA to read a QR shown on another rig's screen — with a change confirmation listing exactly what would be applied before it commits
+
+## Hardware checks (Hardware tab, read-only)
+
+- **OPS243**: firmware version, internal-trigger compatibility, rolling-buffer (GC) vs CW mode
+- **Battery**: Geekworm X1202/X1206 fuel gauge + AC-detect
+- **Camera**: patched `ov9282` kernel module installed/loaded and libcamera sensor binding
+- **IWR6843**: mmWave CLI handshake on `ttyUSB*`
+
+The **LOAD DEFAULT SETTINGS** button resets everything to rig defaults, probes the connected hardware (battery, OPS, camera, IWR) and enables only what actually answers — backing up your current configuration first.
+
+## Directory layout
+
+```
+OpenFlight-Manager/
+  app.py              main application (single file)
+  requirements.txt    manager dependencies
+  LICENSE             AGPL-3.0
+
+~/.openflight/        runtime data
+  source/             OpenFlight git checkout (Install tab)
+  config/             settings.json
+  logs/               manager.log
+  backups/            settings backups & exports
+```
+
+## RPi 5 notes
+
+The app sets `GDK_BACKEND=x11` and the `WEBKIT_DISABLE_*` environment fixes itself before GTK loads. The theme switch uses the same `openflight.theme` localStorage key as the OpenFlight kiosk UI, so both follow one light/dark choice per browser.
 
 ## License
 
-Licensed under the **GNU Affero General Public License v3.0** — see the
-[LICENSE](LICENSE) file for the full text. If you modify this manager and
-offer it over a network (e.g. run it for others on a server), AGPL-3.0
-requires you to make the modified source available to those users.
-
-## Credits
-
-Based on the OpenFlight project by its contributors. This management interface simplifies launching and managing OpenFlight simulations.
+GNU Affero General Public License v3.0 — see [LICENSE](LICENSE). If you offer this manager over a network, AGPL-3.0 requires you to make the modified source available to its users.
