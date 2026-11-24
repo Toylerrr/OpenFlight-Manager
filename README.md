@@ -20,8 +20,7 @@ It installs, launches and monitors the OpenFlight launch monitor through OpenFli
 
 ### Option A — prebuilt binary with the desktop launcher
 
-1. Open the file browser for this project (`[file server]/files/Openflight-Manager`)
-2. Download **`openflight-manager.desktop`** from the page header and put it on your desktop
+1. Download **`openflight-manager.desktop`** from your file server's listing of this project and put it on your desktop
 3. Tap it once — it downloads the app into `~/.openflight`, marks it executable and starts it
 4. Every later launch just runs it
 

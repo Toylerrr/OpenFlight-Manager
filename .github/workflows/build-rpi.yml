@@ -8,7 +8,7 @@
 # - Trigger on a vX.Y.Z tag to also publish the binary as a
 #   GitHub release, or run manually via workflow_dispatch.
 # - The desktop launcher pulls the binary from wherever
-#   openflight-manager.desktop points ([file server] today); either
+#   openflight-manager.desktop points (your file server); either
 #   attach the release asset there or copy dist/ output to the
 #   file server after the run.
 
