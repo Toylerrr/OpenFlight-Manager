@@ -1,0 +1,5621 @@
+
+"""
+OpenFlight Control Center
+Native NiceGUI management interface.
+
+Installation:
+    ~/.openflight/
+        source/
+        config/
+        logs/
+        backups/
+"""
+
+import asyncio
+import base64
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import zlib
+
+from datetime import datetime
+from time import monotonic
+from pathlib import Path
+
+if sys.platform.startswith("linux") and "DISPLAY" in os.environ:
+    # RPi 5: the native (pywebview/WebKitGTK) window is unstable on
+    # the Pi's video stack unless X11 is forced and the DMABUF
+    # renderer / compositor are disabled. Must be set before GTK
+    # loads, i.e. before the nicegui import below.
+    os.environ["GDK_BACKEND"] = "x11"
+    os.environ["WEBKIT_DISABLE_DMABUF_RENDERER"] = "1"
+    os.environ["WEBKIT_DISABLE_COMPOSITING_MODE"] = "1"
+
+from nicegui import app, background_tasks, core, ui
+
+# ============================================================
+# Paths
+# ============================================================
+
+ROOT = Path.home() / ".openflight"
+SOURCE = ROOT / "source"
+CONFIG = ROOT / "config"
+LOGS = ROOT / "logs"
+BACKUPS = ROOT / "backups"
+
+SETTINGS_FILE = CONFIG / "settings.json"
+LOG_FILE = LOGS / "manager.log"
+
+# Build stamp: the source file's own modification time. It is
+# logged at every startup and shown on the dashboard footer, so
+# the log always reveals which app.py revision a machine runs.
+# Frozen (PyInstaller) builds have no source file: the running
+# binary's own mtime is used instead.
+try:
+    APP_STAMP = datetime.fromtimestamp(
+        Path(__file__).stat().st_mtime,
+    ).strftime("%Y-%m-%d %H:%M")
+except OSError:
+    try:
+        APP_STAMP = datetime.fromtimestamp(
+            Path(sys.argv[0]).stat().st_mtime,
+        ).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        APP_STAMP = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+for directory in (ROOT, CONFIG, LOGS, BACKUPS):
+    directory.mkdir(parents=True, exist_ok=True)
+
+# ============================================================
+# Logo (embedded base64 PNG; also decoded for the window icon)
+# ============================================================
+
+LOGO_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAQAAAACACAMAAADTa0c4AAABF1BMVEVMaXH41HULCAOYfjJBNwuxizT+/v77z0f23nf7z0fmvkDxyET6z0fu"
+    "x0MjGQv6zkZ8cUf8/PzzyUTyy0YLCxn0y0T3zkXzykT0zkX5zkf2zkbxzUP80kf70Ef////19fX5zkbzzUX+/v7ovUHu7vDp6en3z0b3z0a6"
+    "urqoqK1CPC7MzMzExMPr6+vBoDr3z0b2zkbh4eIcHCX1z0X1z0bf39/+/v41ND/z8/TOztCysrFIR1ASEx3b292amqD6+vrAwMC1tbfFxca2"
+    "tra6urtYWGN1dX6WlpyLi5B0bV24sJfb29xlWDHStEWQfkOJdCz87qL12Xvv2Yf/////1Ej90Ef/2Er/3kz/3Ev/5E7U1NT/7FCgk2kBDfhJ"
+    "AAAAU3RSTlMABQQXAQX9/gH8NmftQwvfDv1yDnqGS30jy1gY4vdq+4ws8U4b/qm2/bk3/f7jJNaT4E2bw/46jenW+ZZm1a6p0MONQmiSnoW7"
+    "ZvKqxvz++vtA/QQdCQsAAAAJcEhZcwAADsQAAA7EAZUrDhsAABBBSURBVHic7ZwNd5rK1sc3ijK8qYACQiiSBrBRq63avDTtSdL29PWce9dC"
+    "EPV+/89x1wygJtGkiUnv0/PwX1lVcUDmx549e2b2FCBXrly5cuXKlStXrly5cuXKlStXrly5cuXKlStXrlypEEI0/H8VTSHyiiiE/vc3g9Cv"
+    "fRg0qTRdqVUK+GPKguC4piUd6i7BjWusn4Sy41mp7Cg5ITuWfc4Koqvnrl9tJyEEcPDx+7ter/fq++WHGsAt9NeqdvtFH3w3NFA6x3E6tcNF"
+    "7vWDCAofvh8HmexXly+Bxj+N4M2zq3rzBt8VAqCe3aE3kDBEcLA8QqlGJhPAwa9qWsUS+UoHBAj0QdUKJ6FVHTrJZ1KQAgRKdq7hrWtg7kIK"
+    "IfjwrhwE5bIklYkCaX5Zw5ek4FlQDq6ofPzHG2yjB/vBRh1n5fffJDeF4E1yYtADZW8aJ5qpAK1FHM/2FFwMgWJN43ghY6tXrekkDBkmnEwt"
+    "A/8Wv4jjqaAABRw+f6aCHk3j6VLxYgjUDvWnL+0AV3tZR6yTD0AhDCCFkgkX+OMAMIDyJvXS8lLwrkhsAANIDrw6O6yGFotlTUSARmxZkyqV"
+    "AhBC1oploEC3JiyTiJ1MOKCAjyw23FOgBFyYnCtGIbuSFfk7NDgofA/Wap9BsOeXGP4NCyCojg+2WkBPysoFn8ldZRYgBa/qh3sTBj9bhiUA"
+    "piw7qRJTQ1AUJgw7xQCGUzYMGZZlmTBkYx8DiFlmIhAAE4ZhIxEcYRAyYSZ2OniwBaDN9Q8k23YvNzWBpG7Hyk8AGB9iE7gJIAxDZvJ8CwBa"
+    "wWWYMJ7E5FUwIQVQXAMAXsOP2bT+TGhhX/FQAJebqohlzz/CCoBElH4oB9+LGwGUVwACKbioAL0ZQBitAGB3Sy8BgMOGDDMR5Of83oRhGGwq"
+    "GwA4fT5iHsUAPtqbqx/YY7fz4YYFZJ/sz3dZQBCUpa/EiV8FwMbDlxzHFQtLAPQVACKuYyxDDYyIDdnY2ASAAq+VmQATWrjzeGD9i6+C1R1f"
+    "kSSV3YslAPuEqLfkcJ51m9K+tNK+tAZACk4OcXd6HYAGtQIUSlss4HnEMsyEKxQrL9mQYaf8JgAlcJpyak3stLWDAXx2tzQALLf7NQFQDo7r"
+    "iV5kAHoJACl4cfR2TUdf1kyG+MFNACqVyq0AwpCjK4WX1nYAFAyHiQkwobCLAZxsr77tjt0vl8RAysHx0esi1uEfaQWPk6YjBe/rr9f1ec2i"
+    "iB8sbQJQKNB3AIAafRsABE4/MQE2frgHoLZ7AAzADqTTiyUA4tJX3YKd1FMKvpyt/TyFO/3VJcrBRWWTBZRo+k4AJbgNACDwW80I9xPMTl1A"
+    "b4sHSDQ+PcmawNEhFGh6BWA/A/Di7GBNVwEEgf0VNgIA2BmA0RxM2ZCNmjvUv/bu1XYTkCS32+2kTxIDKOGh4LUmgCOG/ZXKBxkAu7z0gxsA"
+    "wCMAUKoai12gtoMLPHAzt35Dru12pPEKQD2Jap5dc4LX9fUjaTNScN5b+sGD8hMAwG1g0I9YXPThFvBhvKU3DwJXkqRgfpoACIL9kz+wjm92"
+    "g+sqB5/+TAFcvE+9x6vDA+kpAFDQ8L2YTQcTDwVwsrTkGw0gCKTuabtzo4qJ7D83n7gEcF4/Tt3H++ITWYDab8VWvNM46IPbs213C4DxuJ35"
+    "gCQuygaDpH5H9u0WcHL2LDWB3tf9pwGgVxsTNm6Rqz0UwHhfcm/2A26v7Hbd8Xg+b3c3w+kdvb3DAk7qlcRfloOL46cBoFQ1KxlAPlA0HJwf"
+    "b4iE7Xe25EpSYHfbSx+w9pQlKeh9qn/KvIe9rv11AG/SS9v2UwCgAfUbQhgbu1hA7bw3dm8g2E/qhl3AehNYDgfLJ0f1+su0UPD+6O3RUm/r"
+    "KwDFZZcZPBoAcYJ7fgIAEDRbe2Gk7jIZBBd2b+y6JOiTiIcrl4OyhDtBqdPpzjun59cHy9Lx+Z/1+lklnQ/YEgonAK7MGTwEAMNa8RUAZIC4"
+    "BqA6mag7TAdS8LFTDuxyeWxLYzfovduX3vXKvVf7bsd1XXfc7X5LQuEgsN8n+vPTUb1+9rqSVW5LKJwAuDKYfgCAKI6ixRUA2vRRASAwz0+S"
+    "oF6ycdePwxu7RwL9ctA5bXf+8y11ZO7RGRkNnp2dvT7E8xxLAFdDYSoD8K5eBJrqrQjcH0DR931/9HwdAB4APiIAQHDZ6XVs1w3SuR7cz5FG"
+    "4LrzTrfT/rEE8PdXqNVqtRLxOPQSAHZxa6Hw/n4v7fQxAGwPD7eAQgHoQgEKtQwADY4VMo8KgIaDti3Z7tjuzKXOPHDnkt1xpW7H7nTn43bn"
+    "S305GvzxVyP9JZrG81xb5wTXANDUmh98AIAKVqGUASjAAM8APCYAQPCx3R67ZTuQbNe1x3PXHbu2K9l2p93unh4toxn36KvlU2QYl5x3cOuc"
+    "YApgvdi9AdCFQqFSKKwAAMfiqeBHBQA0etE9b3fbnXHHtceuPR7bY9ftzrvzTqf7tl7JZoTcv19Tzaq+XK27Y1o8BbA+rbwOAK/m3Q2Axgjw"
+    "zEkGYESmgB4XAALlon3S6Yy73W67Tf668/Z43hl325/qr2EF4C8DBqyaEvhZAABLP3gFwE9YAD5KlAEoyHjB4LEBAA21i/Zpu9Oez9vuvO12"
+    "2uNum9j/f34c4o6MxD/B8du/Fg1QrQF+qikAaYPKr5LXDADpF9NDKYDJSGs0WjrcDSBRCqAqYg/4+ACABuqy3e12O+0Orjl5/u1O9/Ttj7+G"
+    "IP8bR0bEB7weLUaKMmrqeELuJ50giQxSP7hcF2Ci6XSK1wbvB0CoZrPAjwwAaBo+nmPbn3e6Y2wI826n/eXorMLPPLP57xcvvn178eLb31+h"
+    "MRNEkKsGXk4E6tnli016n75+SQEgOMgKvk8XRvBqXijeDwB++Mnf4wMAhKD28eK83T7Fwv9++fT6ECEQhaYy/NdR/V8/6vUff7WA25s1QB95"
+    "ClCIhsP6Rp0lEVM9BQA0orMjm9cGtznBNPch8QFktThkJk8CADAC5cPH8267fXpx8f7zYYXDYyylqTUF3WDl2khwgI+bJjVcNHXQ+irO0CjV"
+    "blWSa0IIZCUrxWRpbDKZbF8a22IByYpi/7HjgEwIN2vKm1pV/MsUDBcNoKA1HXixqgseNBgD9CajgirEPDj+QCFZEvcTAgyACS1BEIQ7LUAc"
+    "tLAGHAmFk8bff47XjZ8CAABCFCAvDvccoErAT6ceBWBMfC1qgS+YnOBRIEdeSRnORqbZ8FTsCW7V2sWTAwUaA2DjRqVYLFYKdwCQFzgFIl4k"
+    "a4P4+TPR87X5gMcGAMQMWlEkcNjN89ZshLNYqn1+r0nxjAxelQOnKYig7kUNXRw09PsaAU0sIFkawwHeHQAinEthpYujZA1wCE8LABACeRIJ"
+    "Io52xOqs7wBQniV7rKj0R5RY1QBka1CiGlFfNI2WQd0PwX0BJLVOhsNhyE6qxacGAIgCw4otFUolMEczAV+cnwxktgXanljyRhzoflUFfRQN"
+    "dZPXuCRh6t4Aaj+xNijPJlcBxDwUnhoA4Dyk6pSVcS4c1YjjBkJg9vtGs8/J1SHimi0KjKpngloVeMXheT11oPcD8DNrg/xelVkDgEtWntwC"
+    "AHc65mgatXDCKKh7C98EWdQEWRM00euroI1EUFpVGYAXRiLF8YZJjADdE8DdY4FaZX1OkGQB1H4FAEBADaIpDnYoMP3FHidamtP0DX8kGk3f"
+    "NL2hCbo3EoHSBJ9TOF41dZLSSN8DwE8Mhq7mB4Rs9PwXAQCcmGfNmjpQJQSyNZPNUdORq7Lcbzhav4FEX6ZA9D0Hm8LQoRxVdByM4K47uR+A"
+    "2tUEiZDFs2S/BAAgCrj+bE8EnIPrjBa+YgiaMxoZw5HqDEYqGJ4KoHotE5RGf+jQpuPouq6QlLBHA3BtWjy0Xv4yAAAUKN4skgGVKKC0OFYV"
+    "v88Z/ZbhDXVn6DmKjAM0daiZoGijIQeUaSqmqdw+Q78TgMkvBQAIAS8sPAXnBBAjoMR+w2w1ed7XTG7Ywn2gA0gdaDpQhjcUKTzLgxnQ/wwA"
+    "gCjQ/emeSIwAeByQaU3D8TxV9nhFHGi6acg6gNjQHACnMeRxvjK61Qx2A3B9aeyJAQDORBtZUYOCUgkB1Zg2TWXoc6LfErWhoYiNhsNpsgOg"
+    "8zKvg2IMNI5kxlLKtuz93wwAIMQNqtOmg8dJDd7xpwPQvaFueLIoD1RK1xqGKsscAkXV8Isja6qJT/ynAAAaKMO3Io0CZzYbcWKflYHzBoY8"
+    "5FW5oSLF0AzRMEQFQDd41QQcF+FPWwLk3w4A4DiYH037ImjWIhqYal9QgRu2DL4hq7ymcRTH8yIncjoCylFVpwQKZ6icmc4c//YAAGEE2l48"
+    "oJSBtbA0Re33RXAGA8PQeNEYDFXFVA2VRAEAisM5+EXnON2kbnYHvyEAIDtn9JYgGGAOrYXAU2qzqYKutXhD5kWRb/G6oqsqpyuKgreYJL0A"
+    "UkzdJAd+ewBAmrMzEPoimANhsccj0W8aoBgN3jB4lRMNg1MURxQdM+n/ULqHC1HKtf7gNwUABIHeqI44UDRhIfBIH440BRyeV0VVFR1O5EwK"
+    "G76TGf5yzx/9jwAAZCHA1Po+BxRfXVgNheK9AQeKaKgcJ4qO7jimAkjRdd1Ulq3/uhfYAqBA4ctfS5cXoQYOngHdvF8gBeDthb8GABAECj/y"
+    "RQDRj2LfAV0e4ACIEznsA3XdJE0AKYpiKteN/zYAJM/xxoYJvA2slY6CtwBIdhexD86Vv6/ItIc4GKoUKHI/qsoKDn0MvYSdv26aBEG201N"
+    "RNmyv3ACACS3f93wN6OWeIWz4YThpek28dy5kuO0AjBinSv86IczA5Fu8iX1CX/DVEomAdIUyTTIcNPGj3/pANgAIwzCOo5m/AlAqNPFsKBN"
+    "N8Z4g0kS2NgHTYuKH7xZ5kMieUY7nOQpA10Z9zzAh6QIUSsG6bRvvRgAM3vbnrQDUQJ5ayQJiGDLWtAG1LQAAwSj6VS5gJTxXSFq+iYDSjeH"
+    "Ikzkl7ffv2MVMQ7E6Ya1oCSBOd1EmAJKNk6VCZTRdbomcNoskQ8RiwxRAsnGSAKCgMd3badPsA0WMXMGeH+8Hd/jGoMGL+nIYTN9mAdMomi0"
+    "BzKJEMx8KRSGOohkGUCh6k2kcRVEcT/yXJEVmFkXTBMAUF19agLjYIVV6dwbE1REYjsrLMq9yuCVsvyFE1/xms9nnUwB8v5mo34JCcYTfGNg"
+    "CKgWugQv6DRFnCZXgOS7o12i8VwyXwkFCkt3S3yFT+FEY4J6BCHeAusNxHO4RttwTSfkhorNPSR5YKvKGpjEBwN+Qf/GB5WlXLoC1838csJv"
+    "Wfp0wIKJw7sBm0VmFUwDkU8Yg+4okh619gQ8kb1fvMgA02eT/f0YoMYXtSuqG60RuflnRZbXJVysExCDSguR9csrKAP5HDuDhSmw4XTlft+0"
+    "0JW6FZvnF6nPGZnmB31H0eubA1VyC9a+u5Risvb+eeZArV65cuXLlypUrV65cuXLlypUrV65cuXLlypUrV65cuXLBuv4LRHKqC2+C18oAAAA"
+    "ASUVORK5CYII="
+)
+
+LOGO_FILE = ROOT / "manager-logo.png"
+
+try:
+    if not LOGO_FILE.exists():
+        LOGO_FILE.write_bytes(base64.b64decode(LOGO_PNG_B64))
+except Exception:
+    pass
+
+# ============================================================
+# Configuration
+# ============================================================
+
+DEFAULT_SETTINGS = {
+    "branch": "main",
+    # The OpenFlight kiosk defaults its own UI to 8080; the
+    # Control Center sits alongside it on 8081 to avoid the clash.
+    "web_port": 8081,
+    # Kiosk launch defaults for this rig (--radar-port is the
+    # script's alias for the server's --port).
+    "ops_port": "/dev/ttyAMA0",
+    "trigger": "hardware",
+    "iwr6843": True,
+    "mock": False,
+    "ble": True,
+    "extra_args": "",
+    "flags": {
+        "startup_splash": True,
+        # Splash must not collide with the Control Center (8081):
+        # the script's own default is kiosk-port + 1, which lands
+        # on 8081 whenever the kiosk runs on its default 8080.
+        "startup_splash_port": 8082,
+        "ballistics_model": "physics",
+        "trigger_threshold": 35,
+        "battery": "geekworm",
+        "camera_capture": True,
+        "camera_capture_width": 320,
+        "camera_capture_height": 200,
+        "camera_capture_fps": 450,
+        # OPS S#4: ~17.1 ms before, ~119.5 ms after impact,
+        # camera windows matched to the OPS buffer split.
+        "sound_pre_trigger": 4,
+        "camera_capture_pre_ms": 17.1,
+        "camera_capture_post_ms": 119.5,
+        "session_location": "home",
+    },
+}
+
+def load_settings():
+    try:
+        if SETTINGS_FILE.exists():
+            loaded = json.loads(SETTINGS_FILE.read_text())
+
+            merged = {
+                **DEFAULT_SETTINGS,
+                **loaded,
+            }
+
+            # Deep-merge the flag dict so new defaults appear in
+            # existing installs without erasing user choices.
+            merged["flags"] = {
+                **DEFAULT_SETTINGS.get("flags", {}),
+                **(loaded.get("flags") or {}),
+            }
+
+            return merged
+
+    except Exception:
+        pass
+
+    return DEFAULT_SETTINGS.copy()
+
+settings = load_settings()
+
+def save_settings():
+    SETTINGS_FILE.write_text(
+        json.dumps(settings, indent=4)
+    )
+
+# ============================================================
+# Advanced flag registry
+# ============================================================
+#
+# Full OpenFlight server flags, grouped by subsystem, mirrored
+# from the argparse definitions in the installed source:
+#   ~/.openflight/source/src/openflight/server.py
+#
+# Entry format: (key, kind, hint, choices)
+#   key    -> CLI flag: --{key with underscores replaced by dashes}
+#   kind   -> "bool" | "int" | "float" | "text" | "choice"
+#             ("ballistics_model" maps to --ballistics/--no-ballistics)
+#   hint   -> description shown beneath the control
+#   choices-> option list / {value: label} dict for "choice"
+#
+# A blank or unchecked value means "use the OpenFlight default";
+# only explicitly set flags are passed to the server.
+
+ADVANCED_FLAG_GROUPS = [
+    ("Kiosk wrapper (start-kiosk.sh)", [
+        ("startup_splash", "bool",
+         "Show component progress while the kiosk starts", None),
+        ("startup_splash_port", "int",
+         "Port used by the temporary splash server (default: web port + 1)", None),
+        ("buffer_split", "text",
+         "Buffer split preset: balanced, post-heavy, pre-heavy, or a raw segment count", None),
+    ]),
+
+    ("Server & web", [
+        ("host", "text", "Host to bind to (default: 0.0.0.0)", None),
+        ("web_port", "int",
+         "Kiosk/server web port, consumed by start-kiosk.sh (default: 8080)", None),
+        ("startup_status_file", "text",
+         "Structured initialization progress file (set automatically when "
+         "the splash is enabled)", None),
+        ("mock_swing_speed", "bool",
+         "Run swing speed training mode with simulated reps and no OPS radar", None),
+        ("mock_enrichment_ms", "float",
+         "With --mock, simulate IWR6843/camera enrichment taking this many ms (default: 0)", None),
+        ("debug", "bool", "Enable verbose FFT/CFAR debug output", None),
+        ("radar_log", "bool", "Log raw radar data to console (Python logging)", None),
+        ("show_raw", "bool", "Show raw radar readings in console (signed values)", None),
+    ]),
+
+    ("Trigger & capture", [
+        ("trigger_threshold", "float",
+         "Speed-trigger threshold in mph (aliases: --speed-trigger-threshold, --trigger-speed; hardware default: 25)", None),
+        ("trigger_magnitude", "int",
+         "OPS243 internal trigger magnitude (SMn; default: 25)", None),
+        ("pre_trigger_segments", "int",
+         "Hardware-trigger pre-trigger segments (S#n; default: 6)", None),
+        ("sound_pre_trigger", "int",
+         "Pre-trigger segments, 0-32 (default: 16 = 50/50 split)", None),
+    ]),
+
+    ("OPS243 radar", [
+        ("ops_baud", "int", "Serial baud rate for the OPS243", None),
+        ("sample_rate", "int",
+         "Radar sample rate in ksps (default: 30). Lower = longer buffer, lower max speed", None),
+    ]),
+
+    ("IWR6843 angle radar", [
+        ("iwr6843_port", "text", "TI serial port (auto-detect by default)", None),
+        ("iwr6843_config", "text", "TI RF config matching the flashed L3 firmware", None),
+        ("iwr6843_cal", "text", "TI complex array/range calibration JSON", None),
+        ("iwr6843_trigger_pin", "int",
+         "BCM GPIO receiving the shared sound-trigger edge (default: 17)", None),
+        ("iwr6843_tee_m", "float", "Antenna-center to tee slant range in metres (default: 1.575)", None),
+        ("iwr6843_net_m", "float", "Antenna-center to net range in metres (default: 4.6)", None),
+        ("iwr6843_tilt_deg", "float", "Override mount tilt from the TI calibration JSON", None),
+        ("iwr6843_radar_height_m", "float",
+         "Override antenna-center height from the TI calibration JSON", None),
+        ("iwr6843_ball_height_m", "float",
+         "Ball-center height above the floor/mat in metres (default: 0.040)", None),
+        ("iwr6843_tx_order", "choice", "TI TDM chirp order (default: auto)",
+         ["auto", "normal", "reversed"]),
+        ("iwr6843_capture_timeout", "float",
+         "Max seconds an OPS shot waits for its TI UART dump (default: 16.0)", None),
+        ("iwr6843_output_dir", "text",
+         "Raw TI dump directory when --debug is enabled", None),
+        ("iwr6843_azimuth_offset_deg", "float",
+         "Boresight azimuth relative to the target line, degrees (positive = right of target)", None),
+        ("iwr6843_horizontal_phase_reference_rad", "float",
+         "Static target-line phase from horizontal aim calibration (radians)", None),
+    ]),
+
+    ("Inclinometer", [
+        ("inclinometer", "bool",
+         "Enable LIS3DH enclosure pitch compensation for IWR6843 tilt", None),
+        ("inclinometer_zero_offset", "float",
+         "Degrees added to raw LIS3DH pitch (default: 0)", None),
+    ]),
+
+    ("Ballistics & spin", [
+        ("ballistics_model", "choice",
+         "Carry model (default: physics simulator)",
+         {"physics": "--ballistics (physics model)",
+          "legacy": "--no-ballistics (legacy table)"}),
+        ("calculated_spin", "bool",
+         "Replace radar-measured spin with the kinematic estimate "
+         "when the launch angle was measured", None),
+    ]),
+
+    ("Swing speed", [
+        ("swing_speed", "bool",
+         "Run club-only swing speed training mode (no impact or ball required)", None),
+        ("swing_speed_threshold", "float",
+         "Outbound speed threshold that starts a rep in mph (default: 30)", None),
+        ("swing_speed_max", "float",
+         "Maximum plausible swing speed in mph; 0 disables (default: 130)", None),
+        ("swing_speed_min_readings", "int",
+         "Minimum qualifying radar readings per rep (default: 3)", None),
+        ("swing_speed_single_peak", "float",
+         "Peak speed that can count as a swing from one reading (default: 60 mph)", None),
+        ("swing_speed_num_reports", "int",
+         "OPS speed candidates reported per sample cycle (default: 8)", None),
+        ("swing_speed_end_ms", "float",
+         "Milliseconds below threshold before ending a rep (default: 1000)", None),
+        ("swing_speed_cooldown_ms", "float",
+         "Cooldown after a rep before accepting another (default: 750)", None),
+        ("swing_speed_rejected_cooldown_ms", "float",
+         "Cooldown after an ignored short motion (default: 100)", None),
+    ]),
+
+    ("High-speed camera", [
+        ("camera_capture", "bool",
+         "Enable high-speed rolling-buffer capture and replay", None),
+        ("camera_shot_analysis", "bool",
+         "Enable camera capture with experimental impact-aware ball and club analysis", None),
+        ("camera_capture_width", "int", "Capture width (default: 640)", None),
+        ("camera_capture_height", "int", "Capture height (default: 400)", None),
+        ("camera_capture_fps", "float", "Capture frame rate (default: 300)", None),
+        ("camera_capture_pre_ms", "float",
+         "Milliseconds retained before the trigger (default: 150)", None),
+        ("camera_capture_post_ms", "float",
+         "Milliseconds retained after the trigger (default: 50)", None),
+        ("camera_capture_exposure_us", "int",
+         "Exposure seed for startup calibration (default: 1000)", None),
+        ("camera_capture_gain", "float",
+         "Analogue gain seed for startup calibration (default: 4.0)", None),
+        ("camera_capture_mount_height_m", "float",
+         "Camera optical-center height above the hitting surface (default: 0.20955)", None),
+        ("camera_capture_horizontal_offset_deg", "float",
+         "Target-line correction for horizontal launch angles (default: 0)", None),
+        ("camera_capture_lateral_offset_m", "float",
+         "Camera position relative to radar center; positive is target-right (default: 0)", None),
+        ("camera_capture_roll_deg", "float",
+         "Clockwise image-roll correction (default: 0)", None),
+        ("camera_capture_stream", "choice", "Camera stream to persist (default: raw)",
+         ["raw", "main-y"]),
+        ("camera_capture_scaler_crop", "text",
+         "Optional Picamera2 scaler crop as X,Y,W,H", None),
+        ("camera_capture_rotate_180", "bool", "Rotate saved frames 180 degrees", None),
+        ("camera_capture_mirror_horizontal", "bool",
+         "Mirror saved frames left-to-right after rotation", None),
+    ]),
+
+    ("Logging & session", [
+        ("session_location", "text",
+         "Location identifier for session logs, e.g. range, course, home (default: range)", None),
+        ("log_dir", "text",
+         "Directory for session logs (default: ~/openflight_sessions)", None),
+        ("profiles_path", "text", "Profile store path", None),
+        ("no_logging", "bool", "Disable session logging", None),
+    ]),
+
+    ("Simulators & power", [
+        ("sim", "bool",
+         "Enable simulator connectors from config/sim.json "
+         "(GSPro / OpenGolfSim / PAR-TEE)", None),
+        ("battery", "choice", "Show battery and external-power status",
+         ["geekworm", "mock"]),
+    ]),
+
+    ("Legacy K-LD7 (deprecated)", [
+        ("kld7", "bool",
+         "[DEPRECATED] Enable K-LD7 vertical angle radar (launch angle)", None),
+        ("kld7_port", "text", "K-LD7 vertical serial port (auto-detect)", None),
+        ("kld7_angle_offset", "float",
+         "Vertical boresight offset in degrees (default: 1.5)", None),
+        ("kld7_mount_tilt", "float",
+         "REQUIRED with --kld7: mount tilt in degrees - wrong values silently "
+         "corrupt the launch angle", None),
+        ("kld7_ball_distance", "float",
+         "Radar-to-tee distance in feet (default: 5.0)", None),
+        ("net_distance", "float",
+         "Ball-to-net/screen distance in feet for two_ray (default: 10.0)", None),
+        ("kld7_radar_height_inches", "float",
+         "Radar height above the ball for the ball-speed cosine correction (default: 4.0)", None),
+        ("kld7_vertical_raw", "bool",
+         "TEST MODE: show the raw vertical launch angle, bypassing display guardrails", None),
+        ("kld7_horizontal", "bool",
+         "[DEPRECATED] Enable K-LD7 horizontal angle radar (club path)", None),
+        ("kld7_horizontal_port", "text", "K-LD7 horizontal serial port", None),
+        ("kld7_horizontal_offset", "float",
+         "K-LD7 horizontal angle offset in degrees (default: 0.0)", None),
+    ]),
+]
+
+# ============================================================
+# State
+# ============================================================
+
+process = None
+process_reader_task = None
+launching = False
+
+log_lines = []
+
+if LOG_FILE.exists():
+    try:
+        log_lines = LOG_FILE.read_text().splitlines()[-500:]
+    except Exception:
+        pass
+
+# UI references
+dashboard_widgets = {}
+dashboard_footer = {}
+install_version_widgets = {}
+flag_controls = {}
+ops_result_label = None
+battery_result_label = None
+camera_result_label = None
+iwr_result_label = None
+log_textarea = None
+config_summary_labels = {}
+
+# How long plain toasts stay on the kiosk screen.
+TOAST_SECONDS = 20
+
+def notify(message, **kwargs):
+    """Show a toast, kiosk-timed.
+
+    Same signature as ui.notify, but plain toasts stay on screen
+    for 20 seconds; timeout=0 (persist until dismissed) and
+    already-long timeouts are preserved.
+    """
+
+    timeout = kwargs.get("timeout")
+
+    if timeout is None:
+        timeout = TOAST_SECONDS
+    elif 0 < timeout < TOAST_SECONDS:
+        timeout = TOAST_SECONDS
+
+    kwargs["timeout"] = timeout
+
+    ui.notify(message, **kwargs)
+
+# Widget values at the time settings were last autosaved; the
+# autosave timer compares live values against this baseline.
+saved_widget_values = {}
+
+# Autosave cadence: check every 0.25 s and persist once the
+# widgets have been untouched for 1.5 s (so typing a value like
+# a port number is not committed halfway).
+AUTOSAVE_TICK = 0.25
+AUTOSAVE_SETTLE = 1.5
+
+# ============================================================
+# Logging
+# ============================================================
+
+def log(message):
+    timestamp = datetime.now().strftime("%H:%M:%S")
+    line = f"[{timestamp}] {message}"
+
+    log_lines.append(line)
+
+    if len(log_lines) > 500:
+        log_lines.pop(0)
+
+    try:
+        with LOG_FILE.open("a") as file:
+            file.write(line + "\n")
+    except Exception:
+        pass
+
+    _update_log_view()
+
+# Diagnostics for the view-push pipeline: written straight to the
+# manager log (bypassing a possibly-broken view push), dedupe-
+# limited so the repeating timers cannot spam the file.
+_diag_seen = set()
+
+def _log_diag(message):
+    if message in _diag_seen:
+        return
+
+    _diag_seen.add(message)
+
+    if len(_diag_seen) > 64:
+        _diag_seen.clear()
+
+        _diag_seen.add(message)
+
+    stamp = datetime.now().strftime("%H:%M:%S")
+    line = f"[{stamp}] (diag) {message}"
+
+    log_lines.append(line)
+
+    try:
+        with LOG_FILE.open("a") as file:
+            file.write(line + "\n")
+    except Exception:
+        pass
+
+def _safe_set(element, text):
+    """Push text into an element inside its own client context.
+
+    Only value-capable elements accept the right setter: labels
+    have set_text; input-family elements (textarea, number,
+    select, input) only have set_value. Picking whichever exists
+    keeps this helper type-safe for any element.
+
+    Everything is inside one try: reading `element.client`
+    itself raises RuntimeError once the element's client has
+    been deleted (e.g. a timer from an old webview connection
+    still firing after the page rebuilt) — that must stay a
+    quiet diagnostic, never a page-killing exception.
+    """
+
+    try:
+        with element.client:
+            setter = getattr(element, "set_text", None)
+
+            if setter is None:
+                setter = element.set_value
+
+            setter(text)
+
+    except RuntimeError as error:
+        if "deleted" in str(error):
+            _log_diag(
+                "push skipped: the view's client was deleted "
+                "(page rebuilt since); that view will not update"
+            )
+
+        else:
+            _log_diag(f"push failed: {error!r}")
+
+    except ValueError:
+        _log_diag(
+            "push skipped: the view's client was deleted "
+            "(page rebuilt?); that view will not update"
+        )
+
+    except Exception as error:
+        _log_diag(f"push failed: {error!r}")
+
+def _update_log_view():
+    """Push the current log lines into the Logs-tab textarea.
+
+    NOTE: ui.textarea is a value element and has no set_text —
+    that silent failure was the frozen Logs tab. The correct call
+    is set_value, scheduled in the element's own client context.
+    """
+
+    view = log_textarea
+
+    if view is None:
+        _log_diag("log view not built; nothing to push into")
+
+        return
+
+    text = "\n".join(log_lines[-500:])
+
+    try:
+        with view.client:
+            view.set_value(text)
+
+    except ValueError:
+        _log_diag(
+            "push skipped: the view's client was deleted "
+            "(page rebuilt?); that view will not update"
+        )
+
+    except Exception as error:
+        _log_diag(f"log push failed: {error!r}")
+
+def clear_logs():
+    log_lines.clear()
+
+    try:
+        LOG_FILE.write_text("")
+    except Exception as error:
+        _log_diag(f"could not clear log file: {error}")
+
+    _log_diag("clear clicked; view push attempted")
+
+    _update_log_view()
+
+# ============================================================
+# Log parsing
+# ============================================================
+#
+# Popup notifications for error-looking OpenFlight process
+# output, throttled so an error burst shows one toast instead
+# of flooding the kiosk.
+
+LOG_ERROR_RE = re.compile(
+    r"traceback \(most recent call last\)"
+    r"|\berror\b"
+    r"|\bfatal\b"
+    r"|\bexception\b"
+    r"|\bfail(?:ed|ure)\b"
+    # Exception names like FileNotFoundError / RuntimeError,
+    # which carry no standalone "error" word boundary.
+    r"|\b\w+(?:Error|Exception)\b",
+    re.IGNORECASE,
+)
+
+ERROR_NOTIFY_COOLDOWN = 15.0
+ERROR_NOTIFY_MAXCHARS = 140
+
+# Lines known to be benign GPU/browser chatter (Electron's VA-API
+# and Xlib probes fail on every Pi kiosk launch, fall back to
+# software rendering, and never affect functionality). They match
+# the error patterns but must not raise a toast.
+BENIGN_NOISE_RE = re.compile(
+    r"\bXlib:"
+    r"|\bDRI2\b"
+    r"|\blibva\b"
+    r"|\bvaapi\b"
+    r"|\bvaInitialize\b"
+    r"|\bvaGetDriverNames\b",
+    re.IGNORECASE,
+)
+
+last_error_popup = {"at": 0.0}
+
+def maybe_notify_log_error(line):
+    """Show a popup if a process-output line looks like an error."""
+
+    text = line.strip()
+
+    if not text or not LOG_ERROR_RE.search(text):
+        return
+
+    if BENIGN_NOISE_RE.search(text):
+        return
+
+    now = monotonic()
+
+    if now - last_error_popup["at"] < ERROR_NOTIFY_COOLDOWN:
+        return
+
+    last_error_popup["at"] = now
+
+    if len(text) > ERROR_NOTIFY_MAXCHARS:
+        text = text[: ERROR_NOTIFY_MAXCHARS - 3] + "..."
+
+    try:
+        # timeout=0 keeps the toast up until dismissed, so a
+        # failure is still on screen long after the error burst.
+        notify(
+            f"OpenFlight: {text}",
+            type="negative",
+            timeout=0,
+            close_button="Dismiss",
+        )
+    except Exception as error:
+        # Never let a UI problem kill the process reader; the
+        # popup will recover on the next non-throttled hit.
+        log(f"Could not show error notification: {error}")
+
+# ============================================================
+# OPS243 tools
+# ============================================================
+#
+# Firmware and rolling-buffer checks run through the OpenFlight
+# repo's own venv so they use the same battle-tested driver the
+# server uses (including UART baud negotiation).
+
+OPS_CHECK_SCRIPT = r'''
+import json
+import sys
+
+try:
+    from openflight.ops243 import OPS243Radar
+except Exception as error:
+    print(json.dumps(
+        {"ok": False,
+         "error": f"openflight driver unavailable: {error}"}))
+    raise SystemExit(0)
+
+port = sys.argv[1] if len(sys.argv) > 1 else ""
+
+result = {}
+
+radar = None
+
+try:
+    radar = OPS243Radar(port=port or None)
+    radar.connect()
+
+    info = radar.get_info()
+
+    try:
+        mode = radar._send_command("G?")
+    except Exception:
+        mode = ""
+
+    result = {
+        "ok": True,
+        "port": radar.port,
+        "baud": radar.baud,
+        "info": {
+            key: value
+            for key, value in info.items()
+            if isinstance(value, (str, int, float, bool))
+        },
+        "mode_raw": (mode or "").strip()[:400],
+        "fw_minimum": ".".join(
+            str(part)
+            for part in getattr(
+                OPS243Radar,
+                "INTERNAL_TRIGGER_FIRMWARE_MINIMUM",
+                (),
+            )
+        ),
+    }
+
+except Exception as error:
+    result = {"ok": False, "error": str(error)}
+
+finally:
+    # Always hand the serial port back, even on failure, so the
+    # next OpenFlight launch can grab it immediately.
+    try:
+        if radar is not None:
+            radar.disconnect()
+
+    except Exception:
+        pass
+
+print(json.dumps(result))
+'''
+
+def server_python():
+    """The OpenFlight repo venv's Python interpreter, if present."""
+
+    for parts in (
+        (".venv", "bin", "python"),
+        (".venv", "bin", "python3"),
+        (".venv", "Scripts", "python.exe"),
+    ):
+        candidate = SOURCE.joinpath(*parts)
+
+        if candidate.is_file():
+            return candidate
+
+    return None
+
+def _parse_ops_check_output(output):
+    """Return the last JSON line of the check script's output."""
+
+    for line in reversed((output or "").splitlines()):
+        line = line.strip()
+
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                pass
+
+    return None
+
+
+def _uv_sync_camera_extra_command():
+    """The exact install the kiosk runs for camera support."""
+
+    return [
+        bash_executable(), "-c",
+        'export PATH="$HOME/.local/bin:$PATH"; '
+        'export UV_PYTHON=/usr/bin/python3; '
+        'uv sync --extra camera --quiet',
+    ]
+
+
+async def ensure_camera_packages():
+    """Make cv2 + picamera2 simply work: probe, install if missing."""
+
+    python = await asyncio.to_thread(server_python)
+
+    if python is None:
+        return None
+
+    # Probe exactly the way the scan script imports: the system
+    # dist-packages path must be exposed, or picamera2 (an OS
+    # package, not a pip one) is invisible even when installed.
+    probe_code = (
+        "import sys\n"
+        'dist = "/usr/lib/python3/dist-packages"\n'
+        "if dist not in sys.path:\n"
+        "    sys.path.append(dist)\n"
+        "import cv2, picamera2\n"
+    )
+
+    probe = await asyncio.to_thread(
+        subprocess.run,
+        [str(python), "-I", "-c", probe_code],
+        cwd=SOURCE,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+
+    if probe.returncode == 0:
+        return python
+
+    log("Camera packages missing - installing automatically...")
+
+    await run_command(
+        _uv_sync_camera_extra_command(),
+        cwd=SOURCE,
+        timeout=600,
+    )
+
+    probe = await asyncio.to_thread(
+        subprocess.run,
+        [str(python), "-I", "-c", probe_code],
+        cwd=SOURCE,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+
+    return python if probe.returncode == 0 else None
+
+
+async def run_ops_check():
+    """Check OPS243 firmware version and rolling-buffer state."""
+
+    if not is_installed():
+        notify("Install OpenFlight first.", type="negative")
+        return
+
+    python = await asyncio.to_thread(server_python)
+
+    if python is None:
+        notify(
+            "OpenFlight venv not found. Run setup first.",
+            type="negative",
+        )
+        return
+
+    pending_error = flush_pending_settings()
+
+    if pending_error:
+        ui.notify(f"Blocked: {pending_error}", type="negative")
+        return
+
+    port = (settings.get("ops_port") or "").strip()
+
+    log(f"Checking OPS243 on {port or 'USB auto-detect'}...")
+
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [
+                str(python),
+                "-I",
+                "-c",
+                OPS_CHECK_SCRIPT,
+                port,
+            ],
+            cwd=SOURCE,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        log("OPS check timed out.")
+
+        notify(
+            "OPS check timed out.",
+            type="warning",
+        )
+        return
+
+    data = _parse_ops_check_output(result.stdout)
+
+    if data is None:
+        detail = (result.stdout or "").strip()[:160]
+
+        log(f"OPS check failed: {detail}")
+
+        notify("Could not read the OPS243.", type="negative",
+                  timeout=0, close_button="Dismiss")
+        return
+
+    if not data.get("ok"):
+        error = str(data.get("error", "unknown error"))
+
+        log(f"OPS check error: {error}")
+
+        notify(
+            f"OPS243: {error[:100]}",
+            type="negative",
+            timeout=0,
+            close_button="Dismiss",
+        )
+        return
+
+    mode_raw = str(data.get("mode_raw", ""))
+
+    # The board answers G? with human-readable JSON, e.g.
+    # {"OperationMode":"Continuous Sampling Mode"}. "Continuous
+    # Sampling" is what the GC command (rolling buffer, used by
+    # OpenFlight's capture path) reports; CW/speed modes are the
+    # non-rolling-buffer states.
+    lowered_mode = mode_raw.lower()
+
+    if "continuous" in lowered_mode:
+        state = "Rolling buffer / continuous sampling (GC)"
+
+    elif "cw" in lowered_mode or "speed" in lowered_mode:
+        state = "CW / speed streaming (GS) - not rolling buffer"
+
+    else:
+        state = "Mode unknown"
+
+    firmware = str(data.get("info", {}).get("Version", "unknown"))
+    minimum = str(data.get("fw_minimum", ""))
+
+    report = "\n".join([
+        f"Port: {data.get('port')} @ {data.get('baud')} baud",
+        f"Firmware: {firmware}",
+        f"Internal trigger needs >= {minimum}"
+        if minimum else "",
+        f"Mode: {state}",
+        f"Raw reply: {mode_raw[:120]}" if mode_raw else "",
+    ])
+
+    log(report.replace("\n", " | "))
+
+    notify("OPS243 checked. See Hardware for details.",
+              type="positive", timeout=3)
+
+    ops_result_label.set_text(report)
+
+# ============================================================
+# Battery check
+# ============================================================
+#
+# Detects a Geekworm-style UPS (X1202/X1206: MAX17043 fuel gauge
+# at I2C 0x36 + GPIO6 AC-detect) through the same OpenFlight
+# power reader the --battery flag uses. Read-only probe.
+
+BATTERY_CHECK_SCRIPT = r'''
+import json
+import sys
+
+try:
+    from openflight.power.factory import create_power_reader
+except Exception as error:
+    print(json.dumps(
+        {"ok": False, "available": False,
+         "error": f"power module unavailable: {error}"}))
+    raise SystemExit(0)
+
+provider = sys.argv[1] if len(sys.argv) > 1 else "geekworm"
+
+result = {"ok": False, "provider": provider,
+          "available": False}
+
+reader = None
+
+try:
+    reader = create_power_reader(provider)
+    sample = reader.read()
+
+    result = {
+        "ok": True,
+        "available": True,
+        "provider": provider,
+        "battery_percent": round(sample.battery_percent, 1),
+        "battery_voltage_v": round(sample.battery_voltage_v, 3),
+        "external_power": sample.external_power,
+    }
+
+except Exception as error:
+    result["error"] = str(error)
+
+finally:
+    try:
+        if reader is not None:
+            reader.close()
+
+    except Exception:
+        pass
+
+print(json.dumps(result))
+'''
+
+async def run_battery_check():
+    """Probe for a Geekworm UPS via OpenFlight's power reader."""
+
+    if not is_installed():
+        notify("Install OpenFlight first.", type="negative")
+        return
+
+    python = await asyncio.to_thread(server_python)
+
+    if python is None:
+        notify(
+            "OpenFlight venv not found. Run setup first.",
+            type="negative",
+        )
+        return
+
+    provider = "geekworm"
+
+    log(f"Checking for battery ({provider} provider)...")
+
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [
+                str(python),
+                "-I",
+                "-c",
+                BATTERY_CHECK_SCRIPT,
+                provider,
+            ],
+            cwd=SOURCE,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        log("Battery check timed out.")
+
+        notify(
+            "Battery check timed out.",
+            type="warning",
+        )
+        return
+
+    data = _parse_ops_check_output(result.stdout)
+
+    if data is None:
+        detail = (result.stdout or "").strip()[:160]
+
+        log(f"Battery check failed: {detail}")
+
+        notify("Battery check failed.", type="warning")
+        return
+
+    if data.get("ok"):
+        percent = data.get("battery_percent")
+        voltage = data.get("battery_voltage_v")
+
+        if data.get("external_power"):
+            power_text = "external power: plugged in"
+        else:
+            power_text = "external power: on battery"
+
+        report = (
+            f"Battery detected: {percent}% @ {voltage}V "
+            f"({power_text})"
+        )
+
+        notify(
+            f"Battery: {percent}% @ {voltage}V",
+            type="positive",
+            timeout=3,
+        )
+
+    else:
+        error = str(data.get("error", "no response"))
+
+        report = f"Battery not detected: {error}"
+
+        log(f"Battery check: {report}")
+
+        notify(
+            "No battery detected.",
+            type="info",
+            timeout=3,
+        )
+
+    log(report)
+
+    battery_result_label.set_text(report)
+
+# ============================================================
+# Camera driver check
+# ============================================================
+#
+# OpenFlight uses a patched ov9282 kernel module (the high-speed
+# OV9281 driver, installed by scripts/setup/install_ov9281_high
+# _speed_driver.sh). The stock module backup left beside it is
+# the install marker; /sys/module reports what is loaded; and
+# libcamera enumeration shows the sensor the kernel bound.
+
+CAMERA_CHECK_SCRIPT = r'''
+import json
+import os
+import platform
+import subprocess
+import sys
+
+result = {"ok": True, "platform": platform.system()}
+
+if platform.system() != "Linux":
+    result["ok"] = False
+    result["error"] = "only meaningful on the Raspberry Pi"
+    print(json.dumps(result))
+    raise SystemExit(0)
+
+kernel = platform.release()
+
+try:
+    module_path = subprocess.run(
+        ["modinfo", "-n", "ov9282"],
+        capture_output=True, text=True, timeout=10,
+    ).stdout.strip()
+except Exception:
+    module_path = ""
+
+module_exists = bool(module_path) and os.path.isfile(module_path)
+
+stock_backup = (
+    f"{module_path}.openflight-stock-{kernel}"
+    if module_exists
+    else ""
+)
+
+result = {
+    "ok": True,
+    "kernel": kernel,
+    "module": module_path,
+    "module_found": module_exists,
+    "stock_backup": bool(stock_backup) and os.path.isfile(stock_backup),
+    "loaded": os.path.isdir("/sys/module/ov9282"),
+}
+
+# Camera enumeration: rpicam-hello --list-cameras is the
+# Raspberry Pi's own listing tool (no Python bindings needed).
+import re
+
+cameras = []
+
+try:
+    hello = subprocess.run(
+        ["rpicam-hello", "--list-cameras"],
+        capture_output=True, text=True, timeout=20,
+    )
+
+    if hello.returncode != 0:
+        hello = subprocess.run(
+            ["libcamera-hello", "--list-cameras"],
+            capture_output=True, text=True, timeout=20,
+        )
+
+    for line in (hello.stdout or "").splitlines():
+        match = re.match(r"\s*(\d+)\s*:\s*(\w+)", line)
+
+        if match:
+            cameras.append({
+                "id": match.group(1),
+                "model": match.group(2),
+                "location": line.strip()[:90],
+            })
+
+except Exception as error:
+    result["rpicam_error"] = str(error)
+
+result["cameras"] = cameras
+
+# Secondary probe via picamera2, mirroring OpenFlight's
+# ensure_picamera2_import_path (dist-packages append), for the
+# extra detail the Python stack can add.
+try:
+    if "/usr/lib/python3/dist-packages" not in sys.path:
+        sys.path.append("/usr/lib/python3/dist-packages")
+
+    # picamera2's own import fix needs its package dir first.
+    import picamera2
+
+    sys.path.append(
+        os.path.dirname(os.path.dirname(picamera2.__file__))
+    )
+
+    from picamera2 import Picamera2
+
+    for camera in Picamera2.global_camera_info()[:4]:
+        entry = {
+            "model": str(camera.get("Model", "?")),
+            "id": str(camera.get("Id", "?")),
+            "location": str(camera.get("Location", "?")),
+        }
+
+        if entry not in cameras:
+            cameras.append(entry)
+
+except Exception as error:
+    result["picamera_error"] = str(error)
+
+print(json.dumps(result))
+'''
+
+# ============================================================
+# IWR6843 connectivity check
+# ============================================================
+#
+# Uses the same detection handshake as the production driver:
+# open each candidate serial port DTR/RTS-safe, send `help`,
+# and look for `sensorStart` (the mmWave CLI banner) in the
+# reply. Read-only; every port is closed again afterwards.
+
+IWR_CHECK_SCRIPT = r'''
+import json
+import sys
+import time
+
+try:
+    from openflight.iwr6843.driver import IWR6843Radar, open_port
+except Exception as error:
+    print(json.dumps(
+        {"ok": False,
+         "error": f"openflight driver unavailable: {error}"}))
+    raise SystemExit(0)
+
+result = {"ok": True, "detected": False, "port": None}
+
+try:
+    port = IWR6843Radar.detect_port()
+
+    explicit = sys.argv[1] if len(sys.argv) > 1 else ""
+
+    if not port and explicit:
+        ser = None
+
+        try:
+            ser = open_port(explicit)
+            ser.reset_input_buffer()
+            ser.write(b"help\n")
+
+            reply = b""
+            deadline = time.time() + 1.5
+
+            while time.time() < deadline and b"sensorStart" not in reply:
+                reply += ser.read(512)
+
+            if b"sensorStart" in reply:
+                port = explicit
+
+        finally:
+            if ser is not None:
+                ser.close()
+
+    result["port"] = port
+    result["detected"] = bool(port)
+
+except Exception as error:
+    result = {"ok": False, "detected": False, "error": str(error)}
+
+print(json.dumps(result))
+'''
+
+async def run_iwr_check():
+    """Check whether an IWR6843 answers the mmWave CLI handshake."""
+
+    if not is_installed():
+        ui.notify("Install OpenFlight first.", type="negative")
+        return
+
+    python = await asyncio.to_thread(server_python)
+
+    if python is None:
+        ui.notify(
+            "OpenFlight venv not found. Run setup first.",
+            type="negative",
+        )
+        return
+
+    # Passing the OPS port would send `help` into the radar's
+    # CLI port only; the IWR lives on its own USB/UART. Auto
+    # detection scans the ttyUSB family, matching production.
+    log("Checking for IWR6843...")
+
+    data = await _run_hw_check(IWR_CHECK_SCRIPT, [], 30)
+
+    if data is None:
+        log("IWR check failed (timeout or driver missing).")
+
+        ui.notify(
+            "IWR check failed. See logs.",
+            type="warning",
+        )
+        return
+
+    if not data.get("ok"):
+        error = str(data.get("error", "unknown"))
+
+        log(f"IWR check error: {error}")
+
+        ui.notify(
+            f"IWR check: {error[:100]}",
+            type="negative",
+            timeout=0,
+            close_button="Dismiss",
+        )
+        return
+
+    if data.get("detected"):
+        report = f"IWR6843 detected on {data.get('port')}"
+
+        ui.notify(
+            "IWR6843 found.",
+            type="positive",
+            timeout=3,
+        )
+    else:
+        report = "IWR6843 not detected (no CLI reply on ttyUSB*)"
+
+        ui.notify(
+            "IWR6843 not detected.",
+            type="info",
+            timeout=3,
+        )
+
+    log(report)
+
+    iwr_result_label.set_text(report)
+
+async def run_camera_check():
+    """Check the OV9281/OV9282 kernel driver and sensor binding."""
+
+    if not is_installed():
+        notify("Install OpenFlight first.", type="negative")
+        return
+
+    python = await asyncio.to_thread(server_python)
+
+    if python is None:
+        notify(
+            "OpenFlight venv not found. Run setup first.",
+            type="negative",
+        )
+        return
+
+    log("Checking camera driver...")
+
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [
+                str(python),
+                "-I",
+                "-c",
+                CAMERA_CHECK_SCRIPT,
+            ],
+            cwd=SOURCE,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        log("Camera check timed out.")
+
+        notify(
+            "Camera check timed out.",
+            type="warning",
+        )
+        return
+
+    data = _parse_ops_check_output(result.stdout)
+
+    if data is None:
+        detail = (result.stdout or "").strip()[:160]
+
+        log(f"Camera check failed: {detail}")
+
+        notify(
+            "Camera check failed.",
+            type="warning",
+        )
+        return
+
+    if not data.get("ok"):
+        notify(
+            f"Camera check: {str(data.get('error'))[:80]}",
+            type="warning",
+        )
+        return
+
+    if data.get("stock_backup"):
+        if data.get("loaded"):
+            state = (
+                "OpenFlight high-speed driver installed and "
+                "loaded for the running kernel"
+            )
+        else:
+            state = (
+                "High-speed driver installed but NOT loaded "
+                "- reboot to switch over"
+            )
+    elif data.get("module_found"):
+        state = "Stock OV9282 module (high-speed patch not applied)"
+    else:
+        state = "ov9282 module not found"
+
+    cameras = data.get("cameras") or []
+
+    if cameras:
+        camera_text = ", ".join(
+            f"{item['model']} (id {item['id']})"
+            for item in cameras
+        )
+    else:
+        camera_text = "none detected"
+
+    report = "\n".join(filter(None, [
+        f"Driver: {state}",
+        f"Camera(s): {camera_text}",
+        f"Kernel: {data.get('kernel')}"
+        if data.get("kernel") else "",
+        str(data.get("picamera_error", ""))[:120],
+    ]))
+
+    log(report.replace("\n", " | "))
+
+    ok = bool(cameras) and data.get("stock_backup") and data.get("loaded")
+
+    if ok:
+        notify(
+            "Camera driver OK.",
+            type="positive",
+            timeout=3,
+        )
+    else:
+        notify(
+            "Camera driver needs attention. See details.",
+            type="warning",
+            timeout=4,
+        )
+
+    camera_result_label.set_text(report)
+
+
+# ============================================================
+# Command execution
+# ============================================================
+
+async def run_command(command, cwd=None, timeout=300):
+    """Execute a command asynchronously."""
+
+    command = [str(arg) for arg in command]
+
+    log("$ " + " ".join(command))
+
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            command,
+            cwd=cwd or ROOT,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            check=False,
+            timeout=timeout,
+        )
+
+        output = result.stdout or ""
+
+        for line in output.splitlines():
+            log(line)
+
+        if result.returncode != 0:
+            log(f"Command failed: exit code {result.returncode}")
+
+        return result.returncode == 0, output.splitlines()
+
+    except subprocess.TimeoutExpired:
+        log("Command timed out.")
+        return False, []
+
+    except Exception as error:
+        log(f"Command error: {error}")
+        return False, []
+
+# ============================================================
+# OpenFlight detection
+# ============================================================
+
+def is_installed():
+    return (SOURCE / ".git").is_dir()
+
+def is_running():
+    return process is not None and process.poll() is None
+
+# ============================================================
+# Serial port detection
+# ============================================================
+
+def list_serial_ports():
+    """Available serial ports as {device: label}.
+
+    pyserial enumerates USB/PCI-attached ports; on single-board
+    computers the on-board UART nodes (the Pi's /dev/ttyAMA0,
+    /dev/serial0 alias, ttyAMA* and friends) are not bus devices,
+    so common /dev nodes are scanned as well.
+    """
+
+    ports = {}
+
+    try:
+        from serial.tools import list_ports
+
+        for port in sorted(
+            list_ports.comports(),
+            key=lambda item: item.device,
+        ):
+            extras = [
+                item
+                for item in (port.description, port.manufacturer)
+                if item and item != port.device
+            ]
+
+            label = port.device
+
+            if extras:
+                label += f" ({'; '.join(extras)})"
+
+            ports[port.device] = label
+
+    except ImportError:
+        log("pyserial unavailable; scanning /dev nodes only.")
+
+    if os.name != "nt":
+        import glob
+
+        patterns = (
+            "/dev/serial/by-id/*",
+            "/dev/serial0",
+            "/dev/serial1",
+            "/dev/ttyAMA*",
+            "/dev/ttyACM*",
+            "/dev/ttyUSB*",
+        )
+
+        for pattern in patterns:
+            for path in glob.glob(pattern):
+                if path in ports:
+                    continue
+
+                label = path
+
+                if "/serial/by-id/" in path:
+                    label += " (USB by-id alias)"
+
+                ports[path] = label
+
+    def sort_key(device):
+        name = device.lower()
+
+        if "ttyS" in name and "ttySAC" not in name:
+            return 2, name
+
+        if any(part in name for part in (
+            "acm", "usb", "ama", "serial",
+        )):
+            return 0, name
+
+        return 1, name
+
+    return dict(sorted(ports.items(), key=lambda kv: sort_key(kv[0])))
+
+# ============================================================
+# Git information
+# ============================================================
+
+def git_info():
+    """Get the actual installed Git version."""
+
+    info = {
+        "installed": False,
+        "branch": "Not installed",
+        "commit": "",
+        "short_commit": "",
+        "tag": "None",
+        "date": "",
+        "subject": "",
+        "modified": False,
+        "status": "Not installed",
+    }
+
+    if not is_installed():
+        return info
+
+    def git(*args):
+        result = subprocess.run(
+            ["git", *args],
+            cwd=SOURCE,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+
+        return result.stdout.strip()
+
+    try:
+        info["installed"] = True
+
+        info["branch"] = (
+            git("branch", "--show-current")
+            or "Detached HEAD"
+        )
+
+        info["commit"] = git(
+            "rev-parse", "HEAD"
+        )
+
+        info["short_commit"] = git(
+            "rev-parse", "--short", "HEAD"
+        )
+
+        info["date"] = git(
+            "show", "-s", "--format=%cI", "HEAD"
+        )
+
+        info["subject"] = git(
+            "show", "-s", "--format=%s", "HEAD"
+        )
+
+        try:
+            info["tag"] = git(
+                "describe",
+                "--tags",
+                "--exact-match",
+                "HEAD",
+            )
+        except Exception:
+            info["tag"] = "No matching tag"
+
+        info["modified"] = bool(
+            git("status", "--porcelain")
+        )
+
+        info["status"] = (
+            "Modified"
+            if info["modified"]
+            else "Clean"
+        )
+
+    except Exception as error:
+        info["branch"] = f"Git error: {error}"
+        info["status"] = "Unable to read Git information"
+
+    return info
+
+# ============================================================
+# Version UI
+# ============================================================
+
+def create_version_panel():
+    """Create a persistent version display."""
+
+    widgets = {}
+
+    ui.separator()
+
+    ui.label("INSTALLED VERSION").classes(
+        "of-section text-subtitle1 font-bold"
+    )
+
+    widgets["branch"] = ui.label("Branch: Checking...")
+    widgets["commit"] = ui.label("Commit: Checking...")
+    widgets["tag"] = ui.label("Tag: Checking...")
+    widgets["date"] = ui.label("Commit date: Checking...")
+    widgets["status"] = ui.label("Working tree: Checking...")
+
+    with ui.expansion("Full Git information").classes("w-full"):
+        widgets["full_commit"] = ui.label("")
+        widgets["subject"] = ui.label("")
+
+    ui.separator()
+
+    return widgets
+
+def update_version_panel(widgets, info=None):
+    """Update existing version labels without rebuilding UI."""
+
+    if info is None:
+        info = git_info()
+
+    updates = {}
+
+    if not info["installed"]:
+        updates = {
+            "branch": "OpenFlight is not installed.",
+            "commit": "",
+            "tag": "",
+            "date": "",
+            "status": "",
+            "full_commit": "",
+            "subject": "",
+        }
+
+    else:
+        formatted_date = info["date"]
+
+        try:
+            formatted_date = datetime.fromisoformat(
+                info["date"]
+            ).strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            pass
+
+        updates = {
+            "branch": f"Branch: {info['branch']}",
+            "commit": f"Commit: {info['short_commit']}",
+            "tag": f"Tag: {info['tag']}",
+            "date": f"Commit date: {formatted_date}",
+            "status": f"Working tree: {info['status']}",
+            "full_commit": f"Full commit SHA: {info['commit']}",
+            "subject": f"Commit message: {info['subject']}",
+        }
+
+    for name, text in updates.items():
+        label = widgets.get(name)
+
+        if label is not None:
+            _safe_set(label, text)
+
+# ============================================================
+# Dashboard
+# ============================================================
+
+def refresh_status():
+    """Refresh the dashboard version footer, the Install tab's
+    version panel and the configuration summary."""
+
+    info = git_info()
+
+    if info["installed"]:
+        line = (
+            f"{info['branch']} @ {info['short_commit']}"
+            f" — manager build {APP_STAMP}"
+        )
+    else:
+        line = "Not installed"
+
+    if install_version_widgets:
+        update_version_panel(install_version_widgets, info)
+
+    if dashboard_footer.get("line") is not None:
+        _safe_set(dashboard_footer["line"], line)
+
+    # Only refresh while the app's event loop is running; at
+    # import time the UI is still being built and no labels
+    # exist to update yet.
+    if core.loop is not None:
+        update_config_summary()
+
+def create_config_summary():
+    """Build the dashboard configuration summary labels.
+
+    Plain labels updated via set_text: cross-task safe, unlike
+    refreshable views which depend on their creation slot.
+    """
+
+    config_summary_labels.clear()
+
+    for name in (
+        "trigger", "ops_port", "iwr6843", "ble",
+        "mock", "extra_args", "flags", "port",
+    ):
+        config_summary_labels[name] = ui.label("")
+
+    update_config_summary()
+
+def update_config_summary():
+    """Set the dashboard configuration summary text."""
+
+    flag_values = settings.get("flags") or {}
+
+    active_flags = []
+
+    for _group_name, entries in ADVANCED_FLAG_GROUPS:
+        for key, kind, _hint, _choices in entries:
+            value = flag_values.get(key)
+
+            if value in (None, "", False):
+                continue
+
+            if key == "ballistics_model":
+                active_flags.append(
+                    "--ballistics"
+                    if value == "physics"
+                    else "--no-ballistics"
+                )
+
+            elif kind == "bool":
+                active_flags.append(flag_name(key))
+
+            else:
+                # Value-carrying flags show their argument on the
+                # dashboard, exactly as they reach the launcher.
+                active_flags.append(
+                    f"{flag_name(key)} {value}"
+                )
+
+    values = {
+        "trigger": f"Trigger: {settings['trigger']}",
+        "ops_port": (
+            f"OPS port: {settings['ops_port'] or 'Auto detect'}"
+        ),
+        "iwr6843": (
+            "IWR6843: "
+            + ("Enabled" if settings["iwr6843"] else "Disabled")
+        ),
+        "ble": (
+            "Bluetooth LE: "
+            + ("On" if settings.get("ble") else "Off")
+        ),
+        "mock": (
+            "Mock mode: "
+            + ("On" if settings["mock"] else "Off")
+        ),
+        "extra_args": (
+            f"Extra args: {settings['extra_args'] or 'None'}"
+        ),
+        "flags": (
+            "Extra CLI flags: "
+            + (" ".join(active_flags) if active_flags else "None")
+        ),
+        "port": (
+            f"Control Center port: {settings['web_port']}"
+        ),
+    }
+
+    for name, text in values.items():
+        label = config_summary_labels.get(name)
+
+        if label is not None:
+            _safe_set(label, text)
+
+# ============================================================
+# Git branch discovery
+# ============================================================
+
+async def get_git_branches():
+    """Retrieve available remote branches."""
+
+    success, output = await run_command(
+        [
+            "git",
+            "ls-remote",
+            "--heads",
+            "https://github.com/open-flight/openflight.git",
+        ],
+        cwd=ROOT,
+        timeout=30,
+    )
+
+    if not success:
+        return ["main"]
+
+    branches = []
+
+    for line in output:
+        parts = line.split()
+
+        if len(parts) == 2:
+            ref = parts[1]
+
+            if ref.startswith("refs/heads/"):
+                branches.append(
+                    ref[len("refs/heads/"):]
+                )
+
+    return sorted(
+        set(branches),
+        key=lambda name: (
+            name != "main",
+            name.lower(),
+        ),
+    ) or ["main"]
+
+# ============================================================
+# Installation
+# ============================================================
+
+async def install_openflight():
+    """Clone OpenFlight from GitHub."""
+
+    if is_installed():
+        log("OpenFlight is already installed.")
+        refresh_status()
+        return
+
+    if SOURCE.exists() and any(SOURCE.iterdir()):
+        log("Installation directory is not empty.")
+        notify(
+            "Installation directory is not empty.",
+            type="negative",
+        )
+        return
+
+    branch = branch_input.value or "main"
+
+    settings["branch"] = branch
+    save_settings()
+
+    log(f"Installing OpenFlight branch: {branch}")
+
+    if SOURCE.exists():
+        SOURCE.rmdir()
+
+    success, _ = await run_command(
+        [
+            "git",
+            "clone",
+            "--branch",
+            branch,
+            "--single-branch",
+            "https://github.com/open-flight/openflight.git",
+            str(SOURCE),
+        ],
+        cwd=ROOT,
+    )
+
+    if success:
+        log("OpenFlight installed successfully.")
+
+        info = await asyncio.to_thread(git_info)
+
+        log(f"Installed branch: {info['branch']}")
+        log(f"Installed commit: {info['commit']}")
+
+        notify(
+            "OpenFlight installed successfully.",
+            type="positive",
+        )
+    else:
+        log("OpenFlight installation failed.")
+
+        notify(
+            "Installation failed. Check logs.",
+            type="negative",
+        )
+
+    refresh_status()
+
+# ============================================================
+# Updating
+# ============================================================
+
+async def update_openflight():
+    """Update OpenFlight using a safe Git fast-forward."""
+
+    if not is_installed():
+        notify(
+            "Install OpenFlight first.",
+            type="negative",
+        )
+        return
+
+    if is_running():
+        notify(
+            "Stop OpenFlight before updating.",
+            type="negative",
+        )
+        return
+
+    branch = branch_input.value or "main"
+
+    settings["branch"] = branch
+    save_settings()
+
+    timestamp = datetime.now().strftime(
+        "%Y%m%d-%H%M%S"
+    )
+
+    if SETTINGS_FILE.exists():
+        shutil.copy2(
+            SETTINGS_FILE,
+            BACKUPS / f"settings-{timestamp}.json",
+        )
+
+    log(f"Updating OpenFlight to branch: {branch}")
+
+    # Fetch remote branches and tags.
+    success, _ = await run_command(
+        [
+            "git",
+            "fetch",
+            "origin",
+            "--prune",
+            "--tags",
+        ],
+        cwd=SOURCE,
+    )
+
+    if not success:
+        log("Git fetch failed.")
+        refresh_status()
+        return
+
+    # Confirm selected branch exists remotely.
+    success, _ = await run_command(
+        [
+            "git",
+            "show-ref",
+            "--verify",
+            f"refs/remotes/origin/{branch}",
+        ],
+        cwd=SOURCE,
+    )
+
+    if not success:
+        log(f"Remote branch does not exist: {branch}")
+        refresh_status()
+        return
+
+    # Switch branches if necessary.
+    current_branch = (
+        await asyncio.to_thread(git_info)
+    )["branch"]
+
+    if current_branch != branch:
+        local_exists = subprocess.run(
+            [
+                "git",
+                "show-ref",
+                "--verify",
+                "--quiet",
+                f"refs/heads/{branch}",
+            ],
+            cwd=SOURCE,
+            check=False,
+        ).returncode == 0
+
+        if local_exists:
+            success, _ = await run_command(
+                ["git", "checkout", branch],
+                cwd=SOURCE,
+            )
+        else:
+            success, _ = await run_command(
+                [
+                    "git",
+                    "checkout",
+                    "-b",
+                    branch,
+                    "--track",
+                    f"origin/{branch}",
+                ],
+                cwd=SOURCE,
+            )
+
+        if not success:
+            log("Could not switch branches.")
+            refresh_status()
+            return
+
+    # Fast-forward only. Never force-overwrite local commits.
+    success, _ = await run_command(
+        [
+            "git",
+            "pull",
+            "--ff-only",
+            "origin",
+            branch,
+        ],
+        cwd=SOURCE,
+    )
+
+    if success:
+        info = await asyncio.to_thread(git_info)
+
+        log("OpenFlight update completed.")
+        log(f"Branch: {info['branch']}")
+        log(f"Commit: {info['commit']}")
+        log(f"Tag: {info['tag']}")
+
+        notify(
+            f"Updated to {info['short_commit']}",
+            type="positive",
+        )
+    else:
+        log("Update failed or could not fast-forward.")
+
+        notify(
+            "Update failed. Check logs.",
+            type="negative",
+        )
+
+    refresh_status()
+
+# ============================================================
+# Dependencies
+# ============================================================
+
+def bash_executable():
+    """Find a usable bash for running OpenFlight's shell scripts.
+
+    On Windows, PATH often finds the WSL launcher in System32, which
+    cannot read the Windows-path script argument. Prefer Git for
+    Windows' bash, then fall back to whatever `bash` resolves to
+    (which on Linux is simply bash).
+    """
+
+    bash = shutil.which("bash") or "bash"
+
+    if os.name != "nt" or "system32" not in bash.lower():
+        return bash
+
+    for candidate in (
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        / "Git" / "bin" / "bash.exe",
+
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+        / "Git" / "bin" / "bash.exe",
+
+        Path(os.environ.get("LOCALAPPDATA", ""))
+        / "Programs" / "Git" / "bin" / "bash.exe",
+    ):
+        if candidate.is_file():
+            return str(candidate)
+
+    log("Warning: only the WSL bash was found; "
+        "install Git for Windows for reliable script runs.")
+
+    return bash
+
+def hold_open_wrapper(script_args):
+    """Wrap a script run so its window survives after completion."""
+
+    inner = (
+        shlex.join(script_args)
+        + ' ; echo ; read -r -p "Setup finished. Press Enter to close..."'
+    )
+
+    return [bash_executable(), "-c", inner]
+
+def save_widget_values():
+    """Current values of every Settings-tab control.
+
+    Compared against saved_widget_values to detect unsaved
+    changes for the floating save button.
+    """
+
+    values = {
+        "ops_port": ops_port_input.value,
+        "trigger": trigger_input.value,
+        "iwr6843": iwr_checkbox.value,
+        "ble": ble_checkbox.value,
+        "mock": mock_checkbox.value,
+        # Key must not collide with the advanced flag registry's
+        # "web_port" (the kiosk --web-port flag).
+        "cc_port": web_port_input.value,
+        "extra_args": extra_args_input.value,
+    }
+
+    for key, widget in flag_controls.items():
+        values[key] = widget.value
+
+    return values
+
+async def run_full_setup():
+    """Launch the full interactive setup in a terminal window.
+
+    The one-time hardware walkthrough (OPS243 flash config, K-LD7
+    rules, battery, BLE, systemd auto-start) needs a real terminal
+    for its prompts and sudo, so it runs in its own window; the
+    manager stays responsive.
+    """
+
+    if not is_installed():
+        notify(
+            "Install OpenFlight first.",
+            type="negative",
+        )
+        return
+
+    script = SOURCE / "scripts" / "setup" / "setup.sh"
+
+    if not script.exists():
+        log(f"Setup script not found: {script}")
+
+        notify(
+            "Setup script not found. Update OpenFlight first.",
+            type="negative",
+        )
+        return
+
+    script_args = [bash_executable(), str(script)]
+
+    if settings["ops_port"]:
+        script_args.extend([
+            "--ops-port",
+            str(settings["ops_port"]),
+        ])
+
+    command = hold_open_wrapper(script_args)
+
+    log(
+        "Launching full interactive setup: "
+        + shlex.join(script_args)
+    )
+
+    launched = False
+
+    if os.name == "nt":
+        try:
+            subprocess.Popen(
+                command,
+                cwd=SOURCE,
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+            )
+
+            launched = True
+        except Exception as error:
+            log(f"Could not open a console window: {error}")
+    else:
+        for prefix in (
+            ["x-terminal-emulator", "-e"],
+            ["gnome-terminal", "--"],
+            ["konsole", "--hold", "-e"],
+            ["xterm", "-e"],
+        ):
+            if not shutil.which(prefix[0]):
+                continue
+
+            try:
+                subprocess.Popen(
+                    prefix + command,
+                    cwd=SOURCE,
+                )
+
+                log(f"Setup window opened via {prefix[0]}.")
+                launched = True
+                break
+
+            except Exception as error:
+                log(f"Could not launch {prefix[0]}: {error}")
+
+    if launched:
+        log("Answer the prompts in the setup window.")
+
+        notify(
+            "Full setup launched in a terminal window.",
+            type="positive",
+        )
+
+    else:
+        log("No terminal available. Run this manually:")
+        log("  cd " + str(SOURCE))
+        log("  " + shlex.join(script_args))
+
+        notify(
+            "Could not open a terminal; run setup manually. See logs.",
+            type="warning",
+        )
+
+async def install_dependencies():
+    """Run the OpenFlight setup script (dependencies only).
+
+    Uses --deps-only so the one-time interactive hardware
+    configuration is skipped; a GUI button has no way to answer
+    those prompts.
+    """
+
+    if not is_installed():
+        notify(
+            "Install OpenFlight first.",
+            type="negative",
+        )
+        return
+
+    setup_script = SOURCE / "scripts" / "setup" / "setup.sh"
+
+    if not setup_script.exists():
+        log(f"Setup script not found: {setup_script}")
+
+        notify(
+            "Setup script not found. Update OpenFlight first.",
+            type="negative",
+        )
+        return
+
+    log("Running OpenFlight setup (dependencies only)...")
+
+    # Blocking modal: the deploy takes minutes and the operator
+    # should not touch settings while the rig is mid-deploy.
+    stage = {"text": "Starting the setup script..."}
+
+    setup_modal = ui.dialog().props("persistent").style(
+        "width: min(90vw, 480px)"
+    )
+
+    with setup_modal, ui.card().classes("of-qr-card"):
+        with ui.row().classes("w-full justify-center"):
+            ui.spinner("dots", size="lg")
+
+        ui.label("Installing OpenFlight dependencies").classes(
+            "of-section text-subtitle1 font-bold"
+        )
+
+        status = ui.label(stage["text"]).classes(
+            "text-caption"
+        )
+
+        ui.label(
+            "This takes several minutes (Python, Node, UI build, "
+            "tests). Please leave this window open."
+        ).classes("text-caption opacity-60")
+
+    setup_modal.open()
+
+    async def update_stage():
+        """Mirror the currently running setup stage from the log."""
+
+        for line in reversed(log_lines[-40:]):
+            matched = setup_stage_from_log(line)
+
+            if matched:
+                if stage["text"] != matched:
+                    stage["text"] = matched
+                    _safe_set(status, matched)
+
+                break
+
+    stage_timer = ui.timer(1.0, update_stage)
+
+    pending_error = flush_pending_settings()
+
+    if pending_error:
+        stage_timer.active = False
+        setup_modal.close()
+
+        ui.notify(f"Blocked: {pending_error}", type="negative")
+        return
+
+    success, _ = await run_command(
+        [
+            bash_executable(),
+            str(setup_script),
+            "--deps-only",
+        ],
+        cwd=SOURCE,
+        timeout=900,
+    )
+
+    stage_timer.active = False
+    setup_modal.close()
+
+    if success:
+        notify(
+            "Dependencies installed.",
+            type="positive",
+        )
+    else:
+        notify(
+            "Setup failed. Check logs.",
+            type="negative",
+            timeout=0,
+            close_button="Dismiss",
+        )
+
+_SETUP_STAGES = (
+    ("creating python virtual environment",
+     "Creating the Python environment..."),
+    ("installing python dependencies",
+     "Installing Python dependencies (this can take a few minutes)..."),
+    ("installing development dependencies",
+     "Installing development tools..."),
+    ("installing node.js dependencies",
+     "Installing the web UI packages (npm)..."),
+    ("> openflight-ui@1.0.0 build",
+     "Building the web UI..."),
+    ("running tests to verify installation",
+     "Verifying the installation (test suite)..."),
+    ("setup complete",
+     "Finishing up..."),
+)
+
+def setup_stage_from_log(line):
+    """Match a log line to a human setup stage, or None."""
+
+    lowered = (line or "").lower()
+
+    for marker, stage in _SETUP_STAGES:
+        if marker in lowered:
+            return stage
+
+    return None
+
+# ============================================================
+# OpenFlight configuration
+# ============================================================
+
+def flag_name(key):
+    """Turn a registry key into its CLI flag."""
+
+    return f"--{key.replace('_', '-')}"
+
+def build_command():
+    """Build the start-kiosk.sh launch command with all set flags.
+
+    The script consumes --web-port (kiosk port) and --ops-port
+    (radar port mapping) itself and forwards every other flag to
+    the OpenFlight server unchanged.
+    """
+
+    command = [
+        bash_executable(),
+        str(SOURCE / "scripts" / "start-kiosk.sh"),
+    ]
+
+    if settings["ops_port"]:
+        command.extend([
+            "--ops-port",
+            str(settings["ops_port"]),
+        ])
+
+    if settings.get("trigger"):
+        command.extend([
+            "--trigger",
+            str(settings["trigger"]),
+        ])
+
+    if settings["iwr6843"]:
+        command.append("--iwr6843")
+
+    if settings["mock"]:
+        command.append("--mock")
+
+    if settings.get("ble"):
+        command.append("--ble")
+
+    flag_values = settings.get("flags") or {}
+
+    for _group_name, entries in ADVANCED_FLAG_GROUPS:
+        for key, kind, _hint, _choices in entries:
+
+            if key == "ballistics_model":
+                model = flag_values.get("ballistics_model")
+                if model == "physics":
+                    command.append("--ballistics")
+                elif model == "legacy":
+                    command.append("--no-ballistics")
+                continue
+
+            value = flag_values.get(key)
+
+            # Unset means "let OpenFlight use its default".
+            if value in (None, "", False):
+                continue
+
+            if kind == "bool":
+                command.append(flag_name(key))
+
+            else:
+                command.append(flag_name(key))
+                command.append(str(value))
+
+    if settings["extra_args"].strip():
+        command.extend(
+            shlex.split(settings["extra_args"])
+        )
+
+    return command
+
+# ============================================================
+# Process management
+# ============================================================
+
+def native_window_guarded(action):
+    """Run a native-window action if the kiosk window exists.
+
+    Browser-mode sessions (and torn-down windows) simply skip
+    the window control; errors are logged, never fatal.
+    """
+
+    try:
+        window = app.native.main_window
+
+        if window is not None:
+            action(window)
+
+    except Exception as error:
+        log(f"Window control failed: {error}")
+
+def minimize_manager():
+    """Minimize the manager while OpenFlight owns the screen."""
+
+    native_window_guarded(lambda window: window.minimize())
+
+def restore_manager():
+    """Bring the manager back when OpenFlight is gone."""
+
+    native_window_guarded(lambda window: window.restore())
+
+async def read_process_output(proc):
+    """Read OpenFlight output in the background."""
+
+    global process, process_reader_task
+
+    try:
+        while True:
+            line = await asyncio.to_thread(
+                proc.stdout.readline
+            )
+
+            if not line:
+                break
+
+            text = line.rstrip()
+
+            log(text)
+            maybe_notify_log_error(text)
+
+        await asyncio.to_thread(proc.wait)
+
+        if proc.returncode:
+            log(f"OpenFlight exited with code {proc.returncode}.")
+
+            now = monotonic()
+
+            if now - last_error_popup["at"] >= ERROR_NOTIFY_COOLDOWN:
+                last_error_popup["at"] = now
+
+                notify(
+                    f"OpenFlight exited with code "
+                    f"{proc.returncode}.",
+                    type="negative",
+                    timeout=0,
+                    close_button="Dismiss",
+                )
+
+        else:
+            log("OpenFlight process stopped.")
+
+    except Exception as error:
+        log(f"Process reader error: {error}")
+
+    finally:
+        if process is proc:
+            process = None
+            process_reader_task = None
+
+        # OpenFlight is gone; give the screen back to the manager.
+        restore_manager()
+
+        # Status updates must never take the log reader down;
+        # UI errors are logged instead of fatal.
+        try:
+            refresh_status()
+
+        except Exception as error:
+            log(f"Could not refresh status: {error}")
+
+async def start_openflight():
+    """Launch start-kiosk.sh; OpenFlight stops itself."""
+
+    global process, process_reader_task, launching
+
+    # Guard against touch double-taps: the script's instance
+    # lock rejects a second server, but without this guard the
+    # manager would lose track of the first bash process.
+    if launching:
+        return
+
+    if is_running():
+        log("OpenFlight is already running.")
+        return
+
+    if not is_installed():
+        notify(
+            "Install OpenFlight first.",
+            type="negative",
+        )
+        return
+
+    launching = True
+
+    try:
+        # Commit anything typed within the autosave settle window
+        # so the launch uses exactly what the UI shows.
+        pending_error = flush_pending_settings()
+
+        if pending_error:
+            ui.notify(
+                f"Start blocked: {pending_error}",
+                type="negative",
+                timeout=0,
+                close_button="Dismiss",
+            )
+            return
+
+        command = build_command()
+
+        log("Starting OpenFlight...")
+        log("$ " + " ".join(command))
+
+        # The manager's own venv must not leak into the kiosk
+        # launcher: uv would warn that it does not match the
+        # OpenFlight project environment.
+        launch_env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("VIRTUAL_ENV")
+        }
+
+        launch_env["PYTHONUNBUFFERED"] = "1"
+
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=SOURCE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                env=launch_env,
+            )
+
+            # Run the reader inside the client's slot context so
+            # the UI calls it makes (log view, notifications)
+            # resolve; a bare asyncio task has no slot and every
+            # UI call would fail with "slot stack is empty".
+            process_reader_task = background_tasks.create(
+                read_process_output(process),
+                name="openflight-process-reader",
+                context=ui.context.client,
+            )
+
+            log(f"OpenFlight started. PID: {process.pid}")
+
+            # Minimize only after a real spawn; the reader task
+            # restores the window whenever OpenFlight exits.
+            minimize_manager()
+
+            notify(
+                "OpenFlight launched.",
+                type="positive",
+                timeout=2,
+            )
+
+        except Exception as error:
+            log(f"Could not start OpenFlight: {error}")
+
+            notify(
+                "Could not start OpenFlight.",
+                type="negative",
+            )
+
+        refresh_status()
+
+    finally:
+        launching = False
+
+# ============================================================
+# Settings
+# ============================================================
+
+def apply_configuration():
+    """Validate and persist the Settings-tab controls.
+
+    Returns None on success, or an error message that the
+    autosave indicator can show.
+    """
+
+    try:
+        if web_port_input.value is None:
+            raise ValueError("Control Center port is empty")
+
+        web_port = int(web_port_input.value)
+
+        if not 1 <= web_port <= 65535:
+            raise ValueError("Invalid Control Center port")
+
+        ops_port = (ops_port_input.value or "").strip()
+
+        # The OPS "port" is a serial device (e.g. /dev/ttyAMA0,
+        # /dev/serial/by-id/..., COM3), not a TCP port number.
+        # Only reject emptiness quirks and characters that could
+        # not appear in any real device path.
+        if ops_port:
+            bad_chars = [
+                char
+                for char in ops_port
+                if not (
+                    char.isalnum()
+                    or char in "/:\\._-"
+                )
+            ]
+
+            if bad_chars:
+                raise ValueError(
+                    "Invalid OPS243 serial port "
+                    f"({''.join(sorted(set(bad_chars)))[:10]!r})"
+                )
+
+        old_port = settings["web_port"]
+
+        settings["branch"] = branch_input.value or "main"
+        settings["web_port"] = web_port
+        settings["ops_port"] = ops_port
+        settings["trigger"] = trigger_input.value
+        settings["iwr6843"] = iwr_checkbox.value
+        settings["mock"] = mock_checkbox.value
+        settings["ble"] = ble_checkbox.value
+        settings["extra_args"] = extra_args_input.value
+
+        settings["flags"] = save_flag_values()
+
+        save_settings()
+
+        update_config_summary()
+
+        saved_widget_values.clear()
+        saved_widget_values.update(save_widget_values())
+
+        log("Configuration autosaved.")
+
+        if settings["web_port"] != old_port:
+            notify(
+                "Port change applies after the Control Center restarts.",
+                type="warning",
+                timeout=4,
+            )
+
+        return None
+
+    except (ValueError, TypeError) as error:
+        return str(error)
+
+# ============================================================
+# Advanced flag UI
+# ============================================================
+
+def create_flag_input(key, kind, hint, choices=None):
+    """Create one advanced-flag control in the Settings tab."""
+
+    saved = (settings.get("flags") or {}).get(key)
+
+    if key == "ballistics_model":
+        label = "--ballistics / --no-ballistics"
+    else:
+        label = flag_name(key)
+
+    with ui.column().classes("w-full gap-0 mb-2"):
+        if kind == "bool":
+            widget = ui.checkbox(label, value=bool(saved))
+
+        elif kind == "choice":
+            if key == "ballistics_model":
+                options = {"": "Default", **choices}
+            else:
+                options = {"": "Default"}
+                for item in choices:
+                    options[item] = item
+
+            widget = ui.select(
+                options,
+                label=label,
+                value=saved if saved else "",
+            ).classes("w-full")
+
+        elif kind in ("int", "float"):
+            widget = ui.number(
+                label,
+                value=saved,
+            ).classes("w-full")
+
+        else:
+            widget = ui.input(
+                label,
+                value=saved if saved else "",
+            ).classes("w-full")
+
+        ui.label(hint).classes("text-caption opacity-60")
+
+    flag_controls[key] = widget
+
+    return widget
+
+def save_flag_values():
+    """Collect and validate advanced flag values from the UI.
+
+    Returns the dict to store, or raises ValueError on bad input.
+    """
+
+    values = {}
+
+    for _group_name, entries in ADVANCED_FLAG_GROUPS:
+        for key, kind, _hint, _choices in entries:
+            raw = flag_controls[key].value
+
+            if kind == "bool":
+                # Store booleans explicitly, even when False. If
+                # unset flags were omitted instead, DEFAULT_
+                # SETTINGS flags would silently re-enable them
+                # (absent == "use default") on the next start.
+                values[key] = bool(raw)
+                continue
+
+            if kind in ("int", "float"):
+                if raw is None or raw == "":
+                    # Explicitly unset: stored as null so it stays
+                    # unset after the defaults merge on reload.
+                    values[key] = None
+                    continue
+
+                try:
+                    number = float(raw)
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        f"{flag_name(key)} needs a number"
+                    )
+
+                values[key] = (
+                    int(number)
+                    if kind == "int"
+                    else number
+                )
+
+                continue
+
+            # Any flag with a value (text/choice): an empty entry
+            # is stored as "" so switching back to "Default" is a
+            # persisted choice, not an invitation for the default
+            # to resurrect on the next load.
+            values[key] = (
+                str(raw) if raw is not None else ""
+            ).strip()
+
+    return values
+
+# ============================================================
+# Settings export / import
+# ============================================================
+
+SETTINGS_FILE_TYPES = ("JSON files (*.json)",)
+
+# QR handoff between the manager and a phone: the whole settings
+# payload is compact JSON, zlib-deflated and base64url'd. The
+# current payload (OFQ1) carries ALL settings with compacted key
+# names, so a rig's full configuration transfers exactly as-is
+# even when the receiving rig has different defaults; the legacy
+# formats (OFM1 full, OFD1 delta) remain decode-able.
+QR_PAYLOAD_PREFIX = "OFM1:"
+QR_DELTA_PREFIX = "OFD1:"
+QR_COMPACT_PREFIX = "OFC1:"
+QR_SCREEN_SIZE = "min(70vh, 62vw):min(70vh, 62vw)"
+
+PREVIEW_PATH = Path("/tmp/of_qr_preview.jpg")
+QR_RESULT_PATH = Path("/tmp/of_qr_result.json")
+
+_QR_ALPHABET = (
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "abcdefghijklmnopqrstuvwxyz-_"
+)
+
+def _qr_keymap():
+    """Settings names -> 2-char compact codes (deterministic)."""
+
+    keys = [
+        "branch", "web_port", "ops_port", "trigger",
+        "iwr6843", "mock", "ble", "extra_args",
+    ]
+
+    for _group_name, entries in ADVANCED_FLAG_GROUPS:
+        for key, _kind, _hint, _choices in entries:
+            keys.append(key)
+
+    return {
+        key: _QR_ALPHABET[index // 64] + _QR_ALPHABET[index % 64]
+        for index, key in enumerate(keys)
+    }
+
+def _qr_code_reverse():
+    return {code: name for name, code in _qr_keymap().items()}
+
+def _flag_default(key, kind):
+    """Starting value a flag has when absent from settings."""
+
+    default_flags = DEFAULT_SETTINGS.get("flags") or {}
+
+    if key in default_flags:
+        return default_flags[key]
+
+    return (
+        False if kind == "bool"
+        else None if kind in ("int", "float")
+        else ""
+    )
+
+def settings_qr_payload():
+    """The configuration as a MINIMIZED QR payload (OFC1).
+
+    Space tricks, in order of impact:
+      - booleans: only True-valued flags are encoded (absent
+        decodes to False on the receiver)
+      - unset/empty values are omitted (decode falls back to
+        "not passed")
+      - whole floats are written without the trailing ".0"
+      - key names become 2-character codes
+    Booleans and unset states therefore do not survive
+    manager-version differences, but same-version managers
+    decode to exactly the sending rig's effective values.
+    """
+
+    keymap = _qr_keymap()
+
+    top = {}
+
+    for key in (
+        "branch", "web_port", "ops_port", "trigger",
+        "iwr6843", "mock", "ble", "extra_args",
+    ):
+        value = settings.get(key)
+
+        if value in (None, "", False):
+            continue
+
+        top[keymap[key]] = value
+
+    flags = settings.get("flags") or {}
+
+    compact = {"s": top, "f": {}}
+
+    for group_name, entries in ADVANCED_FLAG_GROUPS:
+        for key, kind, _hint, _choices in entries:
+            value = flags.get(key, _flag_default(key, kind))
+            code = keymap[key]
+
+            if kind == "bool":
+                if value:
+                    compact["f"][code] = 1
+
+                continue
+
+            if value in (None, ""):
+                continue
+
+            if isinstance(value, float) and value.is_integer():
+                value = int(value)
+
+            compact["f"][code] = value
+
+    blob = base64.urlsafe_b64encode(
+        zlib.compress(json.dumps(compact, separators=(",", ":"))
+                      .encode("utf-8"), 9)
+    ).decode("ascii")
+
+    return QR_COMPACT_PREFIX + blob
+
+def parse_qr_payload(payload):
+    """Decode a QR payload into sanitized settings, or None."""
+
+    try:
+        text = (payload or "").strip()
+
+        if text.startswith(QR_COMPACT_PREFIX):
+            blob = text[len(QR_COMPACT_PREFIX):]
+
+            raw = zlib.decompress(
+                base64.urlsafe_b64decode(blob.encode("ascii"))
+            ).decode("utf-8")
+
+            compact = json.loads(raw)
+            reverse = _qr_code_reverse()
+
+            if not isinstance(compact, dict):
+                return None
+
+            merged = {
+                **DEFAULT_SETTINGS,
+                "flags": {**DEFAULT_SETTINGS.get("flags", {})},
+            }
+
+            for code, value in (compact.get("s") or {}).items():
+                name = reverse.get(code)
+
+                if name in merged and name != "flags":
+                    merged[name] = value
+
+            for code, value in (compact.get("f") or {}).items():
+                name = reverse.get(code)
+
+                if name is not None:
+                    merged["flags"][name] = value
+
+            return _sanitize_imported_settings(merged)
+
+        if text.startswith(QR_PAYLOAD_PREFIX):
+            # Legacy OFM1: full-JSON format from earlier builds.
+            blob = text[len(QR_PAYLOAD_PREFIX):]
+
+            raw = zlib.decompress(
+                base64.urlsafe_b64decode(blob.encode("ascii"))
+            ).decode("utf-8")
+
+            return _sanitize_imported_settings(json.loads(raw))
+
+        return _sanitize_imported_settings(json.loads(text))
+
+    except Exception:
+        return None
+
+def render_settings_qr(payload):
+    """Render a payload as a PNG (base64 data URI) via segno.
+
+    Scale is generous: fewer, fatter modules decode far better
+    in low-resolution camera frames.
+    """
+
+    import segno
+
+    qr = segno.make(payload, error="l")
+
+    buffer = io.BytesIO()
+    qr.save(buffer, kind="png", scale=12, border=4, light="#f4f2ec")
+
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+CAMERA_QR_SCRIPT = r'''
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+PREVIEW_PATH = "/tmp/of_qr_preview.jpg"
+RESULT_PATH = "/tmp/of_qr_result.json"
+
+result = {"ok": False, "payload": "", "error": "", "attempts": []}
+
+def write_result():
+    """Publish the current status for the manager dialog."""
+
+    try:
+        Path(RESULT_PATH).write_text(json.dumps(result))
+    except Exception:
+        pass
+
+def finish():
+    """Write the result for the manager and release everything."""
+
+    write_result()
+
+    global picam
+
+    try:
+        if picam is not None:
+            picam.stop()
+            picam.close()   # full release, OpenFlight needs it next
+    except Exception:
+        pass
+
+    picam = None
+
+    print(json.dumps(result))
+
+try:
+    # The camera stack normally lives in the repo venv (camera
+    # extra). Only if that is missing, fall back to the
+    # Raspberry Pi OS dist-packages that OpenFlight's uv venv
+    # uses with system-site-packages.
+    try:
+        import cv2  # noqa: PLC0415  pylint: disable=import-outside-toplevel
+        from picamera2 import Picamera2  # noqa
+    except ImportError:
+        dist = str(Path("/usr/lib/python3/dist-packages"))
+
+        if dist not in sys.path:
+            sys.path.append(dist)
+
+        import cv2  # noqa: PLC0415  pylint: disable=import-outside-toplevel
+        from picamera2 import Picamera2  # noqa
+except Exception as error:
+    result = {"ok": False,
+              "payload": "",
+              "error": f"camera stack unavailable: {error!r}"}
+    finish()
+    raise SystemExit(0)
+
+timeout = float(sys.argv[1]) if len(sys.argv) > 1 else 45.0
+
+picam = None
+
+# The camera may be briefly held by OpenFlight (running, or still
+# releasing hardware after its shutdown), so retry the init with
+# a widening back-off.
+for wait in (0, 3, 6, 12):
+    if wait:
+        time.sleep(wait)
+
+    try:
+        picam = Picamera2()
+        break
+    except Exception as error:
+        result["attempts"].append(str(error))
+
+if picam is None:
+    try:
+        cameras = [
+            str(camera)
+            for camera in Picamera2.global_camera_info()
+        ]
+    except Exception:
+        cameras = []
+
+    result["error"] = (
+        "camera init failed after all attempts "
+        f"(libcamera cameras detected: {len(cameras)}: {cameras})"
+    )
+    finish()
+    raise SystemExit(0)
+
+try:
+    # Ask for the highest resolution the ov9281 pipeline accepts:
+    # the sensor is 1280x800 native; the 320x200 often seen in
+    # production is just OpenFlight's configured size, not a
+    # hardware limit. Highest-to-lowest, so QR decoding gets the
+    # sharpest input available.
+    for size in ((1280, 800), (1280, 720), (640, 480), (320, 200)):
+        try:
+            picam.configure(picam.create_video_configuration(
+                main={"size": size, "format": "RGB888"},
+                buffer_count=6,
+                display=None,
+                encode=None,
+            ))
+            break
+        except Exception as config_error:
+            result["attempts"].append(
+                f"config {size} rejected: {config_error}")
+
+    picam.start()
+
+    # Publish what we are actually running at: the scanner dialog
+    # shows this so the operator knows the real resolution.
+    try:
+        result["resolution"] = str(
+            picam.camera_configuration()["main"]["size"])
+    except Exception:
+        result["resolution"] = "unknown"
+
+    result["frames"] = 0
+
+    write_result()
+
+    # Let exposure settle towards a bright phone screen.
+    time.sleep(0.8)
+
+    detector = cv2.QRCodeDetector()
+    deadline = time.time() + timeout
+
+    # Multiple decode variants per frame: the stock cv2 detector
+    # is weak, so every frame is retried as a 2x upscale, in
+    # grayscale, and histogram-equalized, before moving on.
+    def decode_variants(frame):
+        yield frame
+
+        big = cv2.resize(frame, None, fx=2, fy=2,
+                         interpolation=cv2.INTER_CUBIC)
+        yield big
+        yield big[::2, ::2]
+
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        yield gray
+        yield cv2.equalizeHist(gray)
+
+    # When the QR is located but not decoded: straighten the
+    # detected quad into a large, flat square and decode that
+    # zoomed region - undoes camera angle and gives the decoder
+    # many pixels per module.
+    def warp_flat(frame, points, size=360):
+        pts = np.asarray(points, dtype="float32")\
+            .reshape(-1, 4, 2)[0]
+
+        sums = pts.sum(axis=1)
+        diffs = (pts[:, 1] - pts[:, 0]).ravel()
+
+        tl = pts[np.argmin(sums)]
+        br = pts[np.argmax(sums)]
+        tr = pts[np.argmin(diffs)]
+        bl = pts[np.argmax(diffs)]
+
+        src = np.array([tl, tr, br, bl], dtype="float32")
+        dst = np.array(
+            [[0, 0], [size - 1, 0],
+             [size - 1, size - 1], [0, size - 1]],
+            dtype="float32",
+        )
+
+        matrix = cv2.getPerspectiveTransform(src, dst)
+
+        return cv2.warpPerspective(frame, matrix,
+                                   (size, size))
+
+    while time.time() < deadline:
+        try:
+            frame = picam.capture_array()
+
+            # Small frames are decoded after a clean upscale; cv2
+            # wants BGR, which is what BGR888 delivers.
+            scale = max(
+                1,
+                int(960 / max(frame.shape[0], 1)),
+            )
+
+            if scale > 1:
+                frame = cv2.resize(
+                    frame,
+                    (frame.shape[1] * scale,
+                     frame.shape[0] * scale),
+                    interpolation=cv2.INTER_CUBIC,
+                )
+
+            text = ""
+            qr_visible = False
+            detected_points = None
+
+            for variant in decode_variants(frame):
+                text, points, _ = detector.detectAndDecode(variant)
+
+                if points is not None:
+                    qr_visible = True
+                    detected_points = points
+
+                if text:
+                    break
+
+            # Located but not decoded: the stock detector's weak
+            # spot. Straighten and zoom the QR square, then retry.
+            if not text and detected_points is not None:
+                try:
+                    warped = warp_flat(frame, detected_points)
+
+                    flat_big = cv2.resize(
+                        warped, None, fx=2, fy=2,
+                        interpolation=cv2.INTER_CUBIC,
+                    )
+
+                    for variant in (
+                        flat_big,
+                        warped,
+                        cv2.cvtColor(flat_big, cv2.COLOR_BGR2GRAY),
+                    ):
+                        text, _, _ = detector.detectAndDecode(variant)
+
+                        if text:
+                            break
+
+                except Exception:
+                    pass  # warp edge cases; try the next frame
+
+            if qr_visible:
+                result["qr_seen"] = (
+                    int(result.get("qr_seen", 0)) + 1)
+
+            # Preview for the manager dialog, written atomically.
+            ok, buffer = cv2.imencode(
+                ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+
+            if ok:
+                Path(PREVIEW_PATH + ".tmp").write_bytes(buffer.tobytes())
+                os.replace(PREVIEW_PATH + ".tmp", PREVIEW_PATH)
+
+            result["frames"] = int(result.get("frames", 0)) + 1
+            write_result()
+
+        except Exception:
+            continue
+
+        if text:
+            result["payload"] = text.strip()
+            break
+
+finally:
+    finish()
+'''
+
+async def show_settings_qr():
+    """Display the current settings as a scannable QR code."""
+
+    error = apply_configuration()
+
+    if error:
+        ui.notify(
+            f"Cannot export: {error}",
+            type="negative",
+        )
+        return
+
+    payload = settings_qr_payload()
+    png = render_settings_qr(payload)
+
+    dialog = ui.dialog().props("persistent")
+
+    with dialog, ui.card().classes("of-qr-card"):
+        with ui.row().classes("items-center no-wrap gap-4"):
+            ui.image(f"data:image/png;base64,{png}").classes(
+                "of-qr-image"
+            ).props("fit=contain")
+
+            ui.label(
+                "Photograph this to carry every setting and "
+                "flag. To import on another rig: show this QR "
+                "from your phone (or any QR generator) and tap "
+                "SCAN QR FROM CAMERA there."
+            ).classes("text-caption opacity-60 of-qr-text")
+
+        ui.button("CLOSE", icon="close", on_click=dialog.close
+                  ).classes("of-md-btn w-full")
+
+    dialog.open()
+
+async def scan_settings_from_camera():
+    """Live camera preview; scan for a settings QR until decoded.
+
+    Runs the capture in a subprocess of the OpenFlight venv and
+    mirrors its frames into the dialog; the subprocess fully
+    releases the camera on every exit path.
+    """
+
+    if not is_installed():
+        ui.notify("Install OpenFlight first.", type="negative")
+        return
+
+    python = await ensure_camera_packages()
+
+    if python is None:
+        ui.notify(
+            "Camera stack unavailable. "
+            "Stop OpenFlight and try again.",
+            type="negative",
+            timeout=0,
+            close_button="Dismiss",
+        )
+        return
+
+    log("Opening camera preview; looking for a settings QR...")
+
+    # The camera's usual owner is the OpenFlight server itself;
+    # refuse early with a clear message instead of retrying into
+    # a wall.
+    try:
+        check = await asyncio.to_thread(
+            subprocess.run,
+            ["pgrep", "-f", "openflight-server"],
+            text=True,
+            stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            timeout=5,
+        )
+
+        if check.returncode == 0:
+            pids = " ".join(check.stdout.split())
+
+            log(f"Scan blocked: openflight-server running ({pids})")
+
+            ui.notify(
+                "OpenFlight is running and owns the camera. "
+                "Stop it first, then scan.",
+                type="warning",
+                timeout=0,
+                close_button="Dismiss",
+            )
+            return
+
+    except Exception:
+        pass  # pgrep unavailable: let the scan script report
+
+    PREVIEW_PATH.unlink(missing_ok=True)
+    QR_RESULT_PATH.unlink(missing_ok=True)
+
+    proc = await asyncio.to_thread(
+        subprocess.Popen,
+        [str(python), "-I", "-c", CAMERA_QR_SCRIPT, "60"],
+        cwd=SOURCE,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+    )
+
+    dialog = ui.dialog().props("persistent")
+
+    with dialog, ui.card().classes("of-scan-card"):
+        with ui.row().classes("items-center no-wrap gap-4"):
+            with ui.element("div").classes("of-scan-wrap"):
+                preview = ui.image("").classes(
+                    "of-qr-image of-mirror of-preview"
+                )
+                with ui.element("div").classes("of-scan-guide"):
+                    pass
+
+            with ui.column().classes("of-scan-info"):
+                status_message = ui.label(
+                    "Starting camera..."
+                ).classes("text-caption of-scan-message")
+
+                status_resolution = ui.label("").classes(
+                    "text-caption font-mono"
+                )
+
+                status_frames = ui.label("").classes(
+                    "text-caption font-mono"
+                )
+
+                status_seen = ui.label("").classes(
+                    "text-caption font-mono of-scan-accent"
+                )
+
+        running = {"on": True}
+
+        stop_button = ui.button(
+            "STOP PREVIEW",
+            icon="close",
+            on_click=lambda: (
+                proc.terminate()
+                if running["on"] and proc.poll() is None
+                else dialog.close()
+            ),
+        ).classes("of-md-btn w-full")
+
+    dialog.open()
+
+    preview_signature = ""
+
+    try:
+        frames_checked = 0
+
+        while True:
+            await asyncio.sleep(0.5)
+
+            if proc.poll() is not None:
+                break
+
+            # Live scan diagnostics from the capture script.
+            try:
+                scan_state = json.loads(
+                    QR_RESULT_PATH.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                scan_state = None
+
+            if isinstance(scan_state, dict) and (
+                    scan_state.get("resolution")
+                    or scan_state.get("frames") is not None):
+                frames_checked = int(
+                    scan_state.get("frames", 0))
+
+                resolution = str(
+                    scan_state.get("resolution", "unknown"))
+
+                seen = int(scan_state.get("qr_seen", 0))
+
+                _safe_set(
+                    status_resolution,
+                    f"resolution: {resolution}",
+                )
+
+                _safe_set(
+                    status_frames,
+                    f"frames scanned: {frames_checked}",
+                )
+
+                if seen:
+                    _safe_set(
+                        status_seen,
+                        f"QR visible: {seen} (decoding)",
+                    )
+
+                else:
+                    _safe_set(status_seen, "")
+
+            try:
+                bytes_read = PREVIEW_PATH.read_bytes()
+            except OSError:
+                continue
+
+            signature = len(bytes_read)
+
+            if signature == preview_signature:
+                continue
+
+            preview_signature = signature
+
+            # Simple source swap on a live ui.image: this is the
+            # revision that reliably displays on the kiosk. Throttled
+            # to ~2 fps so the per-frame flash stays modest.
+            encoded = base64.b64encode(bytes_read).decode("ascii")
+            source = f"data:image/jpeg;base64,{encoded}"
+
+            try:
+                with preview.client:
+                    preview.set_source(source)
+            except RuntimeError:
+                # Client deleted: the dialog was closed/rebuilt.
+                break
+
+        out, _ = await asyncio.to_thread(proc.communicate)
+
+        outcome = _parse_ops_check_output(out)
+
+    except Exception as error:
+        log(f"Preview error: {error}")
+
+        if proc.poll() is None:
+            proc.terminate()
+
+        await asyncio.to_thread(proc.communicate)
+
+    _safe_set(stop_button, "CLOSE")
+
+    result = None
+
+    try:
+        text = QR_RESULT_PATH.read_text(encoding="utf-8")
+        result = json.loads(text)
+    except (OSError, json.JSONDecodeError):
+        pass
+
+    if not result and outcome:
+        result = outcome
+
+    payload = (result or {}).get("payload") or ""
+
+    if not result or not result.get("ok") and not payload:
+        error = str((result or {}).get("error", "unknown"))
+
+        log(f"Camera QR scan failed: {error}")
+
+        if result and result.get("busy"):
+            _safe_set(status_message, "Camera busy: Is OpenFlight running?")
+        else:
+            _safe_set(status_message, f"Scan failed: {error[:80]}")
+
+        return
+
+    payload = result.get("payload") or ""
+
+    if not payload:
+        _safe_set(status_message, "No QR decoded. Try brightness/focus.")
+        return
+
+    cleaned = parse_qr_payload(payload)
+
+    if cleaned is None:
+        log(f"QR decoded but not recognized: {payload[:60]}...")
+
+        _safe_set(status_message, "That QR is not a settings QR.")
+        return
+
+    # Show what would change and let the operator approve it.
+    changes = settings_diff_lines(cleaned)
+
+    if not changes:
+        _safe_set(status_message, "No changes: the QR matches this rig.")
+
+        ui.notify(
+            "The scanned QR matches the current settings.",
+            type="info",
+            timeout=4,
+        )
+        return
+
+    confirm = ui.dialog().props("persistent")
+
+    with confirm, ui.card().classes("of-qr-card"):
+        ui.label(
+            f"The QR would change {len(changes)} "
+            + ("setting:" if len(changes) == 1 else "settings:")
+        ).classes("of-section text-caption")
+
+        with ui.scroll_area().classes("of-diff-scroll"):
+            for line in changes:
+                ui.label(line).classes(
+                    "text-caption font-mono of-diff-line"
+                )
+
+        with ui.row().classes("w-full"):
+            ui.button(
+                "DISCARD",
+                icon="block",
+                on_click=lambda: confirm.submit(False),
+            ).classes("of-md-btn flex-grow").props("color=negative")
+
+            ui.button(
+                "IMPORT",
+                icon="download",
+                on_click=lambda: confirm.submit(True),
+            ).classes("of-md-btn flex-grow").props("color=positive")
+
+    approved = await confirm
+
+    if approved is not True:
+        _safe_set(status_message, "Import discarded.")
+
+        log("Camera QR import discarded by the operator.")
+
+        ui.notify("Import discarded.", type="info", timeout=3)
+        return
+
+    settings.clear()
+    settings.update(cleaned)
+
+    save_settings()
+
+    _apply_settings_to_widgets()
+
+    update_config_summary()
+
+    _safe_set(status_message, "Settings imported from the QR.")
+
+    log("Settings imported from camera-scanned QR "
+        f"({len(changes)} changes).")
+
+    ui.notify(
+        "Settings imported from the QR.",
+        type="positive",
+        timeout=5,
+    )
+
+def settings_diff_lines(incoming):
+    """Human-readable old -> new lines for a QR/settings import."""
+
+    def fmt(kind, value):
+        if value in (None, ""):
+            return "not set"
+
+        if kind == "bool":
+            return "on" if value else "off"
+
+        return str(value)
+
+    lines = []
+
+    for key in (
+        "branch", "web_port", "ops_port", "trigger",
+        "iwr6843", "mock", "ble", "extra_args",
+    ):
+        new = incoming.get(key)
+        old = settings.get(key)
+
+        if new != old:
+            lines.append(f"{key}: {old!r} -> {new!r}")
+
+    old_flags = settings.get("flags") or {}
+    new_flags = incoming.get("flags") or {}
+
+    for group_name, entries in ADVANCED_FLAG_GROUPS:
+        for key, kind, _hint, _choices in entries:
+            new = new_flags.get(key, _flag_default(key, kind))
+            old = old_flags.get(key, _flag_default(key, kind))
+
+            old_text = fmt(kind, old)
+            new_text = fmt(kind, new)
+
+            # Compare formatted values: None and "" mean the same
+            # thing ("not passed") and must not produce noise.
+            if old_text == new_text:
+                continue
+
+            lines.append(
+                f"{flag_name(key)}: "
+                f"{old_text} -> {new_text}"
+            )
+
+    return lines
+
+def _sanitize_imported_settings(data):
+    """Validate an exported settings dict.
+
+    Returns a clean settings dict, or None when the file is not a
+    recognizable export. Unknown/invalid values are ignored in
+    favour of the current defaults; flag keys outside the registry
+    are dropped.
+    """
+
+    if not isinstance(data, dict):
+        return None
+
+    clean = {
+        **DEFAULT_SETTINGS,
+        "flags": {**DEFAULT_SETTINGS.get("flags", {})},
+    }
+
+    for key, value in data.items():
+        if key != "flags" and key in clean:
+            clean[key] = value
+
+    flags_in = data.get("flags")
+
+    if isinstance(flags_in, dict):
+        for _group_name, entries in ADVANCED_FLAG_GROUPS:
+            for key, kind, _hint, choices in entries:
+
+                if key not in flags_in:
+                    continue
+
+                value = flags_in[key]
+
+                if kind == "bool":
+                    clean["flags"][key] = bool(value)
+
+                elif kind in ("int", "float"):
+                    if value in (None, ""):
+                        # Explicitly unset in the export; keep it
+                        # unset instead of resurrecting defaults.
+                        clean["flags"][key] = None
+                        continue
+
+                    try:
+                        number = float(value)
+                    except (TypeError, ValueError):
+                        clean["flags"][key] = None
+                        continue
+
+                    clean["flags"][key] = (
+                        int(number)
+                        if kind == "int"
+                        else number
+                    )
+
+                elif key == "ballistics_model":
+                    if value is None or value in ("", "physics", "legacy"):
+                        clean["flags"][key] = "" if value is None else value
+
+                elif kind == "choice":
+                    if value is None or value == "" or value in choices:
+                        clean["flags"][key] = value if value is not None else ""
+
+                else:
+                    if value is None:
+                        clean["flags"][key] = ""
+                    elif isinstance(value, str):
+                        clean["flags"][key] = value.strip()
+
+    try:
+        clean["web_port"] = int(clean["web_port"])
+
+        if not 1 <= clean["web_port"] <= 65535:
+            raise ValueError(clean["web_port"])
+
+    except (TypeError, ValueError):
+        clean["web_port"] = DEFAULT_SETTINGS["web_port"]
+
+    if clean.get("trigger") not in ("sound", "speed", "hardware"):
+        clean["trigger"] = DEFAULT_SETTINGS["trigger"]
+
+    for key in ("ops_port", "extra_args"):
+        if not isinstance(clean.get(key), str):
+            clean[key] = DEFAULT_SETTINGS[key]
+
+    clean["iwr6843"] = bool(clean.get("iwr6843"))
+    clean["mock"] = bool(clean.get("mock"))
+    clean["ble"] = bool(clean.get("ble"))
+
+    return clean
+
+def _apply_settings_to_widgets():
+    """Push the current settings into the Settings-tab controls."""
+
+    try:
+        branch_input.set_value(settings["branch"])
+        ops_port_input.set_value(settings.get("ops_port", ""))
+        trigger_input.set_value(settings["trigger"])
+        iwr_checkbox.value = settings["iwr6843"]
+        ble_checkbox.value = settings.get("ble", False)
+        mock_checkbox.value = settings["mock"]
+        web_port_input.value = settings["web_port"]
+        extra_args_input.value = settings.get("extra_args", "")
+
+        flag_values = settings.get("flags") or {}
+
+        for _group_name, entries in ADVANCED_FLAG_GROUPS:
+            for key, kind, _hint, _choices in entries:
+                widget = flag_controls.get(key)
+
+                if widget is None:
+                    continue
+
+                value = flag_values.get(key)
+
+                if kind == "bool":
+                    widget.value = bool(value)
+
+                elif kind == "choice":
+                    widget.value = value if value else ""
+
+                elif value in (None, ""):
+                    widget.value = (
+                        None if kind in ("int", "float") else ""
+                    )
+
+                else:
+                    widget.value = value
+
+        saved_widget_values.clear()
+        saved_widget_values.update(save_widget_values())
+
+        log("Settings controls refreshed.")
+
+    except Exception as error:
+        log(f"Could not refresh settings controls: {error}")
+
+async def export_settings_file():
+    """Export all settings and flags to a JSON file."""
+
+    error = apply_configuration()
+
+    if error:
+        notify(
+            f"Cannot export: {error}",
+            type="negative",
+        )
+        return
+
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    default_name = f"settings-export-{timestamp}.json"
+
+    target = None
+
+    try:
+        import webview
+
+        window = app.native.main_window
+
+        if window is not None:
+            chosen = await window.create_file_dialog(
+                webview.FileDialog.SAVE,
+                directory=str(Path.home()),
+                save_filename=default_name,
+                file_types=SETTINGS_FILE_TYPES,
+            )
+
+            if chosen:
+                target = Path(chosen[0])
+
+    except Exception:
+        target = None
+
+    fallback = False
+
+    if target is None:
+        target = BACKUPS / default_name
+        fallback = True
+
+    try:
+        target.write_text(
+            json.dumps(settings, indent=2),
+            encoding="utf-8",
+        )
+
+    except OSError as io_error:
+        log(f"Export failed: {io_error}")
+
+        notify(
+            "Export failed. Check logs.",
+            type="negative",
+        )
+        return
+
+    log(f"Settings exported: {target}")
+
+    notify(
+        f"Exported to {target}"
+        + (" (no file dialog in this session)" if fallback else ""),
+        type="positive",
+        timeout=0 if fallback else 4,
+        close_button="Dismiss",
+    )
+
+async def import_settings_file():
+    """Import settings and flags from an exported JSON file."""
+
+    chosen = []
+
+    try:
+        import webview
+
+        window = app.native.main_window
+
+        if window is not None:
+            selected = await window.create_file_dialog(
+                webview.FileDialog.OPEN,
+                directory=str(Path.home()),
+                allow_multiple=False,
+                file_types=SETTINGS_FILE_TYPES,
+            )
+
+            chosen = [Path(item) for item in (selected or [])]
+
+    except Exception:
+        chosen = []
+
+    if not chosen:
+        exports = sorted(
+            list(BACKUPS.glob("settings-export-*.json"))
+            + list(BACKUPS.glob("settings-backup-*.json")),
+            key=lambda path: path.name,
+        )
+
+        if exports:
+            chosen = [exports[-1]]
+
+            log(f"No file picked; using newest export {chosen[0]}")
+
+    if not chosen:
+        notify(
+            "No file selected. Use EXPORT first (files land in "
+            f"{BACKUPS}) or pick a file in the dialog.",
+            type="warning",
+        )
+        return
+
+    source = chosen[0]
+
+    try:
+        data = json.loads(source.read_text(encoding="utf-8"))
+
+    except (OSError, json.JSONDecodeError) as io_error:
+        log(f"Import failed reading {source}: {io_error}")
+
+        notify(
+            f"Could not read {source.name}.",
+            type="negative",
+        )
+        return
+
+    cleaned = _sanitize_imported_settings(data)
+
+    if cleaned is None:
+        notify(
+            "That file is not a settings export.",
+            type="negative",
+        )
+        return
+
+    settings.clear()
+    settings.update(cleaned)
+
+    save_settings()
+
+    _apply_settings_to_widgets()
+
+    update_config_summary()
+
+    log(f"Settings imported: {source}")
+
+    notify(
+        f"Imported {source.name}",
+        type="positive",
+        timeout=4,
+    )
+
+def flush_pending_settings():
+    """Persist unsaved Settings-tab changes before acting on them.
+
+    START and the hardware tools must never act on a value you
+    just typed but that the autosave settle window (1.5 s) has
+    not committed yet. Returns None, or an error message.
+    """
+
+    if save_widget_values() == saved_widget_values:
+        return None
+
+    return apply_configuration()
+
+async def _run_hw_check(script, arguments, timeout):
+    """Run one hardware check script; return parsed JSON or None."""
+
+    python = await asyncio.to_thread(server_python)
+
+    if python is None:
+        return None
+
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [str(python), "-I", "-c", script, *arguments],
+            cwd=SOURCE,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+
+    return _parse_ops_check_output(result.stdout)
+
+async def adapt_defaults_to_hardware():
+    """Probe the rig and enable/disable capability defaults.
+
+    Battery → geekworm provider on/off; OPS243 → detected
+    serial port or auto-detect; camera → capture flags on
+    only when the high-speed driver and sensor both answer.
+    Returns human-readable per-hardware lines for the log.
+    """
+
+    report = []
+
+    battery = await _run_hw_check(BATTERY_CHECK_SCRIPT, ["geekworm"], 30)
+
+    if battery and battery.get("ok") and battery.get("available"):
+        settings["flags"]["battery"] = "geekworm"
+
+        report.append(
+            f"Battery: detected at "
+            f"{battery.get('battery_percent')}% - enabled"
+        )
+    else:
+        settings["flags"].pop("battery", None)
+        report.append("Battery: not detected - disabled")
+
+    # OPS243: try the configured/default port first, then fall
+    # back to a USB auto-detect pass.
+    ops = await _run_hw_check(
+        OPS_CHECK_SCRIPT, [str(settings.get("ops_port") or "")], 60
+    )
+
+    if not (ops and ops.get("ok")):
+        ops = await _run_hw_check(OPS_CHECK_SCRIPT, [""], 60)
+
+    if ops and ops.get("ok"):
+        if ops.get("port"):
+            settings["ops_port"] = str(ops.get("port"))
+
+        report.append(
+            f"OPS243: found on {ops.get('port')} "
+            f"@ {ops.get('baud')} baud - port set"
+        )
+    else:
+        settings["ops_port"] = ""
+        report.append(
+            "OPS243: not found - port reset to auto-detect"
+        )
+
+    camera = await _run_hw_check(CAMERA_CHECK_SCRIPT, [], 60)
+
+    camera_ok = (
+        bool(camera)
+        and camera.get("ok")
+        and camera.get("stock_backup")
+        and camera.get("loaded")
+        and bool(camera.get("cameras"))
+    )
+
+    if camera_ok:
+        settings["flags"].setdefault("camera_capture", True)
+
+        report.append(
+            "Camera: high-speed driver + sensor found - enabled"
+        )
+    else:
+        settings["flags"].pop("camera_capture", None)
+        settings["flags"].pop("camera_shot_analysis", None)
+
+        report.append(
+            "Camera: driver/sensor check failed - disabled"
+        )
+
+    iwr = await _run_hw_check(IWR_CHECK_SCRIPT, [], 30)
+
+    if iwr and iwr.get("ok"):
+        if iwr.get("detected"):
+            settings["iwr6843"] = True
+
+            report.append(
+                f"IWR6843: found on {iwr.get('port')} - enabled"
+            )
+        else:
+            settings["iwr6843"] = False
+
+            report.append(
+                "IWR6843: no CLI reply on ttyUSB* - disabled"
+            )
+    else:
+        # Probe itself failed (no driver/venv): leave the
+        # default rather than disabling a working radar.
+        report.append(
+            "IWR6843: probe unavailable - left enabled"
+        )
+
+    return report
+
+async def load_default_settings():
+    """Reset every setting and flag to its default value.
+
+    The current configuration is backed up first, so a reset is
+    always reversible from Settings → IMPORT SETTINGS. After the
+    reset the rig is probed (battery, OPS243, camera) and the
+    capability flags are adapted to what actually answers.
+    """
+
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = BACKUPS / f"settings-backup-{timestamp}.json"
+
+    try:
+        backup.write_text(
+            json.dumps(settings, indent=2),
+            encoding="utf-8",
+        )
+
+    except OSError as io_error:
+        log(f"Default reset aborted: backup failed: {io_error}")
+
+        notify(
+            "Could not back up current settings; reset aborted.",
+            type="negative",
+        )
+        return
+
+    settings.clear()
+    settings.update({
+        **DEFAULT_SETTINGS,
+        "flags": {**DEFAULT_SETTINGS.get("flags", {})},
+    })
+
+    save_settings()
+
+    _apply_settings_to_widgets()
+
+    update_config_summary()
+
+    log(f"Settings reset to defaults. Backup: {backup}")
+
+    notify(
+        "Defaults loaded. Detecting hardware "
+        "(battery, OPS243, camera; up to ~2 minutes)...",
+        type="info",
+        timeout=8,
+    )
+
+    report = await adapt_defaults_to_hardware()
+
+    save_settings()
+
+    _apply_settings_to_widgets()
+
+    update_config_summary()
+
+    for line in report:
+        log(f"Hardware adapt: {line}")
+
+    notify(
+        "Hardware-adapted defaults saved. "
+        + " | ".join(item.split(" - ")[0] for item in report),
+        type="positive",
+        timeout=0,
+        close_button="Dismiss",
+    )
+
+def build_ui():
+    """Build the whole UI for the connected client.
+
+    NiceGUI's native kiosk mode rebuilds the UI for every client
+    connection; passing this function as ui.run(root=...) keeps
+    that flow working in frozen (PyInstaller) builds, where
+    re-executing the script file itself is impossible
+    (sys.argv[0] is the binary).
+    """
+    global exit_button, branch_input, branch_select
+    global ops_port_input, ops_port_select
+    global trigger_input, iwr_checkbox, ble_checkbox, mock_checkbox
+    global web_port_input, extra_args_input
+    global log_textarea
+    global iwr_result_label
+    global ops_result_label, battery_result_label, camera_result_label
+
+    # ============================================================
+    # Appearance
+    # ============================================================
+    #
+    # Palette mirrors the OpenFlight web UI "Instrument Panel" design
+    # system (ui/src/index.css and ui/src/theme in the OpenFlight
+    # repository) so the manager and the kiosk read as one system.
+    #
+    # The light/dark switch works exactly like OpenFlight's: the choice
+    # lives in localStorage under the same "openflight.theme" key, so a
+    # manager opened in the same browser as the kiosk UI follows the
+    # same theme switch.
+
+    ui.colors(
+        primary="#d4af37",
+        secondary="#16181a",
+        accent="#d4af37",
+        dark="#16181a",
+        positive="#4ade80",
+        negative="#ef4444",
+        info="#60a5fa",
+        warning="#fbbf24",
+    )
+
+    ui.add_head_html("""
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link
+        href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap"
+        rel="stylesheet"
+    >
+    """)
+
+    ui.add_head_html("""
+    <style>
+    :root {
+        --of-bg: #0e0f10;
+        --of-surface: #16181a;
+        --of-accent: #d4af37;
+        --of-accent-fg: #0b0b0c;
+        --of-text: #ffffff;
+        --of-text-muted: rgba(242, 241, 236, 0.78);
+        --of-text-faint: rgba(242, 241, 236, 0.45);
+        --of-border: rgba(242, 241, 236, 0.32);
+        --of-border-soft: rgba(242, 241, 236, 0.2);
+        --of-radius: 4px;
+    }
+
+    /* Light theme values from OpenFlight's index.css
+     * [data-theme='light'] block. dark values above are the default.
+     * NiceGUI toggles Quasar's body--dark / body--light classes. */
+    body.body--light {
+        --of-bg: #f4f2ec;
+        --of-surface: #f4f2ec;
+        --of-accent: #d4af37;
+        --of-accent-fg: #14140f;
+        --of-text: #14140f;
+        --of-text-muted: rgba(20, 20, 15, 0.72);
+        --of-text-faint: rgba(20, 20, 15, 0.45);
+        --of-border: rgba(20, 20, 15, 0.28);
+        --of-border-soft: rgba(20, 20, 15, 0.16);
+    }
+
+    .of-footer {
+        color: var(--of-text-faint);
+    }
+
+    body {
+        background: var(--of-bg) !important;
+        color: var(--of-text);
+        font-family: 'Outfit', system-ui, -apple-system, sans-serif;
+        touch-action: manipulation;
+        -webkit-tap-highlight-color: transparent;
+    }
+
+    .q-header {
+        background: var(--of-surface) !important;
+        border-bottom: 1px solid var(--of-border-soft);
+        padding-left: 10px;
+        padding-right: 6px;
+        flex-wrap: nowrap;
+    }
+
+    /* Compact header for the 7-inch kiosk: single row, logo instead
+     * of icon+text, inline tabs without a second bar look. */
+    .of-logo {
+        height: 36px;
+        width: auto !important;
+        max-width: 220px;
+        object-fit: contain;
+        flex-shrink: 0;
+    }
+
+    .q-header .q-icon {
+        font-size: 22px;
+    }
+
+    .q-header .q-btn .q-icon {
+        font-size: 22px;
+    }
+
+    .q-header .q-tabs {
+        flex-grow: 1;
+        background: transparent;
+        border-bottom: none;
+        min-height: 48px;
+        max-width: none;
+        margin-left: 2px;
+        margin-right: 2px;
+    }
+
+    .q-header .q-tab {
+        min-height: 48px;
+        font-size: 0.8rem;
+        padding: 0 8px;
+    }
+
+    .q-header .q-tab__icon {
+        font-size: 20px;
+        margin-bottom: 2px;
+    }
+
+    .q-header .q-btn--round {
+        width: 44px;
+        min-height: 44px;
+        min-width: 44px;
+        padding: 0;
+    }
+
+    /* Touch targets: kiosk-scaled, finger-sized like the OpenFlight
+     * kiosk (44px+ minimums, 56px tabs). */
+    .q-tab {
+        min-height: 60px;
+        font-size: 16px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        font-weight: 600;
+    }
+
+    .q-tab__indicator {
+        background: var(--of-accent) !important;
+    }
+
+    .q-btn {
+        border-radius: var(--of-radius);
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        font-weight: 600;
+        min-height: 44px;
+        font-size: 14px;
+        user-select: none;
+    }
+
+    .of-big-btn {
+        min-height: 56px !important;
+        font-size: 15px !important;
+        letter-spacing: 0.1em !important;
+    }
+
+    .of-md-btn {
+        min-height: 48px !important;
+        font-size: 13px !important;
+    }
+
+    .of-qr-card {
+        background: #f4f2ec !important;
+        color: #14140f;
+        max-width: min(94vw, 720px);
+        width: max-content;
+    }
+
+    .of-qr-image {
+        /* Small kiosk: the QR must fit inside the viewport
+         * height, not just the width, or the dialog clips it. */
+        width: min(78vw, 64vh, 520px) !important;
+        height: min(78vw, 64vh, 520px) !important;
+        border-radius: 4px;
+    }
+
+    .of-qr-text {
+        max-width: min(42vw, 260px);
+    }
+
+    /* Scanner card: locked size so it never jumps as the
+     * resolution, frame count and status lines update. */
+    .of-scan-card {
+        background: #f4f2ec !important;
+        color: #14140f;
+        width: min(94vw, 700px);
+        height: min(88vh, 440px);
+        max-width: 94vw;
+        max-height: 88vh;
+    }
+
+    .of-scan-info {
+        max-width: min(40vw, 240px);
+        min-width: 180px;
+    }
+
+    .of-scan-accent {
+        color: var(--of-accent);
+        font-weight: 700;
+    }
+
+    .of-scan-message {
+        min-height: 44px;
+        font-weight: 700;
+    }
+
+    /* Preview only: mirror like a selfie view so aiming the
+     * camera feels natural. Decoded frames are unaffected. */
+    .of-mirror {
+        transform: scaleX(-1);
+    }
+
+    /* Alignment guide: line the QR up with the gold brackets
+     * so it lands inside the detector's sweet spot. */
+    .of-scan-wrap {
+        position: relative;
+        width: max-content;
+        margin: 0 auto;
+    }
+
+    .of-scan-guide {
+        position: absolute;
+        inset: 9%;
+        pointer-events: none;
+        border: 1px dashed rgba(228, 58, 58, 0.6);
+        border-radius: 4px;
+    }
+
+    .of-diff-scroll {
+        max-height: 40vh;
+        border: 1px solid var(--of-border-soft);
+        border-radius: 4px;
+        padding: 4px 8px;
+    }
+
+    .of-diff-line {
+        font-family: ui-monospace, SFMono-Regular,
+            Menlo, Consolas, monospace;
+        font-size: 0.78rem;
+        white-space: nowrap;
+    }
+
+    .of-preview-wrap {
+        position: relative;
+        width: min(64vw, 330px);
+        height: min(48vw, 250px);
+        margin: 0 auto;
+        overflow: hidden;
+    }
+
+    .of-preview-wrap img {
+        position: absolute;
+        inset: 0;
+        width: 100% !important;
+        height: 100% !important;
+        object-fit: contain;
+        transition: opacity 60ms ease;
+    }
+
+    .of-pv-hidden {
+        opacity: 0;
+    }
+
+    .q-expansion-item .q-item {
+        min-height: 46px;
+    }
+
+    .q-field__control {
+        border-radius: var(--of-radius);
+        min-height: 46px;
+        font-size: 0.9rem;
+    }
+
+    .q-field__label {
+        font-size: 0.85rem;
+    }
+
+    .q-checkbox {
+        padding: 8px 6px;
+    }
+
+    .q-select__dropdown-icon {
+        padding: 4px;
+    }
+
+    /* Tighter page gutters for the 7-inch kiosk. */
+    .nicegui-content {
+        padding: 14px 12px 28px !important;
+        max-width: none;
+    }
+
+    .q-field--filled .q-field__control {
+        background-color: var(--of-surface) !important;
+    }
+
+    .q-field__label {
+        opacity: 0.6;
+    }
+
+    .q-expansion-item {
+        background: var(--of-surface);
+        border: 1px solid var(--of-border-soft);
+        border-radius: var(--of-radius);
+    }
+
+    .q-card {
+        background: var(--of-surface);
+    }
+
+    .q-tab-panels {
+        background: transparent;
+    }
+
+    .q-notification {
+        border-radius: var(--of-radius);
+    }
+
+    .of-title {
+        color: var(--of-accent);
+        letter-spacing: 0.18em;
+        font-weight: 700;
+    }
+
+    .of-section {
+        text-transform: uppercase;
+        letter-spacing: 0.14em;
+    }
+
+    .font-mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    .q-tab.q-tab--active {
+        color: var(--of-accent) !important;
+    }
+
+    :focus-visible {
+        outline: 2px solid var(--of-accent);
+        outline-offset: 2px;
+    }
+
+    /* Scrollbars: thin per the kiosk look, but wide enough to grab
+     * with a finger. Always visible. Scroll-dragging is handled by
+     * the touch script below, so this is mainly for mouse use. */
+    ::-webkit-scrollbar {
+        width: 14px;
+    }
+
+    ::-webkit-scrollbar-track {
+        background: var(--of-surface);
+    }
+
+    ::-webkit-scrollbar-thumb {
+        background: var(--of-border);
+        border-radius: 0;
+        min-height: 48px;
+    }
+
+    ::-webkit-scrollbar-thumb:hover {
+        background: var(--of-text-muted);
+    }
+    </style>
+    """)
+
+    # ============================================================
+    # Exit control
+    # ============================================================
+    #
+    # The window launches fullscreen with no title bar, so it needs an
+    # on-screen close. Two taps within three seconds prevent an
+    # accidental close on the touch screen.
+
+    exit_state = {"armed": False}
+    exit_button = None
+
+    def _exit_button_reset():
+        exit_state["armed"] = False
+
+        exit_button.props(
+            "icon=close text-color=primary"
+        ).tooltip(
+            "Close Control Center"
+        )
+
+    async def exit_kiosk():
+        """Close the Control Center window after a confirming tap."""
+
+        if not exit_state["armed"]:
+            exit_state["armed"] = True
+
+            exit_button.props(
+                "icon=warning text-color=negative"
+            ).tooltip(
+                "Tap again to close"
+            )
+
+            ui.timer(3.0, _exit_button_reset, once=True)
+
+            return
+
+        exit_state["armed"] = False
+
+        window = app.native.main_window
+
+        if window is not None:
+            window.destroy()
+        else:
+            # Opened in a browser tab rather than the native window;
+            # close is best effort there.
+            ui.run_javascript("window.close()")
+
+        log("Control Center closed.")
+
+    # ============================================================
+    # Header
+    # ============================================================
+
+    with ui.header().classes("items-center gap-2"):
+        ui.image(
+            f"data:image/png;base64,{LOGO_PNG_B64}"
+        ).classes(
+            "of-logo"
+        )
+
+        # Tabs live in the fixed header, so switching is possible from
+        # anywhere on the page, even when scrolled to the bottom.
+        with ui.tabs().classes("flex-grow") as tabs:
+            dashboard_tab = ui.tab(
+                "Dashboard",
+                icon="dashboard",
+            )
+
+            install_tab = ui.tab(
+                "Install",
+                icon="download",
+            )
+
+            hardware_tab = ui.tab(
+                "Hardware",
+                icon="build",
+            )
+
+            settings_tab = ui.tab(
+                "Settings",
+                icon="settings",
+            )
+
+            logs_tab = ui.tab(
+                "Logs",
+                icon="terminal",
+            )
+
+        ui.space()
+
+        # Client-side toggle, mirroring OpenFlight's theme switch;
+        # js_handler without emit() keeps the server out of it.
+        ui.button(
+            icon="light_mode",
+        ).props(
+            "flat round"
+        ).tooltip(
+            "Toggle light / dark theme"
+        ).classes(
+            "of-theme-toggle"
+        ).on(
+            "click",
+            js_handler="""
+                () => window.OFtoggleTheme();
+            """,
+        )
+
+        exit_button = ui.button(
+            icon="close",
+            on_click=exit_kiosk,
+        ).props(
+            "flat round"
+        ).tooltip(
+            "Close Control Center"
+        )
+
+    with ui.tab_panels(
+        tabs,
+        value=dashboard_tab,
+    ).classes("w-full"):
+
+        # --------------------------------------------------------
+        # Dashboard
+        # --------------------------------------------------------
+
+        with ui.tab_panel(dashboard_tab):
+
+            ui.button(
+                "START",
+                icon="play_arrow",
+                on_click=start_openflight,
+            ).props(
+                "color=positive"
+            ).classes(
+                "of-big-btn w-full"
+            )
+
+            ui.separator()
+
+            ui.label("Current configuration").classes(
+                "of-section text-h6"
+            )
+
+            create_config_summary()
+
+            # Keeps the footer version line and the Install tab's
+            # version panel current (also runs after each action).
+            ui.timer(10.0, refresh_status)
+
+            # Faint provenance line at the bottom of the dashboard.
+            dashboard_footer["line"] = ui.label("").classes(
+                "of-footer text-caption"
+            )
+
+            refresh_status()
+
+        # --------------------------------------------------------
+        # Installation
+        # --------------------------------------------------------
+
+        with ui.tab_panel(install_tab):
+
+            ui.label("OpenFlight Installation").classes("text-h6")
+
+            ui.label("Official repository:")
+
+            ui.link(
+                "github.com/open-flight/openflight",
+                "https://github.com/open-flight/openflight",
+                new_tab=True,
+            )
+
+            ui.label(
+                f"Installation directory: {SOURCE}"
+            ).classes("text-caption")
+
+            async def fetch_branches():
+                """List remote branches and let the user pick one."""
+
+                log("Checking remote branches...")
+
+                branches = await get_git_branches()
+
+                branch_select.options = branches
+                branch_select.value = None
+                branch_select.update()
+                branch_select.set_visibility(True)
+
+                log(f"Found branches: {', '.join(branches)}")
+
+                notify(
+                    f"Found {len(branches)} branch(es). "
+                    "Pick one to fill the branch field.",
+                    type="info",
+                )
+
+            with ui.row().classes("w-full items-end no-wrap gap-2"):
+                branch_input = ui.input(
+                    "Git branch",
+                    value=settings["branch"],
+                    placeholder="main",
+                ).classes("flex-grow")
+
+                ui.button(
+                    icon="cloud",
+                    on_click=fetch_branches,
+                ).props(
+                    "flat round outline"
+                ).tooltip(
+                    "Find branches on GitHub"
+                )
+
+            branch_select = ui.select(
+                [],
+                label="Available branches",
+                on_change=lambda event: (
+                    branch_input.set_value(event.value)
+                    if event.value
+                    else None
+                ),
+            ).classes("w-full").set_visibility(False)
+
+            with ui.row().classes("w-full"):
+                ui.button(
+                    "INSTALL",
+                    icon="download",
+                    on_click=install_openflight,
+                ).props(
+                    "color=positive"
+                ).classes(
+                    "of-md-btn flex-grow"
+                )
+
+                ui.button(
+                    "UPDATE",
+                    icon="system_update",
+                    on_click=update_openflight,
+                ).classes(
+                    "of-md-btn flex-grow"
+                )
+
+            with ui.row().classes("w-full"):
+                ui.button(
+                    "RUN SETUP (DEPS)",
+                    icon="inventory",
+                    on_click=install_dependencies,
+                ).classes(
+                    "of-md-btn flex-grow"
+                )
+
+                ui.button(
+                    "FULL SETUP (INTERACTIVE)",
+                    icon="construction",
+                    on_click=run_full_setup,
+                ).props(
+                    "color=warning"
+                ).classes(
+                    "of-md-btn flex-grow"
+                )
+
+            install_version_widgets.update(
+                create_version_panel()
+            )
+
+            ui.label(
+                "Updates use Git fast-forward only. "
+                "Local changes are not forcibly overwritten."
+            ).classes("text-caption")
+
+        # --------------------------------------------------------
+        # Hardware checks
+        # --------------------------------------------------------
+
+        with ui.tab_panel(hardware_tab):
+
+            ui.label("Hardware checks").classes("text-h6")
+
+            ui.label(
+                "Read-only checks running through OpenFlight's own "
+                "drivers. Stop OpenFlight first so it has released "
+                "the serial port and camera."
+            ).classes("text-caption opacity-60")
+
+            ui.separator()
+
+            ui.label("OPS243 radar").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.button(
+                "CHECK FIRMWARE & MODE",
+                icon="memory",
+                on_click=run_ops_check,
+            ).classes(
+                "of-md-btn w-full"
+            )
+
+            ops_result_label = ui.label("").classes(
+                "text-caption of-footer"
+            ).style(
+                "white-space: pre-wrap; width: 100%;"
+            )
+
+            ui.separator()
+
+            ui.label("Battery (UPS)").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.button(
+                "CHECK BATTERY",
+                icon="battery_charging_full",
+                on_click=run_battery_check,
+            ).classes(
+                "of-md-btn w-full"
+            )
+
+            battery_result_label = ui.label("").classes(
+                "text-caption of-footer"
+            ).style(
+                "white-space: pre-wrap; width: 100%;"
+            )
+
+            ui.separator()
+
+            ui.label("Camera").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.button(
+                "CHECK CAMERA DRIVER",
+                icon="camera",
+                on_click=run_camera_check,
+            ).classes(
+                "of-md-btn w-full"
+            )
+
+            camera_result_label = ui.label("").classes(
+                "text-caption of-footer"
+            ).style(
+                "white-space: pre-wrap; width: 100%;"
+            )
+
+            ui.separator()
+
+            ui.label("IWR6843").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.button(
+                "CHECK CONNECTION",
+                icon="radar",
+                on_click=run_iwr_check,
+            ).classes(
+                "of-md-btn w-full"
+            )
+
+            iwr_result_label = ui.label("").classes(
+                "text-caption of-footer"
+            ).style(
+                "white-space: pre-wrap; width: 100%;"
+            )
+
+            ui.separator()
+
+            ui.label(
+                "Radar: firmware + rolling-buffer (GC) state. "
+                "Battery: Geekworm X1202/X1206 fuel gauge (I2C 0x36) "
+                "and AC-detect. Camera: patched ov9282 kernel module "
+                "and libcamera sensor binding. IWR6843: mmWave CLI "
+                "handshake on ttyUSB*."
+            ).classes("text-caption of-footer")
+
+            ui.timer(0.1, refresh_status, once=True)
+
+        # --------------------------------------------------------
+        # Settings
+        # --------------------------------------------------------
+
+        with ui.tab_panel(settings_tab):
+
+            ui.label("TRANSFER VIA QR").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            with ui.row().classes("w-full items-start"):
+                ui.button(
+                    "SHOW SETTINGS QR",
+                    icon="qr_code_2",
+                    on_click=show_settings_qr,
+                ).tooltip(
+                    "Display a QR of every current setting; "
+                    "photograph or scan it with a phone"
+                ).classes(
+                    "of-md-btn flex-grow"
+                )
+
+                ui.button(
+                    "SCAN QR FROM CAMERA",
+                    icon="document_scanner",
+                    on_click=scan_settings_from_camera,
+                ).tooltip(
+                    "Read a settings QR from a phone screen "
+                    "with the radar camera"
+                ).classes(
+                    "of-md-btn flex-grow"
+                )
+
+            ui.label(
+                "Show a QR on any rig's screen, photograph it, then "
+                "display it from the phone and run SCAN QR FROM "
+                "CAMERA on the receiving rig. Requires OpenFlight "
+                "to be stopped (the camera and radar port are in "
+                "use while it runs)."
+            ).classes("text-caption opacity-60")
+
+            ui.separator()
+
+            ui.label("Hardware Configuration").classes(
+                "of-section text-h6"
+            )
+
+            ui.label("OPS243").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            async def scan_serial_ports():
+                """List available serial ports and let the user pick."""
+
+                log("Scanning for serial ports...")
+
+                found = await asyncio.to_thread(list_serial_ports)
+
+                if not found:
+                    log("No serial ports found.")
+
+                    notify(
+                        "No serial ports found.",
+                        type="warning",
+                    )
+                    return
+
+                ops_port_select.options = found
+                ops_port_select.value = None
+                ops_port_select.update()
+                ops_port_select.set_visibility(True)
+
+                log(f"Found ports: {', '.join(found)}")
+
+                notify(
+                    f"Found {len(found)} serial port(s). "
+                    "Pick one to fill the port field.",
+                    type="info",
+                )
+
+            with ui.row().classes("w-full items-end no-wrap gap-2"):
+                ops_port_input = ui.input(
+                    "OPS243 serial port",
+                    value=settings["ops_port"],
+                    placeholder="Leave blank for auto detection",
+                ).classes("flex-grow")
+
+                ui.button(
+                    icon="search",
+                    on_click=scan_serial_ports,
+                ).props(
+                    "flat round outline"
+                ).tooltip(
+                    "Scan for serial ports"
+                )
+
+            ops_port_select = ui.select(
+                [],
+                label="Detected ports",
+                on_change=lambda event: (
+                    ops_port_input.set_value(event.value)
+                    if event.value
+                    else None
+                ),
+            ).classes("w-full").set_visibility(False)
+
+            trigger_input = ui.select(
+                ["sound", "speed", "hardware"],
+                label="Trigger mode",
+                value=settings["trigger"],
+            ).classes("w-full")
+
+            ui.separator()
+
+            ui.label("IWR6843").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            iwr_checkbox = ui.checkbox(
+                "Enable IWR6843 angle radar",
+                value=settings["iwr6843"],
+            )
+
+            ui.separator()
+
+            ui.label("Bluetooth").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ble_checkbox = ui.checkbox(
+                "Advertise shots over Bluetooth LE (OpenFlight mobile app)",
+                value=settings.get("ble", False),
+            )
+
+            ui.separator()
+
+            ui.label("Server").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            web_port_input = ui.number(
+                "Control Center port",
+                value=settings["web_port"],
+                min=1,
+                max=65535,
+            ).classes("w-full")
+
+            ui.label(
+                "This is the manager window's own port; it applies after a "
+                "restart. The OpenFlight kiosk web port is set in the "
+                "Kiosk wrapper flag group below."
+            ).classes("text-caption opacity-60")
+
+            mock_checkbox = ui.checkbox(
+                "Mock mode (no radar hardware)",
+                value=settings["mock"],
+            )
+
+            ui.separator()
+
+            ui.label("Additional CLI arguments").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            extra_args_input = ui.textarea(
+                value=settings["extra_args"],
+                placeholder="Example: --debug --radar-log",
+            ).classes("w-full")
+
+            ui.separator()
+
+            ui.label("ADVANCED FLAGS (OPENFLIGHT CLI)").classes(
+                "of-section text-h6"
+            )
+
+            ui.label(
+                "Leave a field blank or unchecked to use the OpenFlight "
+                "default. Only explicitly set flags are passed to the "
+                "start-kiosk.sh launcher."
+            ).classes("text-caption")
+
+            for group_name, entries in ADVANCED_FLAG_GROUPS:
+                with ui.expansion(group_name, icon="tune").classes("w-full"):
+                    for key, kind, hint, choices in entries:
+                        create_flag_input(key, kind, hint, choices)
+
+            # Autosave: once a control stops changing for a moment,
+            # the configuration is written; no save button needed.
+            saved_widget_values.clear()
+            saved_widget_values.update(save_widget_values())
+
+            ui.label("Changes are saved automatically").classes(
+                "text-caption opacity-60"
+            )
+
+            autosave_label = ui.label("").classes(
+                "text-caption text-warning"
+            )
+
+            autosave = {
+                "values": None,     # last intermediate widget state
+                "stable": 0.0,      # seconds the state has been stable
+                "errored_for": None,  # state last reported as invalid
+            }
+
+            def autosave_tick():
+                current = save_widget_values()
+
+                if current == saved_widget_values:
+                    autosave["values"] = None
+                    autosave["stable"] = 0.0
+                    autosave["errored_for"] = None
+                    autosave_label.set_text("")
+                    return
+
+                if current != autosave["values"]:
+                    autosave["values"] = current
+                    autosave["stable"] = 0.0
+
+                    autosave_label.set_text(
+                        "Saving automatically..."
+                    )
+
+                    return
+
+                autosave["stable"] += AUTOSAVE_TICK
+
+                if autosave["stable"] < AUTOSAVE_SETTLE:
+                    return
+
+                if current == autosave["errored_for"]:
+                    return  # invalid values; already reported
+
+                error = apply_configuration()
+
+                if error is None:
+                    autosave["values"] = None
+                    autosave["stable"] = 0.0
+                    autosave["errored_for"] = None
+                    autosave_label.set_text("")
+
+                else:
+                    autosave["errored_for"] = current
+                    autosave_label.set_text(f"Not saved: {error}")
+                    log(f"Autosave error: {error}")
+
+            ui.timer(AUTOSAVE_TICK, autosave_tick)
+
+            ui.separator()
+
+            ui.label("EXPORT / IMPORT / RESET").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            with ui.row().classes("w-full items-start"):
+                ui.button(
+                    "EXPORT SETTINGS",
+                    icon="file_download",
+                    on_click=export_settings_file,
+                ).tooltip(
+                    "Save every setting and flag to a JSON file"
+                ).classes(
+                    "of-md-btn flex-grow"
+                )
+
+                ui.button(
+                    "IMPORT SETTINGS",
+                    icon="file_upload",
+                    on_click=import_settings_file,
+                ).tooltip(
+                    "Load settings from an exported JSON file"
+                ).classes(
+                    "of-md-btn flex-grow"
+                )
+
+            ui.button(
+                "LOAD DEFAULT SETTINGS",
+                icon="restart_alt",
+                on_click=load_default_settings,
+            ).tooltip(
+                "Reset every setting and flag to defaults; "
+                "the current configuration is backed up first"
+            ).classes(
+                "of-md-btn w-full"
+            )
+
+        # --------------------------------------------------------
+        # Logs
+        # --------------------------------------------------------
+
+        with ui.tab_panel(logs_tab):
+
+            ui.label("System Logs").classes("text-h6")
+
+            # Ref assigned so log() can push lines from any task.
+            log_textarea = ui.textarea(
+                value="\n".join(log_lines[-500:]),
+                label="Application output",
+            ).props(
+                "readonly autogrow"
+            ).classes(
+                "w-full font-mono"
+            )
+
+            # log() pushes lines via set_text; only clearing
+            # needs a control here.
+            ui.button(
+                "CLEAR LOGS",
+                icon="delete",
+                on_click=clear_logs,
+            ).props(
+                "color=negative"
+            ).classes("w-full")
+
+    # ============================================================
+    # Initial status
+    # ============================================================
+
+    refresh_status()
+
+# Light/dark is managed on the client, like OpenFlight's theme.ts:
+# dark first paint via ui.run(dark=True), then the stored choice is
+# applied on connect. setDark() is NiceGUI's Quasar dark setter.
+THEME_JS = """
+(function () {
+    const KEY = 'openflight.theme';
+
+    window.OFapplyTheme = function () {
+        const theme = localStorage.getItem(KEY) === 'light'
+            ? 'light'
+            : 'dark';
+
+        setDark(theme === 'light' ? false : true);
+
+        const icon = document.querySelector(
+            '.of-theme-toggle .q-icon');
+
+        if (icon) {
+            icon.textContent = theme === 'light'
+                ? 'dark_mode'
+                : 'light_mode';
+        }
+    };
+
+    window.OFtoggleTheme = function () {
+        const toLight =
+            document.body.classList
+                .contains('body--dark');
+
+        localStorage.setItem(
+            KEY,
+            toLight ? 'light' : 'dark');
+
+        setDark(toLight ? false : true);
+
+        window.OFapplyTheme();
+    };
+
+    window.OFapplyTheme();
+})();
+"""
+
+# Touch scrolling: webview touch panning is unreliable across
+# pywebview backends, so on touch devices the scroll is handled
+# directly: drag anywhere that is not a control, with inertia.
+# Mouse users keep wheel and the wide scrollbar.
+# Touch scrolling: webview touch panning is unreliable across
+# pywebview backends, so on touch devices the scroll is handled
+# directly, phone-style: drag anywhere that is not a control,
+# fling with velocity from a trailing sample window, and
+# rubber-band at the scroll edges. Mouse users keep wheel and
+# the wide scrollbar.
+TOUCH_SCROLL_JS = """
+(function () {
+    // Input note: the rig's FT5x06 touch overlay enumerates as a
+    // MOUSE (kernel binds it to mouse0), so touches arrive as
+    // mouse-type pointer events. The shim therefore drives on
+    // ANY pointer type; interactive elements are excluded from
+    // drag starts and drags suppress their trailing click.
+
+    const INTERACTIVE = 'button, a, input, textarea, select, ' +
+        'label, .q-toggle, .q-checkbox, [role="button"]';
+
+    function scroller(node) {
+        while (node && node !== document.documentElement) {
+            if (node.nodeType === 1) {
+                const style = getComputedStyle(node);
+
+                if (/(auto|scroll|overlay)/.test(style.overflowY)
+                        && node.scrollHeight > node.clientHeight + 4) {
+                    return node === document.body
+                        ? document.scrollingElement
+                        : node;
+                }
+            }
+
+            node = node.parentElement;
+        }
+
+        return document.scrollingElement;
+    }
+
+    function bounds(el) {
+        return Math.max(0, el.scrollHeight - el.clientHeight);
+    }
+
+    // Visual rubber-band: the scroll position itself cannot leave
+    // its range, so the overscroll is shown as a transform on the
+    // scroller's first child and springs back on release.
+    function rubber(el, offset) {
+        const child = el.firstElementChild || el;
+
+        if (offset > 1) {
+            child.dataset.ofhRubber = '1';
+            child.style.transform =
+                'translateY(' + Math.round(offset * 0.4) + 'px)';
+        } else if (child.dataset.ofhRubber) {
+            delete child.dataset.ofhRubber;
+            child.style.transform = '';
+        }
+    }
+
+    let drag = null;
+    let raf = null;
+    let suppressClickUntil = 0;
+
+    function stopRaf() {
+        if (raf) {
+            cancelAnimationFrame(raf);
+            raf = null;
+        }
+    }
+
+    // Diagnostics: one report per page about the display's
+    // pointer setup, fetched to /of-diag straight from JS so it
+    // reaches manager.log even when scroll never works.
+    let reported = false;
+
+    function report(firstPointerType) {
+        if (reported) {
+            return;
+        }
+
+        reported = true;
+
+        fetch('/of-diag?coarse='
+            + window.matchMedia('(pointer: coarse)').matches
+            + '&type=' + encodeURIComponent(firstPointerType || 'none')
+            + '&native=' + ('ontouchstart' in window)
+            + '&ua=' + encodeURIComponent(
+                navigator.userAgent.slice(0, 80)))
+            .catch(function () {});
+    }
+
+    report('');
+    window.setTimeout(function () {
+        report('timeout-no-pointer');
+    }, 4000);
+
+    document.addEventListener('pointerdown', function (event) {
+        report(event.pointerType);
+
+        if (drag) {
+            return;
+        }
+
+        if (event.target.closest(INTERACTIVE)) {
+            return;
+        }
+
+        stopRaf();
+
+        const el = scroller(event.target);
+
+        drag = {
+            id: event.pointerId,
+            el: el,
+            startY: event.clientY,
+            startScroll: el.scrollTop,
+            samples: [[performance.now(), event.clientY]],
+            moved: false,
+        };
+
+        rubber(el, 0);
+    }, true);
+
+    document.addEventListener('pointermove', function (event) {
+        if (!drag || event.pointerId !== drag.id) {
+            return;
+        }
+
+        const delta = drag.startY - event.clientY;
+        const now = performance.now();
+
+        drag.samples.push([now, event.clientY]);
+
+        // Phone-style velocity: keep a trailing 90 ms sample
+        // window so a quick flick at finger-lift is captured
+        // accurately.
+        while (drag.samples.length > 2
+                && now - drag.samples[0][0] > 90) {
+            drag.samples.shift();
+        }
+
+        if (Math.abs(delta) > 4) {
+            drag.moved = true;
+        }
+
+        if (drag.moved) {
+            const el = drag.el;
+            const max = bounds(el);
+            const next = drag.startScroll + delta;
+            let visual = 0;
+
+            if (next < 0) {
+                visual = next;
+                el.scrollTop = 0;
+            } else if (next > max) {
+                visual = next - max;
+                el.scrollTop = max;
+            } else {
+                el.scrollTop = next;
+            }
+
+            rubber(el, visual);
+            event.preventDefault();
+        }
+    }, {passive: false});
+
+    // Fling runs frame-time based, so the glide feels identical
+    // whatever refresh rate; it ends when the scroll edge is
+    // reached or the velocity decays below perception.
+    function inertia(el, pxPerMs) {
+        let v = pxPerMs;
+        let last = performance.now();
+
+        step();
+
+        function step() {
+            raf = requestAnimationFrame(function (now) {
+                const dt = Math.min(64, now - last) || 16;
+                last = now;
+
+                const stepPx = v * dt;
+                const max = bounds(el);
+                const next = el.scrollTop + stepPx;
+
+                if ((stepPx < 0 && next <= 0)
+                        || (stepPx > 0 && next >= max)) {
+                    el.scrollTop = Math.max(0, Math.min(max, next));
+                    rubber(el, 0);
+                    raf = null;
+                    return;
+                }
+
+                el.scrollTop = next;
+
+                v *= Math.pow(0.996, dt);
+
+                if (Math.abs(v) < 0.02) {
+                    raf = null;
+                    return;
+                }
+
+                step();
+            });
+        }
+    }
+
+    document.addEventListener('pointerup', function (event) {
+        if (!drag || event.pointerId !== drag.id) {
+            return;
+        }
+
+        const finished = drag;
+        drag = null;
+
+        if (!finished.moved) {
+            return;
+        }
+
+        suppressClickUntil = performance.now() + 250;
+
+        const samples = finished.samples;
+        const span = samples[samples.length - 1][0] - samples[0][0];
+
+        if (span > 0) {
+            const pxPerMs = (samples[0][1]
+                - samples[samples.length - 1][1]) / span;
+
+            if (Math.abs(pxPerMs) > 0.15) {
+                inertia(finished.el, pxPerMs);
+                return;
+            }
+        }
+
+        rubber(finished.el, 0);
+    });
+
+    document.addEventListener('pointercancel', function (event) {
+        if (drag && event.pointerId === drag.id) {
+            rubber(drag.el, 0);
+            drag = null;
+        }
+    });
+
+    // A scroll-drag that ends over a control must not click it.
+    document.addEventListener('click', function (event) {
+        if (performance.now() < suppressClickUntil) {
+            event.preventDefault();
+            event.stopPropagation();
+        }
+    }, true);
+
+    // Take over native panning only once the shim is active, so a
+    // failed script leaves the browser's default scrolling intact.
+    document.body.style.touchAction = 'none';
+})();
+"""
+
+@app.on_connect
+async def inject_client_scripts():
+    """Apply the stored theme and scroll shim on browser connect."""
+
+    ui.run_javascript(THEME_JS)
+    ui.run_javascript(TOUCH_SCROLL_JS)
+
+@app.get("/of-diag")
+def ofh_scroll_diagnostics(coarse: str = "", type: str = "",
+                           native: str = "", ua: str = ""):
+    """Receive the kiosk browser's pointer/touch probe via JS."""
+
+    _log_diag(
+        "scroll diagnostics: coarse-pointer="
+        f"{coarse}, first-pointer={type or 'none'}, "
+        f"touchstart-supported={native}, engine={ua}"
+    )
+
+    return {"ok": True}
+
+# ============================================================
+# Main
+# ============================================================
+
+def main():
+    log(f"Control Center build {APP_STAMP}")
+
+    try:
+        port = int(settings["web_port"])
+
+        if not 1 <= port <= 65535:
+            raise ValueError(port)
+
+    except (TypeError, ValueError):
+        log(f"Invalid web port in settings: "
+            f"{settings['web_port']!r}. Using 8081.")
+
+        port = 8081
+
+    ui.run(
+        title="OpenFlight Control Center",
+        native=True,
+        fullscreen=True,
+        favicon=str(LOGO_FILE),
+        root=build_ui,
+        host="127.0.0.1",
+        port=port,
+        reload=False,
+        dark=True,
+    )
+
+if __name__ == "__main__":
+    main()
