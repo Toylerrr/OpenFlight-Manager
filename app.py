@@ -6168,11 +6168,15 @@ def of_shutdown():
 
     log("Shutdown requested; closing.")
 
-    browser = kiosk_browser_proc
+    pid = kiosk_browser_pid
 
-    if browser is not None and browser.poll() is None:
+    if pid is not None and _pid_alive(pid):
+        # Closing the kiosk window - spawned or attached across a
+        # self-update - is the whole job: the watcher notices the
+        # browser dying and shuts the server down.
         closing = threading.Thread(
-            target=browser.terminate,
+            target=os.kill,
+            args=(pid, signal.SIGTERM),
             daemon=True,
         )
         closing.start()
@@ -6304,10 +6308,37 @@ def gui_backend_available():
 
     return False
 
-# Browser process launched by launch_kiosk_browser(), kept so the
-# close button can close the kiosk window and let the watcher shut
-# the server down through the one exit path everyone uses.
-kiosk_browser_proc = None
+# Browser process PID tracked by the kiosk watcher, used by
+# /of-shutdown to close the window the app owns (spawned or
+# attached across a self-update restart).
+kiosk_browser_pid = None
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+def _find_running_kiosk(port):
+    """PID of a chromium already running this app's kiosk, or None."""
+
+    url = f"http://127.0.0.1:{port}"
+
+    try:
+        probe = subprocess.run(
+            ["pgrep", "-f", f"--kiosk {url}"],
+            env=child_environment(),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return None
+
+    pids = probe.stdout.split()
+
+    return int(pids[0]) if pids else None
 
 def launch_kiosk_browser(port):
     """Open the UI in the rig's own chromium kiosk (headless builds).
@@ -6343,6 +6374,36 @@ def launch_kiosk_browser(port):
         else:
             return
 
+        global kiosk_browser_pid
+
+        # Attach across a self-update restart: chromium refuses a
+        # second instance on the same profile (the existing window
+        # keeps running, the new process exits at once), which made
+        # the watcher shut the freshly exec'd server down and made
+        # the update look like a dead screen. Give a leftover
+        # browser 10 s to prove it is real before trusting it.
+        attached = _find_running_kiosk(port)
+
+        if attached:
+            kiosk_browser_pid = attached
+            log(f"Attaching to the running kiosk browser "
+                f"(PID {attached}).")
+
+            grace = monotonic() + 10
+
+            while monotonic() < grace and _pid_alive(attached):
+                sleep(1)
+
+            if _pid_alive(attached):
+                while _pid_alive(attached):
+                    sleep(1)
+
+                log("Kiosk browser closed; shutting down.")
+                sleep(0.5)
+                os._exit(0)
+
+            log("Existing kiosk browser exited; opening a new one.")
+
         # --password-store=basic: keep chromium out of the GNOME
         # keyring, whose unlock prompt otherwise blocks the kiosk
         # (the manager stores nothing secret). --no-first-run skips
@@ -6365,10 +6426,9 @@ def launch_kiosk_browser(port):
             log(f"Could not open the kiosk browser: {error}")
             return
 
-        log(f"Kiosk browser opened (PID {browser_proc.pid}).")
+        kiosk_browser_pid = browser_proc.pid
 
-        global kiosk_browser_proc
-        kiosk_browser_proc = browser_proc
+        log(f"Kiosk browser opened (PID {browser_proc.pid}).")
 
         browser_proc.wait()
 
