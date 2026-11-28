@@ -49,6 +49,11 @@ X-GNOME-UsesNotifications=true
 
 Adjust per rig by editing `BASE=` inside `Exec=`:
 
+- If the rig's file manager shows an open/execute prompt for the
+  `.desktop` (typical for a copy left on the desktop), one-time:
+  `chmod +x <file>` and
+  `gio set <file> metadata::trusted true` — launchers installed in
+  `~/.local/share/applications/` never prompt.
 - URLs resolve against the repository's `main` branch and the
   **newest release**: `releases/latest/download/…` re-fetches the
   binary when the cached copy is deleted, so updating the rig after
