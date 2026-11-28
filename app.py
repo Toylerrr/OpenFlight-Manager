@@ -23,6 +23,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import zlib
 
 from datetime import datetime
@@ -4673,9 +4674,13 @@ def build_ui():
         if window is not None:
             window.destroy()
         else:
-            # Opened in a browser tab rather than the native window;
-            # close is best effort there.
-            ui.run_javascript("window.close()")
+            # Browser-kiosk session (headless frozen build): close
+            # the tab and stop the server, so the rig is left with
+            # no background processes.
+            ui.run_javascript(
+                "fetch('/of-shutdown', {method: 'POST'});"
+                "window.close();"
+            )
 
         log("Control Center closed.")
 
@@ -5632,6 +5637,26 @@ async def inject_client_scripts():
     ui.run_javascript(THEME_JS)
     ui.run_javascript(TOUCH_SCROLL_JS)
 
+@app.post("/of-shutdown")
+def of_shutdown():
+    """Stop the Control Center when the browser kiosk exits.
+
+    The on-screen close button calls this from JS in headless
+    builds (where there is no native window to destroy): the
+    deferred thread lets the reply and final UI updates land,
+    then the process leaves cleanly.
+    """
+
+    log("Shutdown requested; closing.")
+
+    def stop():
+        sleep(0.5)
+        os._exit(0)
+
+    threading.Thread(target=stop, daemon=True).start()
+
+    return {"ok": True}
+
 @app.get("/of-diag")
 def ofh_scroll_diagnostics(coarse: str = "", type: str = "",
                            native: str = "", ua: str = ""):
@@ -5739,6 +5764,62 @@ def gui_backend_available():
 
     return False
 
+def launch_kiosk_browser(port):
+    """Open the UI in the rig's own chromium kiosk (headless builds).
+
+    A frozen binary has no window of its own, but the rig already
+    runs OpenFlight's UI in a chromium kiosk the same way. Wait for
+    the server to accept connections, open chromium fullscreen, and
+    shut the manager down when the browser is closed — so the rig
+    is never left with a background server after the operator is
+    done. Skipped entirely when there is no display or no chromium;
+    the app then behaves as a plain headless server.
+    """
+
+    browser = (
+        shutil.which("chromium")
+        or shutil.which("chromium-browser")
+        or shutil.which("x-www-browser")
+    )
+
+    if os.environ.get("DISPLAY", "").strip() == "" or browser is None:
+        return
+
+    def run():
+        deadline = monotonic() + 30
+
+        while monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), 0.5):
+                    break
+
+            except OSError:
+                sleep(0.1)
+        else:
+            return
+
+        command = [browser, "--kiosk", f"http://127.0.0.1:{port}"]
+
+        try:
+            browser_proc = subprocess.Popen(
+                command,
+                env=child_environment(),
+            )
+
+        except Exception as error:
+            log(f"Could not open the kiosk browser: {error}")
+            return
+
+        log(f"Kiosk browser opened (PID {browser_proc.pid}).")
+
+        browser_proc.wait()
+
+        log("Kiosk browser closed; shutting down.")
+        sleep(0.5)
+        os._exit(0)
+
+    threading.Thread(target=run, daemon=True).start()
+
 def main():
     log(f"Control Center build {APP_STAMP}")
 
@@ -5780,9 +5861,12 @@ def main():
     if not gui_window:
         # Frozen server build (no GUI stack bundled): serve the UI
         # headless on the port below and keep running — the window
-        # story lives in source runs, not here.
+        # story lives in source runs, not here. The rig's chromium
+        # provides the fullscreen kiosk instead, and closing it
+        # shuts the server down.
         log("No GUI backend in this build; serving headless at "
             f"http://{host}:{port}")
+        launch_kiosk_browser(port)
 
     try:
         ui.run(
