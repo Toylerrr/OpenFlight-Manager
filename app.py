@@ -5585,8 +5585,11 @@ def ofh_scroll_diagnostics(coarse: str = "", type: str = "",
 
     global native_window_seen
 
-    if "QtWebEngine" in ua:
+    if "QtWebEng" in ua:
         # pywebview's window is up and its page has executed JS.
+        # "QtWebEng" rather than "QtWebEngine" because the probe
+        # truncates the user agent to 80 characters (see the JS
+        # report() below), which can cut inside the engine name.
         # Also logged for the frozen build's smoke test to grep.
         native_window_seen = True
         log("Native window connected")
