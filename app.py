@@ -5578,6 +5578,11 @@ def ofh_scroll_diagnostics(coarse: str = "", type: str = "",
                            native: str = "", ua: str = ""):
     """Receive the kiosk browser's pointer/touch probe via JS."""
 
+    if "QtWebEngine" in ua:
+        # pywebview's window is up and its page has executed JS: the
+        # frozen build's smoke test greps manager.log for this line.
+        log("Native window connected")
+
     _log_diag(
         "scroll diagnostics: coarse-pointer="
         f"{coarse}, first-pointer={type or 'none'}, "
@@ -5618,4 +5623,11 @@ def main():
     )
 
 if __name__ == "__main__":
+    # Required in frozen (PyInstaller) builds: each multiprocessing
+    # spawn child re-executes this script unless freeze_support()
+    # routes it to its target, so native-mode window children would
+    # boot the whole server again (seen as repeated build stamps in
+    # manager.log and as port-bind failures).
+    import multiprocessing
+    multiprocessing.freeze_support()
     main()

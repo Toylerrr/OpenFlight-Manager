@@ -155,15 +155,17 @@ jobs:
         # to manager.log.
         #
         # The native window lives in a spawned subprocess, so a dead
-        # GUI does not stop the binary: the log-line greps below are
-        # what actually asserts the Qt backend came up. pywebview
-        # prints "QT cannot be loaded", raises WebViewException and
-        # writes a traceback when it dies (this shipped broken once:
-        # the old smoke test only grepped the build stamp, which is
-        # logged before the window process even exists).
-        # --no-sandbox: the CI runner restricts unprivileged user
-        # namespaces, which Chromium's sandbox needs; that flag is
-        # not set (or wanted) on a desktop Pi.
+        # GUI does not stop the binary. What proves the GUI is
+        # "Native window connected" in manager.log, logged by the
+        # page the QtWebEngine window displays once it is up.
+        #
+        # Deliberately NOT grepped: shutdown noise. timeout kills the
+        # app with SIGTERM at 30 s, uvicorn leaves the exit path with
+        # an unhandled KeyboardInterrupt and PyInstaller prints the
+        # fatal "Failed to execute script 'app'" line on every
+        # successful run, so that string cannot signal failure. The
+        # greps below only fire on strings that appear when the Qt
+        # backend fails to boot.
         env:
           QTWEBENGINE_CHROMIUM_FLAGS: --no-sandbox
         run: |
@@ -174,7 +176,8 @@ jobs:
           echo "---- manager.log ----"
           cat "$HOME/.openflight/logs/manager.log"
           grep -q "Control Center build" "$HOME/.openflight/logs/manager.log"
-          if grep -qE "QT cannot be loaded|WebViewException|ImportError: libwebp|No module named 'PyQt5'|Failed to execute script" smoke.log; then
+          grep -q "Native window connected" "$HOME/.openflight/logs/manager.log"
+          if grep -qE "QT cannot be loaded|ImportError: libwebp|No module named 'PyQt5'" smoke.log; then
             echo "::error::Native window failed to start inside the frozen binary"
             exit 1
           fi
