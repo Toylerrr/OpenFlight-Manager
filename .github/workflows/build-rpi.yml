@@ -39,6 +39,21 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
+      - name: Install Qt runtime libraries for the smoke test
+        # PySide6 bundles its own Qt, but the Qt X11/glfw plugins
+        # need a handful of system libraries at load time.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            libegl1 \
+            libgl1 \
+            libfontconfig1 \
+            libxkbcommon0 \
+            libxkbcommon-x11-0 \
+            libdbus-1-3 \
+            libxcb-cursor0
+
       - name: Build binary
         run: |
           python -m PyInstaller \
@@ -54,15 +69,13 @@ jobs:
             app.py
 
       - name: Smoke test
-        # Tolerant: the headless runner has no display, so the
-        # native window cannot open here. The manager's log()
-        # never prints to stdout either - it writes to
-        # ~/.openflight/logs/manager.log, which is where we
-        # verify the run. A successful build is proven when the
-        # bundle unpacks, starts and writes its build stamp
-        # before the window step failure ends it.
+        # The frozen binary bundles PySide6 as the GUI backend.
+        # With the bundled Qt and a virtual display, it should
+        # boot fully: server, native window, and the build stamp
+        # written to manager.log. Any of these greps failing is a
+        # real regression.
         run: |
-          timeout 30 ./dist/openflight-manager || true
+          timeout 30 xvfb-run -a ./dist/openflight-manager || true
           echo "---- manager.log ----"
           cat "$HOME/.openflight/logs/manager.log" || true
           grep -q "Control Center build" "$HOME/.openflight/logs/manager.log"

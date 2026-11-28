@@ -3,3 +3,5 @@ nicegui>=4.0
 pywebview>=4.0
 pyserial>=3.5
 segno>=1.6
+PySide6>=6.6
+qtpy>=2.4
