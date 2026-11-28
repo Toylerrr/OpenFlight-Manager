@@ -5668,6 +5668,30 @@ def kill_window_processes():
             except OSError:
                 pass
 
+def gui_backend_available():
+    """Whether a pywebview backend can load in this interpreter.
+
+    The same two families pywebview itself probes: GTK (PyGObject —
+    available when app.py runs from source on the Pi) and Qt (qtpy
+    with a Qt binding — available when one is pip-installed or
+    bundled). A frozen build without either has no window to open;
+    main() then serves the UI headless instead of failing, like the
+    released binaries always did.
+    """
+
+    import importlib
+
+    for name in ("gi", "qtpy"):
+        try:
+            importlib.import_module(name)
+
+        except ImportError:
+            continue
+
+        return True
+
+    return False
+
 def main():
     log(f"Control Center build {APP_STAMP}")
 
@@ -5704,12 +5728,20 @@ def main():
         probe.close()
 
     exit_code = 0
+    gui_window = gui_backend_available()
+
+    if not gui_window:
+        # Frozen server build (no GUI stack bundled): serve the UI
+        # headless on the port below and keep running — the window
+        # story lives in source runs, not here.
+        log("No GUI backend in this build; serving headless at "
+            f"http://{host}:{port}")
 
     try:
         ui.run(
             title="OpenFlight Control Center",
-            native=True,
-            fullscreen=True,
+            native=gui_window,
+            fullscreen=gui_window,
             favicon=str(LOGO_FILE),
             root=build_ui,
             host=host,
@@ -5743,9 +5775,9 @@ def main():
     # Exit hard: normal interpreter teardown waits on leftover
     # non-daemon threads (uvloop, process pools), which left the
     # frozen app hanging as a headless zombie after failures. Exit 1
-    # when the window never connected marks a startup failure for
-    # scripts and the smoke test.
-    if not native_window_seen:
+    # when a windowed run never reached the UI — in headless server
+    # builds there is no window to wait for.
+    if not native_window_seen and gui_window:
         log("Native window never connected; closing.")
         exit_code = 1
 

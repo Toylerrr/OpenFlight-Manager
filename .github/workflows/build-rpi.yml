@@ -1,0 +1,107 @@
+# Builds the PyInstaller server binary for Raspberry Pi (linux/arm64).
+#
+# The frozen build ships the manager as a HEADLESS SERVER: PyGObject
+# (the GTK backend that renders the native window when app.py runs
+# from source on the Pi) has no Linux pip wheels and cannot be
+# bundled, and app.py detects that and starts in server mode — it
+# serves the UI on 127.0.0.1:8081 for a browser, exactly like every
+# released binary before 2026-11. The native fullscreen kiosk window
+# comes from running app.py from source; no GUI stacks are bundled
+# here on purpose.
+#
+# - Public repos: GitHub-hosted Arm runners are free.
+# - Why ubuntu-22.04-arm: the runner's glibc (2.35) is the maximum
+#   that is safe for Raspberry Pi OS Bookworm (2.36 is fine; newer
+#   runners build against newer glibc and the binary then refuses
+#   to start on Bookworm).
+# - Trigger on a vX.Y.Z tag to also publish the binary as a GitHub
+#   release, or run manually via workflow_dispatch.
+# - The desktop launcher pulls the binary from wherever
+#   openflight-manager.desktop points (your file server); either
+#   attach the release asset there or copy dist/ output to the
+#   file server after the run.
+
+name: Build RPi server binary
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-arm64:
+    name: Build (linux/arm64)
+    runs-on: ubuntu-22.04-arm
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build binary
+        run: |
+          python -m PyInstaller \
+            --onefile \
+            --name openflight-manager \
+            --clean \
+            --noconfirm \
+            --collect-all webview \
+            --collect-all serial \
+            --collect-all segno \
+            --collect-all nicegui \
+            --add-data "$(python -c 'import nicegui, os; print(os.path.dirname(nicegui.__file__) + os.pathsep + "nicegui")')" \
+            app.py
+
+      - name: Smoke test
+        # The frozen build has no GUI stack, so it must come up as a
+        # headless server and KEEP SERVING: timeout therefore kills
+        # it only after 30 s (exit 124 = still alive at 30 s, which
+        # is the success case). A clean boot ("NiceGUI ready"), the
+        # build stamp in manager.log and no window attempts are the
+        # assertions; an early exit of any kind fails the build.
+        run: |
+          set -euo pipefail
+          code=0
+          timeout 30 ./dist/openflight-manager > smoke.log 2>&1 || code=$?
+          echo "---- smoke.log ----"
+          cat smoke.log
+          echo "---- manager.log ----"
+          cat "$HOME/.openflight/logs/manager.log"
+          grep -q "Control Center build" "$HOME/.openflight/logs/manager.log"
+          grep -q "No GUI backend in this build" "$HOME/.openflight/logs/manager.log"
+          grep -q "NiceGUI ready" smoke.log
+          if [ "$code" != "124" ]; then
+            echo "::error::Frozen server exited early (exit code $code)"
+            exit 1
+          fi
+          if grep -q "pywebview" smoke.log; then
+            echo "::error::Frozen server attempted to open a window"
+            exit 1
+          fi
+
+      - name: Package
+        run: |
+          tar -C dist -czf openflight-manager-linux-arm64.tar.gz openflight-manager
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openflight-manager-linux-arm64
+          path: openflight-manager-linux-arm64.tar.gz
+          retention-days: 14
+
+      - name: Attach to release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: openflight-manager-linux-arm64.tar.gz
