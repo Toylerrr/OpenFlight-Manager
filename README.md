@@ -22,6 +22,46 @@ It installs, launches and monitors the OpenFlight launch monitor through OpenFli
 
 While OpenFlight runs, the manager **minimizes itself** and comes back when OpenFlight exits.
 
+## Desktop launcher (download once, run anywhere)
+
+The rig can install itself: save this as
+`~/.local/share/applications/openflight-manager.desktop` and the first
+launch performs a  one-time binary download into `~/.openflight/`;
+every launch afterwards runs the cached copy. Nothing else is
+installed on the rig.
+
+```
+[Desktop Entry]
+Type=Application
+Name=OpenFlight Manager
+Comment=Downloads (once) and starts the OpenFlight Control Center
+Exec=/bin/sh -c 'TARGET="$HOME/.openflight/openflight-manager"; LOG="$HOME/.openflight/logs"; mkdir -p "$HOME/.openflight" "$LOG"; if ! [ -x "$TARGET" ]; then curl -fsSL "https://adler.xyz/files/Openflight-Manager/openflight-manager" -o "$TARGET.part" && chmod +x "$TARGET.part" && mv -f "$TARGET.part" "$TARGET" || { notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%T)] download from adler.xyz failed" >> "$LOG/desktop.log"; exit 1; }; echo "[$(date +%T)] downloaded $(stat -c %s "$TARGET") bytes from adler.xyz" >> "$LOG/desktop.log"; fi; exec "$TARGET"'
+TryExec=curl
+Terminal=false
+Icon=/home/tyler/.openflight/manager-logo.png
+Categories=Utility;Electronics;
+StartupNotify=true
+X-GNOME-UsesNotifications=true
+```
+
+Adjust two paths per rig:
+
+- **Icon**: `.desktop` files do not expand `~` — set the real home
+  path (`/home/pi/.openflight/manager-logo.png`), and note the logo
+  is created there on first run of the app.
+- **Download URL**: point at the raw binary. Release artifacts from
+  GitHub come as a
+  `releases/latest/download/openflight-manager-linux-arm64.tar.gz`
+  tarball instead — extract it once (`tar -xzf`, `chmod +x`) and
+  place the binary at `~/.openflight/openflight-manager` (or any
+  private file server serving the raw file, as in the example
+  above).
+
+The frozen binary has no GUI stack of its own: on the Pi it starts
+as a server and opens its kiosk in the rig's own chromium
+fullscreen; closing the browser (or the on-screen close button)
+shuts everything down again.
+
 ## Ports
 
 | Port | Used by | Where to change |
@@ -58,6 +98,7 @@ OpenFlight-Manager/
   LICENSE             AGPL-3.0
 
 ~/.openflight/        runtime data
+  openflight-manager  the downloaded frozen binary (desktop launcher)
   source/             OpenFlight git checkout (Install tab)
   config/             settings.json
   logs/               manager.log
