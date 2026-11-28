@@ -19,12 +19,14 @@ import os
 import re
 import shlex
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import zlib
 
 from datetime import datetime
-from time import monotonic
+from time import monotonic, sleep
 from pathlib import Path
 
 if sys.platform.startswith("linux") and "DISPLAY" in os.environ:
@@ -35,6 +37,11 @@ if sys.platform.startswith("linux") and "DISPLAY" in os.environ:
     os.environ["GDK_BACKEND"] = "x11"
     os.environ["WEBKIT_DISABLE_DMABUF_RENDERER"] = "1"
     os.environ["WEBKIT_DISABLE_COMPOSITING_MODE"] = "1"
+    # Same for the Qt (frozen-build) backend: on Wayland-only Pi
+    # desktops EGL is unavailable there and the QtWebEngine window
+    # renders nothing (QRhi/QQuickWidget errors). xcb reaches the
+    # desktop through XWayland.
+    os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
 from nicegui import app, background_tasks, core, ui
 
@@ -5606,6 +5613,63 @@ def ofh_scroll_diagnostics(coarse: str = "", type: str = "",
 # Main
 # ============================================================
 
+def kill_window_processes():
+    """Terminate the spawned native-window child before a hard exit.
+
+    The window process runs daemon-style, so a normal interpreter
+    teardown terminates it — but the hard exits in main() skip that
+    cleanup, and os._exit would leave the child alive. An orphaned
+    child is exactly what keeps running in the background when
+    startup fails: it loops waiting for the server port, or inherits
+    the terminal after its parent is gone.
+    """
+
+    if not sys.platform.startswith("linux"):
+        return
+
+    targets = []
+
+    for entry in Path("/proc/self/task").glob("*/children"):
+        try:
+            child_pids = [int(pid) for pid in entry.read_text().split()]
+        except OSError:
+            continue
+
+        for pid in child_pids:
+            try:
+                text = Path(f"/proc/{pid}/cmdline").read_bytes().decode(
+                    errors="replace")
+            except OSError:
+                continue
+
+            # Multiprocessing spawn children (--multiprocessing-fork)
+            # are the window process; skip the resource tracker.
+            if ("multiprocessing-fork" in text or "spawn_main" in text):
+                targets.append(pid)
+
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    deadline = monotonic() + 1.0
+
+    for pid in targets:
+        while monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+
+            except OSError:  # gone
+                break
+
+            sleep(0.1)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
 def main():
     log(f"Control Center build {APP_STAMP}")
 
@@ -5621,6 +5685,28 @@ def main():
 
         port = 8081
 
+    host = "127.0.0.1"
+
+    # ui.run() spawns the native-window child before uvicorn binds, so
+    # discovering the bind failure only after that spawn would leave
+    # the child looping forever on `wait for the port to open` and keep
+    # running in the background. Probe the bind here and leave cleanly
+    # without spawning anything.
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+    try:
+        probe.bind((host, port))
+
+    except OSError as error:
+        log(f"Port {port} is already in use; closing. ({error})")
+        os._exit(1)
+
+    finally:
+        probe.close()
+
+    exit_code = 0
+
     try:
         ui.run(
             title="OpenFlight Control Center",
@@ -5628,14 +5714,24 @@ def main():
             fullscreen=True,
             favicon=str(LOGO_FILE),
             root=build_ui,
-            host="127.0.0.1",
+            host=host,
             port=port,
             reload=False,
             dark=True,
         )
 
+    except SystemExit as code:
+        # uvicorn exits this way after an unrecoverable serving error
+        # (a port taken in a race with the probe above, for example).
+        exit_code = code.code if isinstance(code.code, int) else 1
+
     except KeyboardInterrupt:
         log("Interrupted; closing.")
+
+    except Exception as error:
+        log(f"Server stopped with an error: "
+            f"{type(error).__name__}: {error}")
+        exit_code = 1
 
     # Best-effort flush of a value typed within the last settle
     # window, so closing right after an edit does not lose it.
@@ -5644,19 +5740,18 @@ def main():
     except Exception:
         pass
 
-    # ui.run only returns once the server has stopped: the native
-    # window failed to start or was closed, or the process died. A
-    # port-bind failure raises inside ui.run above. Leave hard here —
-    # normal interpreter teardown waits on leftover non-daemon
-    # threads (uvloop, process pools), which left the frozen app
-    # hanging as a headless zombie after a window failure. Exiting
-    # with 1 when the window never connected marks a startup failure
-    # for scripts and the smoke test.
+    kill_window_processes()
+
+    # Exit hard: normal interpreter teardown waits on leftover
+    # non-daemon threads (uvloop, process pools), which left the
+    # frozen app hanging as a headless zombie after failures. Exit 1
+    # when the window never connected marks a startup failure for
+    # scripts and the smoke test.
     if not native_window_seen:
         log("Native window never connected; closing.")
-        os._exit(1)
+        exit_code = 1
 
-    os._exit(0)
+    os._exit(exit_code)
 
 if __name__ == "__main__":
     # Required in frozen (PyInstaller) builds: each multiprocessing
