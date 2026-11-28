@@ -1,15 +1,12 @@
 # OpenFlight Manager Dependencies
+#
+# pip-only, no system packages: when app.py runs from source, the
+# native window comes from pywebview's GTK backend backed by the
+# Pi's own system GTK/WebKit stack (python3-gi + gir1.2-webkit2),
+# which cannot be bundled into a PyInstaller binary — that is why
+# frozen builds never had a working window. Keep this list free
+# of GUI bindings; the OS owns the GUI stack.
 nicegui>=4.0
 pywebview>=4.0
 pyserial>=3.5
 segno>=1.6
-# GUI backend for the frozen build (pywebview falls back to GTK,
-# which cannot be frozen since PyGObject has no Linux wheels).
-# Pinned because the CI arm runner is ubuntu-22.04 (glibc 2.35):
-# every PySide6 wheel after the 6.8 series is manylinux_2_39
-# (glibc 2.39), which neither the runner nor Raspberry Pi OS
-# (glibc 2.36) can load. 6.8.0.2 is the newest build for this
-# glibc line; see .github/workflows/build-rpi.yml for the system
-# libraries it must be bundled with.
-PySide6==6.8.*
-qtpy>=2.4
