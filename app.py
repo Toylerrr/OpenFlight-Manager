@@ -429,6 +429,9 @@ process = None
 process_reader_task = None
 launching = False
 
+# Guard against a double-tap on INSTALL while the clone runs.
+cloning = False
+
 log_lines = []
 
 if LOG_FILE.exists():
@@ -1971,7 +1974,12 @@ async def get_git_branches():
 # ============================================================
 
 async def install_openflight():
-    """Clone OpenFlight from GitHub."""
+    """Clone OpenFlight from GitHub, with a download progress screen."""
+
+    global cloning
+
+    if cloning:
+        return
 
     if is_installed():
         log("OpenFlight is already installed.")
@@ -1996,18 +2004,143 @@ async def install_openflight():
     if SOURCE.exists():
         SOURCE.rmdir()
 
-    success, _ = await run_command(
-        [
-            "git",
-            "clone",
-            "--branch",
-            branch,
-            "--single-branch",
-            "https://github.com/open-flight/openflight.git",
-            str(SOURCE),
-        ],
-        cwd=ROOT,
+    cloning = True
+
+    stage = {"text": "Connecting to GitHub..."}
+
+    # Same family as the deps-deploy modal: the download takes
+    # minutes and the operator should see it is moving.
+    install_modal = ui.dialog().props("persistent").style(
+        "width: min(90vw, 480px)"
     )
+
+    with install_modal, ui.card().classes("of-qr-card"):
+        with ui.row().classes("w-full justify-center"):
+            ui.spinner("dots", size="lg")
+
+        ui.label("Downloading OpenFlight").classes(
+            "of-section text-subtitle1 font-bold"
+        )
+
+        status = ui.label(stage["text"]).classes(
+            "text-caption"
+        )
+
+        progress_label = ui.label("").classes(
+            "text-caption opacity-60"
+        )
+
+        ui.label(
+            "The repository is several hundred MB. Please leave "
+            "this window open."
+        ).classes("text-caption opacity-60")
+
+    install_modal.open()
+
+    _CLONE_STAGES = (
+        ("enumerating objects", "Preparing the download..."),
+        ("counting objects", "Preparing the download..."),
+        ("compressing objects", "Preparing the download..."),
+        ("resolving deltas", "Verifying the download..."),
+        ("updating files", "Placing the files on the rig..."),
+        ("checking out files", "Placing the files on the rig..."),
+    )
+
+    def clone_stage(line):
+        """Map one git progress line to a human stage, or None."""
+
+        lowered = (line or "").lower()
+
+        for marker, stage_text in _CLONE_STAGES:
+            if marker in lowered:
+                return stage_text
+
+        return None
+
+    # --progress: git suppresses progress on a pipe unless told,
+    # and stderr is merged into stdout, so every "Receiving
+    # objects: NN%" tick reaches the stream below.
+    command = [
+        "git",
+        "clone",
+        "--branch",
+        branch,
+        "--single-branch",
+        "--progress",
+        "https://github.com/open-flight/openflight.git",
+        str(SOURCE),
+    ]
+
+    success = False
+
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=ROOT,
+            env=child_environment(),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            stdin=asyncio.subprocess.DEVNULL,
+        )
+
+        while True:
+            raw = await process.stdout.readline()
+
+            if not raw:
+                break
+
+            # Progress updates arrive on \r boundaries; git also
+            # emits plain lines, so split both ways.
+            text = raw.decode(errors="replace").replace(
+                "\r", "\n"
+            )
+
+            for line in text.splitlines():
+                line = line.strip()
+
+                if not line:
+                    continue
+
+                log(line)
+
+                match = re.search(
+                    r"Receiving objects:\s+(\d+)%", line
+                )
+
+                if match:
+                    _safe_set(
+                        status,
+                        "Downloading the repository...",
+                    )
+
+                    _safe_set(
+                        progress_label,
+                        f"{match.group(1)}% downloaded",
+                    )
+
+                    continue
+
+                if match := re.search(
+                    r"Updating files:\s+(\d+)%", line
+                ):
+                    _safe_set(
+                        progress_label,
+                        f"{match.group(1)}% of the files placed",
+                    )
+
+                stage_text = clone_stage(line)
+
+                if stage_text:
+                    _safe_set(status, stage_text)
+
+        success = (await process.wait()) == 0
+
+    except Exception as error:
+        log(f"Could not run git clone: {error}")
+
+    install_modal.close()
+
+    cloning = False
 
     if success:
         log("OpenFlight installed successfully.")
