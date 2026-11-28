@@ -34,6 +34,13 @@ jobs:
     name: Build (linux/arm64)
     runs-on: ubuntu-22.04-arm
 
+    # The release step creates a GitHub release and uploads assets:
+    # the default GITHUB_TOKEN only grants read access, without
+    # which that step fails with 403 "Resource not accessible by
+    # integration".
+    permissions:
+      contents: write
+
     steps:
       - name: Check out
         uses: actions/checkout@v4

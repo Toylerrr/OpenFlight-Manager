@@ -24,40 +24,41 @@ While OpenFlight runs, the manager **minimizes itself** and comes back when Open
 
 ## Desktop launcher (download once, run anywhere)
 
-The rig can install itself: save this as
-`~/.local/share/applications/openflight-manager.desktop` and the first
-launch performs a one-time download of the newest release's binary
-into `~/.openflight/`; every launch afterwards runs the cached copy.
-Nothing else is installed on the rig.
+The rig can install itself. Download
+[`openflight-manager.desktop`](https://github.com/Toylerrr/OpenFlight-Manager/raw/main/openflight-manager.desktop)
+into `~/.local/share/applications/` (a browser fetch lands in
+`~/Downloads`; `mv` it over) and the first launch downloads the
+newest release's binary — plus the app icon — into the rig's home;
+every launch afterwards runs the cached copy. Nothing else is
+installed on the rig. The full entry, for copy-paste instead of
+download:
 
 ```
 [Desktop Entry]
 Type=Application
 Name=OpenFlight Manager
 Comment=Downloads (once) and starts the OpenFlight Control Center
-Exec=/bin/sh -c 'TARGET="$HOME/.openflight/openflight-manager"; LOG="$HOME/.openflight/logs"; URL="https://github.com/Toylerrr/OpenFlight-Manager/releases/latest/download/openflight-manager"; mkdir -p "$HOME/.openflight" "$LOG"; if ! [ -x "$TARGET" ]; then echo "[$(date +%T)] downloading $URL" >> "$LOG/desktop.log"; curl -fsSL "$URL" -o "$TARGET.part" && chmod +x "$TARGET.part" && mv -f "$TARGET.part" "$TARGET" || { notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%T)] download from $URL failed" >> "$LOG/desktop.log"; exit 1; }; echo "[$(date +%T)] downloaded $(stat -c %s "$TARGET") bytes" >> "$LOG/desktop.log"; fi; exec "$TARGET"'
+Exec=/bin/sh -c 'TARGET="$HOME/.openflight/openflight-manager"; LOG="$HOME/.openflight/logs"; BASE="https://github.com/Toylerrr/OpenFlight-Manager"; URL="$BASE/releases/latest/download/openflight-manager"; ICON="$BASE/raw/main/photos/manager-logo.png"; mkdir -p "$HOME/.openflight" "$LOG"; if ! [ -x "$TARGET" ]; then echo "[$(date +%T)] downloading $URL" >> "$LOG/desktop.log"; curl -fsSL "$URL" -o "$TARGET.part" && chmod +x "$TARGET.part" && mv -f "$TARGET.part" "$TARGET" || { notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%T)] download from $URL failed" >> "$LOG/desktop.log"; exit 1; }; mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps"; curl -fsSL "$ICON" -o "$HOME/.local/share/icons/hicolor/256x256/apps/openflight-manager.png" || true; echo "[$(date +%T)] downloaded $(stat -c %s "$TARGET") bytes from $URL" >> "$LOG/desktop.log"; fi; exec "$TARGET"'
 TryExec=curl
 Terminal=false
-Icon=/home/tyler/.openflight/manager-logo.png
+Icon=openflight-manager
 Categories=Utility;Electronics;
 StartupNotify=true
 X-GNOME-UsesNotifications=true
 ```
 
-Adjust two things per rig:
+Adjust per rig by editing `BASE=` inside `Exec=`:
 
-- **Icon**: `.desktop` files do not expand `~` — set the real home
-  path (`/home/pi/.openflight/manager-logo.png`); the logo is
-  created there on first run of the app.
-- **Download URL**: the pinned URL above resolves to
-  `releases/latest/download/…` on every launch, so an update is a
-  matter of deleting
-  `~/.openflight/openflight-manager` (or tagging a new release and
-  removing the cached binary). This works from an unauthenticated
-  curl only while the repository is **public**; otherwise point
-  `URL=` at a file server hosting the raw binary (e.g.
-  `https://example.com/files/openflight-manager`) or extract the
+- URLs resolve against the repository's `main` branch and the
+  **newest release**: `releases/latest/download/…` re-fetches the
+  binary when the cached copy is deleted, so updating the rig after
+  a new release is to delete
+  `~/.openflight/openflight-manager`.
+- This works from an unauthenticated curl only while the repository
+  is **public**; otherwise point `BASE=` at a mirror or extract the
   release tarball manually.
+- First launch logs its progress to `logs/desktop.log` and shows a
+  critical notification on failure.
 
 The frozen binary has no GUI stack of its own: on the Pi it starts
 as a server and opens its kiosk in the rig's own chromium
