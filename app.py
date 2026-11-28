@@ -5149,6 +5149,23 @@ def build_ui():
 
         with ui.tab_panel(settings_tab):
 
+            ui.label("DEFAULTS").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.button(
+                "LOAD DEFAULT SETTINGS",
+                icon="restart_alt",
+                on_click=load_default_settings,
+            ).tooltip(
+                "Reset every setting and flag to defaults; "
+                "the current configuration is backed up first"
+            ).classes(
+                "of-md-btn w-full"
+            )
+
+            ui.separator()
+
             ui.label("TRANSFER VIA QR").classes(
                 "of-section text-subtitle1 font-bold"
             )
@@ -5393,7 +5410,7 @@ def build_ui():
 
             ui.separator()
 
-            ui.label("EXPORT / IMPORT / RESET").classes(
+            ui.label("EXPORT / IMPORT").classes(
                 "of-section text-subtitle1 font-bold"
             )
 
@@ -5417,17 +5434,6 @@ def build_ui():
                 ).classes(
                     "of-md-btn flex-grow"
                 )
-
-            ui.button(
-                "LOAD DEFAULT SETTINGS",
-                icon="restart_alt",
-                on_click=load_default_settings,
-            ).tooltip(
-                "Reset every setting and flag to defaults; "
-                "the current configuration is backed up first"
-            ).classes(
-                "of-md-btn w-full"
-            )
 
         # --------------------------------------------------------
         # Logs
