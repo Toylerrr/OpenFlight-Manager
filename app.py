@@ -89,6 +89,7 @@ except OSError:
     APP_VERSION = None
 
 _MANAGER_REPO = "https://github.com/Toylerrr/OpenFlight-Manager"
+_MANAGER_REPO_API = "https://api.github.com/repos/Toylerrr/OpenFlight-Manager"
 
 for directory in (ROOT, CONFIG, LOGS, BACKUPS):
     directory.mkdir(parents=True, exist_ok=True)
@@ -4526,7 +4527,7 @@ def _update_available():
 
     try:
         request = urllib.request.Request(
-            f"{_MANAGER_REPO}/releases/latest",
+            f"{_MANAGER_REPO_API}/releases/latest",
             headers={"User-Agent": "openflight-manager"},
         )
 
