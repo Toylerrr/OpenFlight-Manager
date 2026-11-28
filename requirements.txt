@@ -1,7 +1,12 @@
 # OpenFlight Manager Dependencies
+#
+# pip-only, no system packages: when app.py runs from source, the
+# native window comes from pywebview's GTK backend backed by the
+# Pi's own system GTK/WebKit stack (python3-gi + gir1.2-webkit2),
+# which cannot be bundled into a PyInstaller binary — that is why
+# frozen builds never had a working window. Keep this list free
+# of GUI bindings; the OS owns the GUI stack.
 nicegui>=4.0
 pywebview>=4.0
 pyserial>=3.5
 segno>=1.6
-PySide6>=6.6
-qtpy>=2.4

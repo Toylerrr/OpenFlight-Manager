@@ -19,12 +19,15 @@ import os
 import re
 import shlex
 import shutil
+import signal
+import socket
 import subprocess
 import sys
+import threading
 import zlib
 
 from datetime import datetime
-from time import monotonic
+from time import monotonic, sleep
 from pathlib import Path
 
 if sys.platform.startswith("linux") and "DISPLAY" in os.environ:
@@ -35,6 +38,11 @@ if sys.platform.startswith("linux") and "DISPLAY" in os.environ:
     os.environ["GDK_BACKEND"] = "x11"
     os.environ["WEBKIT_DISABLE_DMABUF_RENDERER"] = "1"
     os.environ["WEBKIT_DISABLE_COMPOSITING_MODE"] = "1"
+    # Same for the Qt (frozen-build) backend: on Wayland-only Pi
+    # desktops EGL is unavailable there and the QtWebEngine window
+    # renders nothing (QRhi/QQuickWidget errors). xcb reaches the
+    # desktop through XWayland.
+    os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
 from nicegui import app, background_tasks, core, ui
 
@@ -421,6 +429,9 @@ process = None
 process_reader_task = None
 launching = False
 
+# Guard against a double-tap on INSTALL while the clone runs.
+cloning = False
+
 log_lines = []
 
 if LOG_FILE.exists():
@@ -472,6 +483,11 @@ saved_widget_values = {}
 # a port number is not committed halfway).
 AUTOSAVE_TICK = 0.25
 AUTOSAVE_SETTLE = 1.5
+
+# True once the native window's own page has executed JS and
+# reached back to the app (see the /of-diag route). Used to tell a
+# window failure from a normal close when the server stops.
+native_window_seen = False
 
 # ============================================================
 # Logging
@@ -886,6 +902,7 @@ async def run_ops_check():
                 port,
             ],
             cwd=SOURCE,
+            env=child_environment(),
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1047,6 +1064,7 @@ async def run_battery_check():
                 provider,
             ],
             cwd=SOURCE,
+            env=child_environment(),
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1379,6 +1397,7 @@ async def run_camera_check():
                 CAMERA_CHECK_SCRIPT,
             ],
             cwd=SOURCE,
+            env=child_environment(),
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1472,6 +1491,44 @@ async def run_camera_check():
 # Command execution
 # ============================================================
 
+def child_environment(**overrides):
+    """Environment for child processes, scrubbed of PyInstaller paths.
+
+    A frozen onefile binary prefixes LD_LIBRARY_PATH and PATH with its
+    extraction directory (/tmp/_MEIxxxx, carrying build-machine copies
+    of libgcc_s etc.). Children inherit them and system binaries then
+    resolve against the older bundled libraries — Pi OS chromium, for
+    example, aborts with "libgcc_s.so.1: version 'GCC_14.0' not found"
+    when the manager's START launches the kiosk. Strip every _MEI/pyi-
+    path component, plus the manager's own venv, so children launch
+    exactly as they would from source.
+    """
+
+    env = {}
+
+    for key, value in os.environ.items():
+        if key.startswith("VIRTUAL_ENV"):
+            continue
+
+        if "_MEI" in value or "pyi-" in value:
+            parts = [
+                part
+                for part in value.split(os.pathsep)
+                if part and "_MEI" not in part
+                and "pyi-" not in part
+            ]
+
+            if not parts:
+                continue
+
+            value = os.pathsep.join(parts)
+
+        env[key] = value
+
+    env.update(overrides)
+
+    return env
+
 async def run_command(command, cwd=None, timeout=300):
     """Execute a command asynchronously."""
 
@@ -1484,6 +1541,7 @@ async def run_command(command, cwd=None, timeout=300):
             subprocess.run,
             command,
             cwd=cwd or ROOT,
+            env=child_environment(),
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1623,6 +1681,7 @@ def git_info():
         result = subprocess.run(
             ["git", *args],
             cwd=SOURCE,
+            env=child_environment(),
             capture_output=True,
             text=True,
             timeout=10,
@@ -1915,7 +1974,12 @@ async def get_git_branches():
 # ============================================================
 
 async def install_openflight():
-    """Clone OpenFlight from GitHub."""
+    """Clone OpenFlight from GitHub, with a download progress screen."""
+
+    global cloning
+
+    if cloning:
+        return
 
     if is_installed():
         log("OpenFlight is already installed.")
@@ -1940,18 +2004,143 @@ async def install_openflight():
     if SOURCE.exists():
         SOURCE.rmdir()
 
-    success, _ = await run_command(
-        [
-            "git",
-            "clone",
-            "--branch",
-            branch,
-            "--single-branch",
-            "https://github.com/open-flight/openflight.git",
-            str(SOURCE),
-        ],
-        cwd=ROOT,
+    cloning = True
+
+    stage = {"text": "Connecting to GitHub..."}
+
+    # Same family as the deps-deploy modal: the download takes
+    # minutes and the operator should see it is moving.
+    install_modal = ui.dialog().props("persistent").style(
+        "width: min(90vw, 480px)"
     )
+
+    with install_modal, ui.card().classes("of-qr-card"):
+        with ui.row().classes("w-full justify-center"):
+            ui.spinner("dots", size="lg")
+
+        ui.label("Downloading OpenFlight").classes(
+            "of-section text-subtitle1 font-bold"
+        )
+
+        status = ui.label(stage["text"]).classes(
+            "text-caption"
+        )
+
+        progress_label = ui.label("").classes(
+            "text-caption opacity-60"
+        )
+
+        ui.label(
+            "The repository is several hundred MB. Please leave "
+            "this window open."
+        ).classes("text-caption opacity-60")
+
+    install_modal.open()
+
+    _CLONE_STAGES = (
+        ("enumerating objects", "Preparing the download..."),
+        ("counting objects", "Preparing the download..."),
+        ("compressing objects", "Preparing the download..."),
+        ("resolving deltas", "Verifying the download..."),
+        ("updating files", "Placing the files on the rig..."),
+        ("checking out files", "Placing the files on the rig..."),
+    )
+
+    def clone_stage(line):
+        """Map one git progress line to a human stage, or None."""
+
+        lowered = (line or "").lower()
+
+        for marker, stage_text in _CLONE_STAGES:
+            if marker in lowered:
+                return stage_text
+
+        return None
+
+    # --progress: git suppresses progress on a pipe unless told,
+    # and stderr is merged into stdout, so every "Receiving
+    # objects: NN%" tick reaches the stream below.
+    command = [
+        "git",
+        "clone",
+        "--branch",
+        branch,
+        "--single-branch",
+        "--progress",
+        "https://github.com/open-flight/openflight.git",
+        str(SOURCE),
+    ]
+
+    success = False
+
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=ROOT,
+            env=child_environment(),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            stdin=asyncio.subprocess.DEVNULL,
+        )
+
+        while True:
+            raw = await process.stdout.readline()
+
+            if not raw:
+                break
+
+            # Progress updates arrive on \r boundaries; git also
+            # emits plain lines, so split both ways.
+            text = raw.decode(errors="replace").replace(
+                "\r", "\n"
+            )
+
+            for line in text.splitlines():
+                line = line.strip()
+
+                if not line:
+                    continue
+
+                log(line)
+
+                match = re.search(
+                    r"Receiving objects:\s+(\d+)%", line
+                )
+
+                if match:
+                    _safe_set(
+                        status,
+                        "Downloading the repository...",
+                    )
+
+                    _safe_set(
+                        progress_label,
+                        f"{match.group(1)}% downloaded",
+                    )
+
+                    continue
+
+                if match := re.search(
+                    r"Updating files:\s+(\d+)%", line
+                ):
+                    _safe_set(
+                        progress_label,
+                        f"{match.group(1)}% of the files placed",
+                    )
+
+                stage_text = clone_stage(line)
+
+                if stage_text:
+                    _safe_set(status, stage_text)
+
+        success = (await process.wait()) == 0
+
+    except Exception as error:
+        log(f"Could not run git clone: {error}")
+
+    install_modal.close()
+
+    cloning = False
 
     if success:
         log("OpenFlight installed successfully.")
@@ -2061,6 +2250,7 @@ async def update_openflight():
                 f"refs/heads/{branch}",
             ],
             cwd=SOURCE,
+            env=child_environment(),
             check=False,
         ).returncode == 0
 
@@ -2240,6 +2430,7 @@ async def run_full_setup():
             subprocess.Popen(
                 command,
                 cwd=SOURCE,
+                env=child_environment(),
                 creationflags=subprocess.CREATE_NEW_CONSOLE,
             )
 
@@ -2260,6 +2451,7 @@ async def run_full_setup():
                 subprocess.Popen(
                     prefix + command,
                     cwd=SOURCE,
+                    env=child_environment(),
                 )
 
                 log(f"Setup window opened via {prefix[0]}.")
@@ -2630,14 +2822,12 @@ async def start_openflight():
 
         # The manager's own venv must not leak into the kiosk
         # launcher: uv would warn that it does not match the
-        # OpenFlight project environment.
-        launch_env = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith("VIRTUAL_ENV")
-        }
-
-        launch_env["PYTHONUNBUFFERED"] = "1"
+        # OpenFlight project environment. child_environment() also
+        # strips the frozen build's extraction paths, without which
+        # chromium inherits the bundled libgcc_s and fails to start.
+        launch_env = child_environment(
+            PYTHONUNBUFFERED="1",
+        )
 
         try:
             process = subprocess.Popen(
@@ -3381,6 +3571,7 @@ async def scan_settings_from_camera():
         check = await asyncio.to_thread(
             subprocess.run,
             ["pgrep", "-f", "openflight-server"],
+            env=child_environment(),
             text=True,
             stdout=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
@@ -3411,6 +3602,7 @@ async def scan_settings_from_camera():
         subprocess.Popen,
         [str(python), "-I", "-c", CAMERA_QR_SCRIPT, "60"],
         cwd=SOURCE,
+        env=child_environment(),
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -4014,6 +4206,7 @@ async def _run_hw_check(script, arguments, timeout):
             subprocess.run,
             [str(python), "-I", "-c", script, *arguments],
             cwd=SOURCE,
+            env=child_environment(),
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -4614,9 +4807,13 @@ def build_ui():
         if window is not None:
             window.destroy()
         else:
-            # Opened in a browser tab rather than the native window;
-            # close is best effort there.
-            ui.run_javascript("window.close()")
+            # Browser-kiosk session (headless frozen build): close
+            # the tab and stop the server, so the rig is left with
+            # no background processes.
+            ui.run_javascript(
+                "fetch('/of-shutdown', {method: 'POST'});"
+                "window.close();"
+            )
 
         log("Control Center closed.")
 
@@ -4952,6 +5149,23 @@ def build_ui():
 
         with ui.tab_panel(settings_tab):
 
+            ui.label("DEFAULTS").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.button(
+                "LOAD DEFAULT SETTINGS",
+                icon="restart_alt",
+                on_click=load_default_settings,
+            ).tooltip(
+                "Reset every setting and flag to defaults; "
+                "the current configuration is backed up first"
+            ).classes(
+                "of-md-btn w-full"
+            )
+
+            ui.separator()
+
             ui.label("TRANSFER VIA QR").classes(
                 "of-section text-subtitle1 font-bold"
             )
@@ -5196,7 +5410,7 @@ def build_ui():
 
             ui.separator()
 
-            ui.label("EXPORT / IMPORT / RESET").classes(
+            ui.label("EXPORT / IMPORT").classes(
                 "of-section text-subtitle1 font-bold"
             )
 
@@ -5220,17 +5434,6 @@ def build_ui():
                 ).classes(
                     "of-md-btn flex-grow"
                 )
-
-            ui.button(
-                "LOAD DEFAULT SETTINGS",
-                icon="restart_alt",
-                on_click=load_default_settings,
-            ).tooltip(
-                "Reset every setting and flag to defaults; "
-                "the current configuration is backed up first"
-            ).classes(
-                "of-md-btn w-full"
-            )
 
         # --------------------------------------------------------
         # Logs
@@ -5573,10 +5776,52 @@ async def inject_client_scripts():
     ui.run_javascript(THEME_JS)
     ui.run_javascript(TOUCH_SCROLL_JS)
 
+@app.post("/of-shutdown")
+def of_shutdown():
+    """Stop the Control Center when the browser kiosk exits.
+
+    The close button calls this from JS in headless builds (where
+    there is no native window to destroy). Closing the kiosk browser
+    is the whole job: the watcher in launch_kiosk_browser() notices
+    the browser dying and shuts the server down. Without a tracked
+    browser (no display, or the page opened elsewhere), the server
+    stops itself after a short grace period.
+    """
+
+    log("Shutdown requested; closing.")
+
+    browser = kiosk_browser_proc
+
+    if browser is not None and browser.poll() is None:
+        closing = threading.Thread(
+            target=browser.terminate,
+            daemon=True,
+        )
+        closing.start()
+
+        return {"ok": True}
+
+    def stop():
+        sleep(0.5)
+        os._exit(0)
+
+    threading.Thread(target=stop, daemon=True).start()
+
+    return {"ok": True}
+
 @app.get("/of-diag")
 def ofh_scroll_diagnostics(coarse: str = "", type: str = "",
                            native: str = "", ua: str = ""):
     """Receive the kiosk browser's pointer/touch probe via JS."""
+
+    global native_window_seen
+
+    if not native_window_seen:
+        # First UI connection of any kind — GTK's native window,
+        # QtWebEngine, or a browser tab — means the app rendered.
+        # Only a run where nothing ever connects is a failure.
+        native_window_seen = True
+        log("Native window connected")
 
     _log_diag(
         "scroll diagnostics: coarse-pointer="
@@ -5589,6 +5834,151 @@ def ofh_scroll_diagnostics(coarse: str = "", type: str = "",
 # ============================================================
 # Main
 # ============================================================
+
+def kill_window_processes():
+    """Terminate the spawned native-window child before a hard exit.
+
+    The window process runs daemon-style, so a normal interpreter
+    teardown terminates it — but the hard exits in main() skip that
+    cleanup, and os._exit would leave the child alive. An orphaned
+    child is exactly what keeps running in the background when
+    startup fails: it loops waiting for the server port, or inherits
+    the terminal after its parent is gone.
+    """
+
+    if not sys.platform.startswith("linux"):
+        return
+
+    targets = []
+
+    for entry in Path("/proc/self/task").glob("*/children"):
+        try:
+            child_pids = [int(pid) for pid in entry.read_text().split()]
+        except OSError:
+            continue
+
+        for pid in child_pids:
+            try:
+                text = Path(f"/proc/{pid}/cmdline").read_bytes().decode(
+                    errors="replace")
+            except OSError:
+                continue
+
+            # Multiprocessing spawn children (--multiprocessing-fork)
+            # are the window process; skip the resource tracker.
+            if ("multiprocessing-fork" in text or "spawn_main" in text):
+                targets.append(pid)
+
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    deadline = monotonic() + 1.0
+
+    for pid in targets:
+        while monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+
+            except OSError:  # gone
+                break
+
+            sleep(0.1)
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+def gui_backend_available():
+    """Whether a pywebview backend can load in this interpreter.
+
+    The same two families pywebview itself probes: GTK (PyGObject —
+    available when app.py runs from source on the Pi) and Qt (qtpy
+    with a Qt binding — available when one is pip-installed or
+    bundled). A frozen build without either has no window to open;
+    main() then serves the UI headless instead of failing, like the
+    released binaries always did.
+    """
+
+    import importlib
+
+    for name in ("gi", "qtpy"):
+        try:
+            importlib.import_module(name)
+
+        except ImportError:
+            continue
+
+        return True
+
+    return False
+
+# Browser process launched by launch_kiosk_browser(), kept so the
+# close button can close the kiosk window and let the watcher shut
+# the server down through the one exit path everyone uses.
+kiosk_browser_proc = None
+
+def launch_kiosk_browser(port):
+    """Open the UI in the rig's own chromium kiosk (headless builds).
+
+    A frozen binary has no window of its own, but the rig already
+    runs OpenFlight's UI in a chromium kiosk the same way. Wait for
+    the server to accept connections, open chromium fullscreen, and
+    shut the manager down when the browser is closed — so the rig
+    is never left with a background server after the operator is
+    done. Skipped entirely when there is no display or no chromium;
+    the app then behaves as a plain headless server.
+    """
+
+    browser = (
+        shutil.which("chromium")
+        or shutil.which("chromium-browser")
+        or shutil.which("x-www-browser")
+    )
+
+    if os.environ.get("DISPLAY", "").strip() == "" or browser is None:
+        return
+
+    def run():
+        deadline = monotonic() + 30
+
+        while monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), 0.5):
+                    break
+
+            except OSError:
+                sleep(0.1)
+        else:
+            return
+
+        command = [browser, "--kiosk", f"http://127.0.0.1:{port}"]
+
+        try:
+            browser_proc = subprocess.Popen(
+                command,
+                env=child_environment(),
+            )
+
+        except Exception as error:
+            log(f"Could not open the kiosk browser: {error}")
+            return
+
+        log(f"Kiosk browser opened (PID {browser_proc.pid}).")
+
+        global kiosk_browser_proc
+        kiosk_browser_proc = browser_proc
+
+        browser_proc.wait()
+
+        log("Kiosk browser closed; shutting down.")
+        sleep(0.5)
+        os._exit(0)
+
+    threading.Thread(target=run, daemon=True).start()
 
 def main():
     log(f"Control Center build {APP_STAMP}")
@@ -5605,17 +5995,91 @@ def main():
 
         port = 8081
 
-    ui.run(
-        title="OpenFlight Control Center",
-        native=True,
-        fullscreen=True,
-        favicon=str(LOGO_FILE),
-        root=build_ui,
-        host="127.0.0.1",
-        port=port,
-        reload=False,
-        dark=True,
-    )
+    host = "127.0.0.1"
+
+    # ui.run() spawns the native-window child before uvicorn binds, so
+    # discovering the bind failure only after that spawn would leave
+    # the child looping forever on `wait for the port to open` and keep
+    # running in the background. Probe the bind here and leave cleanly
+    # without spawning anything.
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+    try:
+        probe.bind((host, port))
+
+    except OSError as error:
+        log(f"Port {port} is already in use; closing. ({error})")
+        os._exit(1)
+
+    finally:
+        probe.close()
+
+    exit_code = 0
+    gui_window = gui_backend_available()
+
+    if not gui_window:
+        # Frozen server build (no GUI stack bundled): serve the UI
+        # headless on the port below and keep running — the window
+        # story lives in source runs, not here. The rig's chromium
+        # provides the fullscreen kiosk instead, and closing it
+        # shuts the server down.
+        log("No GUI backend in this build; serving headless at "
+            f"http://{host}:{port}")
+        launch_kiosk_browser(port)
+
+    try:
+        ui.run(
+            title="OpenFlight Control Center",
+            native=gui_window,
+            fullscreen=gui_window,
+            favicon=str(LOGO_FILE),
+            root=build_ui,
+            host=host,
+            port=port,
+            reload=False,
+            dark=True,
+        )
+
+    except SystemExit as code:
+        # uvicorn exits this way after an unrecoverable serving error
+        # (a port taken in a race with the probe above, for example).
+        exit_code = code.code if isinstance(code.code, int) else 1
+
+    except KeyboardInterrupt:
+        log("Interrupted; closing.")
+
+    except Exception as error:
+        log(f"Server stopped with an error: "
+            f"{type(error).__name__}: {error}")
+        exit_code = 1
+
+    # Best-effort flush of a value typed within the last settle
+    # window, so closing right after an edit does not lose it.
+    try:
+        flush_pending_settings()
+    except Exception:
+        pass
+
+    kill_window_processes()
+
+    # Exit hard: normal interpreter teardown waits on leftover
+    # non-daemon threads (uvloop, process pools), which left the
+    # frozen app hanging as a headless zombie after failures. Exit 1
+    # when a windowed run never reached the UI — in headless server
+    # builds there is no window to wait for.
+    if not native_window_seen and gui_window:
+        log("Native window never connected; closing.")
+        exit_code = 1
+
+    os._exit(exit_code)
 
 if __name__ == "__main__":
+    # Required in frozen (PyInstaller) builds: each multiprocessing
+    # spawn child re-executes this script unless freeze_support()
+    # routes it to its target, so native-mode window children would
+    # boot the whole server again (seen as repeated build stamps in
+    # manager.log and as port-bind failures).
+    import multiprocessing
+    multiprocessing.freeze_support()
     main()

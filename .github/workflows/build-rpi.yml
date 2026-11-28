@@ -1,18 +1,27 @@
-# Builds the PyInstaller binary for Raspberry Pi (linux/arm64).
+# Builds the PyInstaller server binary for Raspberry Pi (linux/arm64).
+#
+# The frozen build ships the manager as a HEADLESS SERVER: PyGObject
+# (the GTK backend that renders the native window when app.py runs
+# from source on the Pi) has no Linux pip wheels and cannot be
+# bundled, and app.py detects that and starts in server mode — it
+# serves the UI on 127.0.0.1:8081 for a browser, exactly like every
+# released binary before 2026-11. The native fullscreen kiosk window
+# comes from running app.py from source; no GUI stacks are bundled
+# here on purpose.
 #
 # - Public repos: GitHub-hosted Arm runners are free.
-# - Why ubuntu-22.04-arm: the runner's glibc (2.35) is the
-#   maximum that is safe for Raspberry Pi OS Bookworm (2.36 is
-#   fine; newer runners build against newer glibc and the binary
-#   then refuses to start on Bookworm).
-# - Trigger on a vX.Y.Z tag to also publish the binary as a
-#   GitHub release, or run manually via workflow_dispatch.
+# - Why ubuntu-22.04-arm: the runner's glibc (2.35) is the maximum
+#   that is safe for Raspberry Pi OS Bookworm (2.36 is fine; newer
+#   runners build against newer glibc and the binary then refuses
+#   to start on Bookworm).
+# - Trigger on a vX.Y.Z tag to also publish the binary as a GitHub
+#   release, or run manually via workflow_dispatch.
 # - The desktop launcher pulls the binary from wherever
 #   openflight-manager.desktop points (your file server); either
 #   attach the release asset there or copy dist/ output to the
 #   file server after the run.
 
-name: Build RPi binary
+name: Build RPi server binary
 
 on:
   workflow_dispatch:
@@ -39,21 +48,6 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
-      - name: Install Qt runtime libraries for the smoke test
-        # PySide6 bundles its own Qt, but the Qt X11/glfw plugins
-        # need a handful of system libraries at load time.
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            xvfb \
-            libegl1 \
-            libgl1 \
-            libfontconfig1 \
-            libxkbcommon0 \
-            libxkbcommon-x11-0 \
-            libdbus-1-3 \
-            libxcb-cursor0
-
       - name: Build binary
         run: |
           python -m PyInstaller \
@@ -69,16 +63,31 @@ jobs:
             app.py
 
       - name: Smoke test
-        # The frozen binary bundles PySide6 as the GUI backend.
-        # With the bundled Qt and a virtual display, it should
-        # boot fully: server, native window, and the build stamp
-        # written to manager.log. Any of these greps failing is a
-        # real regression.
+        # The frozen build has no GUI stack, so it must come up as a
+        # headless server and KEEP SERVING: timeout therefore kills
+        # it only after 30 s (exit 124 = still alive at 30 s, which
+        # is the success case). A clean boot ("NiceGUI ready"), the
+        # build stamp in manager.log and no window attempts are the
+        # assertions; an early exit of any kind fails the build.
         run: |
-          timeout 30 xvfb-run -a ./dist/openflight-manager || true
+          set -euo pipefail
+          code=0
+          timeout 30 ./dist/openflight-manager > smoke.log 2>&1 || code=$?
+          echo "---- smoke.log ----"
+          cat smoke.log
           echo "---- manager.log ----"
-          cat "$HOME/.openflight/logs/manager.log" || true
+          cat "$HOME/.openflight/logs/manager.log"
           grep -q "Control Center build" "$HOME/.openflight/logs/manager.log"
+          grep -q "No GUI backend in this build" "$HOME/.openflight/logs/manager.log"
+          grep -q "NiceGUI ready" smoke.log
+          if [ "$code" != "124" ]; then
+            echo "::error::Frozen server exited early (exit code $code)"
+            exit 1
+          fi
+          if grep -q "pywebview" smoke.log; then
+            echo "::error::Frozen server attempted to open a window"
+            exit 1
+          fi
 
       - name: Package
         run: |
