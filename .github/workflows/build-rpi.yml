@@ -90,18 +90,26 @@ jobs:
           fi
 
       - name: Package
+        # Two release assets: the raw binary (what the .desktop
+        # launcher downloads straight into ~/.openflight/) and the
+        # tarball (for manual placement / file-server mirrors).
         run: |
+          cp dist/openflight-manager openflight-manager
           tar -C dist -czf openflight-manager-linux-arm64.tar.gz openflight-manager
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: openflight-manager-linux-arm64
-          path: openflight-manager-linux-arm64.tar.gz
+          path: |
+            openflight-manager
+            openflight-manager-linux-arm64.tar.gz
           retention-days: 14
 
       - name: Attach to release (tags only)
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: openflight-manager-linux-arm64.tar.gz
+          files: |
+            openflight-manager
+            openflight-manager-linux-arm64.tar.gz
