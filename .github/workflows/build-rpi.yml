@@ -48,15 +48,18 @@ jobs:
         # all of them) and let the dependency walker collect them.
         # Not installed here on purpose: the glibc set (libc, libm,
         # libdl, libpthread, librt, ld-linux, libresolv), which
-        # PyInstaller never bundles and the Pi already provides, and
-        # the essential zlib1g/libzstd1, present everywhere.
-        # xvfb is only for the smoke test's virtual display.
+        # PyInstaller never bundles and the Pi already provides, the
+        # essential zlib1g/libzstd1, present everywhere, and — most
+        # importantly — the GL stack (libgl1, libegl1 and the glvnd
+        # pieces). Bundled Ubuntu GL libraries shadow the Pi's own
+        # GLVND/Mesa dispatch and break GLX ("Could not initialize
+        # GLX"); leaving them unbundled makes the frozen app load
+        # the desktop's native GL at runtime, like any normal
+        # desktop application. xvfb is only for the smoke test.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             xvfb \
-            libegl1 \
-            libgl1 \
             libfontconfig1 \
             libfreetype6 \
             libdbus-1-3 \
