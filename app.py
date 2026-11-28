@@ -1775,6 +1775,12 @@ def create_version_panel():
     widgets["date"] = ui.label("Commit date: Checking...")
     widgets["status"] = ui.label("Working tree: Checking...")
 
+    # Upstream freshness: text is set by check_openflight_update()
+    # and deliberately left out of update_version_panel's sweep.
+    widgets["update"] = ui.label("").classes(
+        "text-caption text-warning"
+    )
+
     with ui.expansion("Full Git information").classes("w-full"):
         widgets["full_commit"] = ui.label("")
         widgets["subject"] = ui.label("")
@@ -1991,6 +1997,94 @@ async def get_git_branches():
 # ============================================================
 # Installation
 # ============================================================
+
+# Upstream freshness state shared across page rebuilds.
+_openflight_update = {"available": False, "remote": "", "local": ""}
+
+async def check_openflight_update():
+    """Compare the installed OpenFlight HEAD with its upstream branch.
+
+    Uses git ls-remote — refs only, no objects — so the poll is
+    a couple of packets. The result is stated in the Install tab's
+    version panel; a flip to "available" also raises one toast.
+    """
+
+    global _openflight_update
+
+    if not is_installed():
+        _openflight_update = {"available": False, "remote": "",
+                              "local": ""}
+        _safe_set(install_version_widgets.get("update"), "")
+        return
+
+    branch = (settings.get("branch") or "main").strip() or "main"
+
+    try:
+        remote_probe = await asyncio.to_thread(
+            subprocess.run,
+            [
+                "git",
+                "ls-remote",
+                "https://github.com/open-flight/openflight.git",
+                f"refs/heads/{branch}",
+            ],
+            cwd=SOURCE,
+            env=child_environment(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+
+        remote = remote_probe.stdout.split()[0] \
+            if remote_probe.stdout.split() else ""
+
+        local_probe = await asyncio.to_thread(
+            subprocess.run,
+            ["git", "rev-parse", "HEAD"],
+            cwd=SOURCE,
+            env=child_environment(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+
+        local = local_probe.stdout.strip()
+
+    except Exception:
+        # Offline or transient git trouble: keep the last known
+        # state rather than flashing the panel on every failure.
+        return
+
+    if not remote or not local:
+        return
+
+    available = remote != local
+
+    if available and not _openflight_update["available"]:
+        notify(
+            f"OpenFlight has an update available ({remote[:7]}). "
+            "Tap UPDATE on the Install tab.",
+            type="warning",
+            timeout=0,
+            close_button="Dismiss",
+        )
+
+    _openflight_update = {
+        "available": available,
+        "remote": remote,
+        "local": local,
+    }
+
+    label_text = (
+        f"Update available: origin/{branch} is at "
+        f"{remote[:7]}; you are on {local[:7]} — tap UPDATE above."
+        if available
+        else ""
+    )
+
+    _safe_set(install_version_widgets.get("update"), label_text)
 
 async def install_openflight():
     """Clone OpenFlight from GitHub, with a download progress screen."""
@@ -5284,6 +5378,11 @@ def build_ui():
             install_version_widgets.update(
                 create_version_panel()
             )
+
+            # Upstream freshness check shortly after the tab first
+            # paints, then every 15 minutes.
+            ui.timer(2.0, check_openflight_update, once=True)
+            ui.timer(900.0, check_openflight_update)
 
             ui.label(
                 "Updates use Git fast-forward only. "
