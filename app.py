@@ -5955,7 +5955,17 @@ def launch_kiosk_browser(port):
         else:
             return
 
-        command = [browser, "--kiosk", f"http://127.0.0.1:{port}"]
+        # --password-store=basic: keep chromium out of the GNOME
+        # keyring, whose unlock prompt otherwise blocks the kiosk
+        # (the manager stores nothing secret). --no-first-run skips
+        # the welcome page on fresh rigs.
+        command = [
+            browser,
+            "--kiosk",
+            "--password-store=basic",
+            "--no-first-run",
+            f"http://127.0.0.1:{port}",
+        ]
 
         try:
             browser_proc = subprocess.Popen(
