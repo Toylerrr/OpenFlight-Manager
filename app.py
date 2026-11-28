@@ -76,6 +76,20 @@ except OSError:
     except Exception:
         APP_STAMP = datetime.now().strftime("%Y-%m-%d %H:%M")
 
+# Release tag: CI injects build_version.txt (GITHUB_REF_NAME) only
+# into frozen builds, so a release binary knows what it is. Source
+# runs have no file and keep the build stamp as their identity;
+# they are also ineligible for the self-update path, which replaces
+# the running frozen binary at its own path.
+try:
+    APP_VERSION = (
+        Path(getattr(sys, "_MEIPASS", ".")) / "build_version.txt"
+    ).read_text().strip() or None
+except OSError:
+    APP_VERSION = None
+
+_MANAGER_REPO = "https://github.com/Toylerrr/OpenFlight-Manager"
+
 for directory in (ROOT, CONFIG, LOGS, BACKUPS):
     directory.mkdir(parents=True, exist_ok=True)
 
@@ -1824,13 +1838,18 @@ def refresh_status():
 
     info = git_info()
 
+    version_text = (
+        f"manager {APP_VERSION} (build {APP_STAMP})"
+        if APP_VERSION else f"manager build {APP_STAMP}"
+    )
+
     if info["installed"]:
         line = (
             f"{info['branch']} @ {info['short_commit']}"
-            f" — manager build {APP_STAMP}"
+            f" — {version_text}"
         )
     else:
-        line = "Not installed"
+        line = f"Not installed — {version_text}"
 
     if install_version_widgets:
         update_version_panel(install_version_widgets, info)
@@ -4380,6 +4399,206 @@ async def load_default_settings():
         close_button="Dismiss",
     )
 
+# ============================================================
+# Manager self-update
+# ============================================================
+
+# Dashboard banner elements, filled by build_ui.
+update_ui = {"row": None, "label": None, "button": None, "tag": None}
+
+def _version_tuple(text):
+    """('v0.1.2') -> (0, 1, 2); returns None for non-versions."""
+
+    match = re.fullmatch(r"v?(\d+(?:\.\d+)*)", (text or "").strip())
+
+    if not match:
+        return None
+
+    return tuple(int(part) for part in match.group(1).split("."))
+
+def _update_available():
+    """Newest manager release tag, or None when nothing to do.
+
+    Frozen builds only: the running version comes from the tag the
+    CI baked in. Returns the new tag when the release is genuinely
+    newer, and None on same/older/unknown (a failed check must not
+    nag or block the operator).
+    """
+
+    if not APP_VERSION:
+        return None
+
+    import urllib.request
+
+    try:
+        request = urllib.request.Request(
+            f"{_MANAGER_REPO}/releases/latest",
+            headers={"User-Agent": "openflight-manager"},
+        )
+
+        with urllib.request.urlopen(request, timeout=10) as response:
+            tag = str(json.load(response).get("tag_name") or "")
+
+    except Exception as error:
+        log(f"Update check failed: {error}")
+        return None
+
+    mine = _version_tuple(APP_VERSION)
+    theirs = _version_tuple(tag)
+
+    if mine and theirs and theirs > mine:
+        return tag
+
+    return None
+
+def _download_manager_update(tag):
+    """Replace the running frozen binary with the release's asset.
+
+    Returns True on success. The download lands as <binary>.part
+    and is moved into place, so a failure never leaves a broken
+    launcher and the running process keeps its inode (replacing a
+    running onefile is safe on Linux; the old image stays mapped).
+    """
+
+    part = None
+
+    try:
+        target = Path(sys.executable).resolve()
+        part = target.with_name(target.name + ".part")
+        url = (
+            f"{_MANAGER_REPO}/releases/download/{tag}"
+            "/openflight-manager"
+        )
+
+        import urllib.request
+
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "openflight-manager"},
+        )
+
+        size = 0
+
+        with urllib.request.urlopen(request, timeout=60) as response, \
+                part.open("wb") as out:
+            while True:
+                chunk = response.read(1 << 16)
+
+                if not chunk:
+                    break
+
+                out.write(chunk)
+                size += len(chunk)
+
+                if size and size % (16 << 20) < (1 << 16):
+                    log(f"Manager update download: {size} bytes...")
+
+        part.chmod(0o755)
+        part.replace(target)
+
+        log(f"Manager update written: {target} ({size} bytes).")
+
+        return True
+
+    except Exception as error:
+        log(f"Manager update failed: {error}")
+
+        try:
+            if part is not None:
+                part.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        return False
+
+async def run_manager_update():
+    """Install the newer release and restart the manager into it."""
+
+    if not getattr(sys, "frozen", False):
+        notify(
+            "Self-update applies to the installed manager build.",
+            type="info",
+            timeout=4,
+        )
+        return
+
+    tag = update_ui.get("tag")
+
+    if not tag:
+        notify(
+            "Checking for a newer release...",
+            type="info",
+            timeout=3,
+        )
+
+        tag = await asyncio.to_thread(_update_available)
+
+    if not tag:
+        notify(
+            "You are already up to date.",
+            type="info",
+            timeout=3,
+        )
+        return
+
+    notify(f"Downloading {tag}...", type="info", timeout=30)
+
+    if not await asyncio.to_thread(_download_manager_update, tag):
+        notify(
+            "Update failed. Check logs.",
+            type="negative",
+            timeout=0,
+            close_button="Dismiss",
+        )
+        return
+
+    try:
+        flush_pending_settings()
+    except Exception:
+        pass
+
+    # execv skips interpreter teardown (which would otherwise hang
+    # on leftover threads) and multiprocessing's daemon cleanup, so
+    # stop the tracked children explicitly and re-run the new image
+    # in place. Chromium stays up and its page reconnects to the
+    # restarted server.
+    kill_window_processes()
+
+    log(f"Manager updated to {tag}; restarting.")
+
+    notify(
+        f"Manager updated to {tag}; restarting.",
+        type="positive",
+        timeout=3,
+    )
+
+    sleep(1.5)
+
+    target = Path(sys.executable).resolve()
+
+    os.execv(str(target), [str(target), *sys.argv[1:]])
+
+async def check_update():
+    """Refresh the Dashboard's update banner (frozen builds only)."""
+
+    update_ui["tag"] = await asyncio.to_thread(_update_available)
+
+    row = update_ui["row"]
+
+    if row is None:
+        return
+
+    if update_ui["tag"]:
+        _safe_set(
+            update_ui["label"],
+            f"Update available: {update_ui['tag']}",
+        )
+
+        row.set_visibility(True)
+
+    else:
+        row.set_visibility(False)
+
 def build_ui():
     """Build the whole UI for the connected client.
 
@@ -4909,6 +5128,24 @@ def build_ui():
 
         with ui.tab_panel(dashboard_tab):
 
+            # Self-update banner: stays hidden for source runs and
+            # when the release is current; frozen builds check a
+            # little after the first paint and every 15 minutes.
+            with ui.row().classes(
+                "w-full items-center"
+            ).set_visibility(False) as update_banner:
+                update_ui["row"] = update_banner
+
+                update_ui["label"] = ui.label(
+                    "Update available"
+                ).classes("text-caption flex-grow")
+
+                update_ui["button"] = ui.button(
+                    "UPDATE MANAGER",
+                    icon="cloud_download",
+                    on_click=run_manager_update,
+                ).classes("of-md-btn")
+
             ui.button(
                 "START",
                 icon="play_arrow",
@@ -4930,6 +5167,8 @@ def build_ui():
             # Keeps the footer version line and the Install tab's
             # version panel current (also runs after each action).
             ui.timer(10.0, refresh_status)
+            ui.timer(5.0, check_update, once=True)
+            ui.timer(900.0, check_update)
 
             # Faint provenance line at the bottom of the dashboard.
             dashboard_footer["line"] = ui.label("").classes(
@@ -5879,8 +6118,12 @@ def kill_window_processes():
                 continue
 
             # Multiprocessing spawn children (--multiprocessing-fork)
-            # are the window process; skip the resource tracker.
-            if ("multiprocessing-fork" in text or "spawn_main" in text):
+            # are the window process; the resource tracker matters
+            # for the execv restart, which replaces the image before
+            # atexit can tell the tracker to finish up.
+            if ("multiprocessing-fork" in text
+                    or "spawn_main" in text
+                    or "resource_tracker" in text):
                 targets.append(pid)
 
     for pid in targets:

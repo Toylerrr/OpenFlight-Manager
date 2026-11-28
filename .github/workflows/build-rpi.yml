@@ -57,6 +57,10 @@ jobs:
 
       - name: Build binary
         run: |
+          # The frozen build learns its own release tag from this
+          # file (GITHUB_REF_NAME); source runs have none and stay
+          # on the build-stamp identity, outside update eligibility.
+          echo "$GITHUB_REF_NAME" > build_version.txt
           python -m PyInstaller \
             --onefile \
             --name openflight-manager \
@@ -67,6 +71,7 @@ jobs:
             --collect-all segno \
             --collect-all nicegui \
             --add-data "$(python -c 'import nicegui, os; print(os.path.dirname(nicegui.__file__) + os.pathsep + "nicegui")')" \
+            --add-data "build_version.txt:." \
             app.py
 
       - name: Smoke test

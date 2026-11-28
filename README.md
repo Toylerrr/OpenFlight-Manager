@@ -59,6 +59,13 @@ Adjust per rig by editing `BASE=` inside `Exec=`:
   release tarball manually.
 - First launch logs its progress to `logs/desktop.log` and shows a
   critical notification on failure.
+- **Self-update**: a release binary identifies itself by tag and
+  checks `releases/latest` shortly after the kiosk opens (then
+  every 15 minutes); when a newer release exists, the Dashboard
+  shows an **UPDATE MANAGER** button that downloads it, replaces
+  the cached binary in place and restarts — chromium's page
+  reconnects to the new server. Source runs stay on the build
+  stamp and are never auto-updated.
 
 The frozen binary has no GUI stack of its own: on the Pi it starts
 as a server and opens its kiosk in the rig's own chromium
