@@ -5641,13 +5641,26 @@ async def inject_client_scripts():
 def of_shutdown():
     """Stop the Control Center when the browser kiosk exits.
 
-    The on-screen close button calls this from JS in headless
-    builds (where there is no native window to destroy): the
-    deferred thread lets the reply and final UI updates land,
-    then the process leaves cleanly.
+    The close button calls this from JS in headless builds (where
+    there is no native window to destroy). Closing the kiosk browser
+    is the whole job: the watcher in launch_kiosk_browser() notices
+    the browser dying and shuts the server down. Without a tracked
+    browser (no display, or the page opened elsewhere), the server
+    stops itself after a short grace period.
     """
 
     log("Shutdown requested; closing.")
+
+    browser = kiosk_browser_proc
+
+    if browser is not None and browser.poll() is None:
+        closing = threading.Thread(
+            target=browser.terminate,
+            daemon=True,
+        )
+        closing.start()
+
+        return {"ok": True}
 
     def stop():
         sleep(0.5)
@@ -5764,6 +5777,11 @@ def gui_backend_available():
 
     return False
 
+# Browser process launched by launch_kiosk_browser(), kept so the
+# close button can close the kiosk window and let the watcher shut
+# the server down through the one exit path everyone uses.
+kiosk_browser_proc = None
+
 def launch_kiosk_browser(port):
     """Open the UI in the rig's own chromium kiosk (headless builds).
 
@@ -5811,6 +5829,9 @@ def launch_kiosk_browser(port):
             return
 
         log(f"Kiosk browser opened (PID {browser_proc.pid}).")
+
+        global kiosk_browser_proc
+        kiosk_browser_proc = browser_proc
 
         browser_proc.wait()
 
