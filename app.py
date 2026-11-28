@@ -4526,6 +4526,20 @@ def build_ui():
         padding: 0;
     }
 
+    /* Day mode: the page boots dark and theme switching happens
+     * client-side, so the header keeps boot-time white text unless
+     * pinned here — white on the cream surface is unreadable. */
+    body.body--light .q-header .q-tab,
+    body.body--light .q-header .q-btn,
+    body.body--light .q-header .q-icon,
+    body.body--light .q-header .q-tabs {
+        color: var(--of-text) !important;
+    }
+
+    body.body--light .q-header .q-tab.q-tab--active {
+        color: var(--of-accent) !important;
+    }
+
     /* Touch targets: kiosk-scaled, finger-sized like the OpenFlight
      * kiosk (44px+ minimums, 56px tabs). */
     .q-tab {
