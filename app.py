@@ -473,6 +473,11 @@ saved_widget_values = {}
 AUTOSAVE_TICK = 0.25
 AUTOSAVE_SETTLE = 1.5
 
+# True once the native window's own page has executed JS and
+# reached back to the app (see the /of-diag route). Used to tell a
+# window failure from a normal close when the server stops.
+native_window_seen = False
+
 # ============================================================
 # Logging
 # ============================================================
@@ -5578,9 +5583,12 @@ def ofh_scroll_diagnostics(coarse: str = "", type: str = "",
                            native: str = "", ua: str = ""):
     """Receive the kiosk browser's pointer/touch probe via JS."""
 
+    global native_window_seen
+
     if "QtWebEngine" in ua:
-        # pywebview's window is up and its page has executed JS: the
-        # frozen build's smoke test greps manager.log for this line.
+        # pywebview's window is up and its page has executed JS.
+        # Also logged for the frozen build's smoke test to grep.
+        native_window_seen = True
         log("Native window connected")
 
     _log_diag(
@@ -5610,17 +5618,42 @@ def main():
 
         port = 8081
 
-    ui.run(
-        title="OpenFlight Control Center",
-        native=True,
-        fullscreen=True,
-        favicon=str(LOGO_FILE),
-        root=build_ui,
-        host="127.0.0.1",
-        port=port,
-        reload=False,
-        dark=True,
-    )
+    try:
+        ui.run(
+            title="OpenFlight Control Center",
+            native=True,
+            fullscreen=True,
+            favicon=str(LOGO_FILE),
+            root=build_ui,
+            host="127.0.0.1",
+            port=port,
+            reload=False,
+            dark=True,
+        )
+
+    except KeyboardInterrupt:
+        log("Interrupted; closing.")
+
+    # Best-effort flush of a value typed within the last settle
+    # window, so closing right after an edit does not lose it.
+    try:
+        flush_pending_settings()
+    except Exception:
+        pass
+
+    # ui.run only returns once the server has stopped: the native
+    # window failed to start or was closed, or the process died. A
+    # port-bind failure raises inside ui.run above. Leave hard here —
+    # normal interpreter teardown waits on leftover non-daemon
+    # threads (uvloop, process pools), which left the frozen app
+    # hanging as a headless zombie after a window failure. Exiting
+    # with 1 when the window never connected marks a startup failure
+    # for scripts and the smoke test.
+    if not native_window_seen:
+        log("Native window never connected; closing.")
+        os._exit(1)
+
+    os._exit(0)
 
 if __name__ == "__main__":
     # Required in frozen (PyInstaller) builds: each multiprocessing
