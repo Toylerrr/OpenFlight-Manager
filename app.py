@@ -4667,6 +4667,31 @@ async def run_manager_update():
         timeout=3,
     )
 
+    # Arm the version-guarded reload before the image swap: the
+    # page polls /of-version once a second and reloads only when
+    # the responder's version differs from this build's - which can
+    # only be the restarted server. Chromium's own reconnect racing
+    # the new server is exactly what left a stale UI after the last
+    # update. The poll keeps failing (silently) until the new
+    # server binds, so the kiosk never shows a connection-error
+    # page.
+    identity = json.dumps(APP_VERSION or APP_STAMP)
+
+    ui.run_javascript(
+        "(function (old) {"
+        "  setInterval(function () {"
+        "    fetch('/of-version')"
+        "      .then(function (r) { return r.json(); })"
+        "      .then(function (v) {"
+        "        if (v.version && v.version !== old) {"
+        "          location.reload();"
+        "        }"
+        "      })"
+        "      .catch(function () {});"
+        "  }, 1000);"
+        "})(" + identity + ");"
+    )
+
     sleep(1.5)
 
     target = Path(sys.executable).resolve()
@@ -6161,6 +6186,12 @@ def of_shutdown():
     threading.Thread(target=stop, daemon=True).start()
 
     return {"ok": True}
+
+@app.get("/of-version")
+def of_version():
+    """Identity of this build for the version-guarded page reload."""
+
+    return {"version": APP_VERSION or APP_STAMP}
 
 @app.get("/of-diag")
 def ofh_scroll_diagnostics(coarse: str = "", type: str = "",
