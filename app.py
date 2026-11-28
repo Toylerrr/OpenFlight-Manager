@@ -898,6 +898,7 @@ async def run_ops_check():
                 port,
             ],
             cwd=SOURCE,
+            env=child_environment(),
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1059,6 +1060,7 @@ async def run_battery_check():
                 provider,
             ],
             cwd=SOURCE,
+            env=child_environment(),
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1391,6 +1393,7 @@ async def run_camera_check():
                 CAMERA_CHECK_SCRIPT,
             ],
             cwd=SOURCE,
+            env=child_environment(),
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1484,6 +1487,44 @@ async def run_camera_check():
 # Command execution
 # ============================================================
 
+def child_environment(**overrides):
+    """Environment for child processes, scrubbed of PyInstaller paths.
+
+    A frozen onefile binary prefixes LD_LIBRARY_PATH and PATH with its
+    extraction directory (/tmp/_MEIxxxx, carrying build-machine copies
+    of libgcc_s etc.). Children inherit them and system binaries then
+    resolve against the older bundled libraries — Pi OS chromium, for
+    example, aborts with "libgcc_s.so.1: version 'GCC_14.0' not found"
+    when the manager's START launches the kiosk. Strip every _MEI/pyi-
+    path component, plus the manager's own venv, so children launch
+    exactly as they would from source.
+    """
+
+    env = {}
+
+    for key, value in os.environ.items():
+        if key.startswith("VIRTUAL_ENV"):
+            continue
+
+        if "_MEI" in value or "pyi-" in value:
+            parts = [
+                part
+                for part in value.split(os.pathsep)
+                if part and "_MEI" not in part
+                and "pyi-" not in part
+            ]
+
+            if not parts:
+                continue
+
+            value = os.pathsep.join(parts)
+
+        env[key] = value
+
+    env.update(overrides)
+
+    return env
+
 async def run_command(command, cwd=None, timeout=300):
     """Execute a command asynchronously."""
 
@@ -1496,6 +1537,7 @@ async def run_command(command, cwd=None, timeout=300):
             subprocess.run,
             command,
             cwd=cwd or ROOT,
+            env=child_environment(),
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1635,6 +1677,7 @@ def git_info():
         result = subprocess.run(
             ["git", *args],
             cwd=SOURCE,
+            env=child_environment(),
             capture_output=True,
             text=True,
             timeout=10,
@@ -2073,6 +2116,7 @@ async def update_openflight():
                 f"refs/heads/{branch}",
             ],
             cwd=SOURCE,
+            env=child_environment(),
             check=False,
         ).returncode == 0
 
@@ -2252,6 +2296,7 @@ async def run_full_setup():
             subprocess.Popen(
                 command,
                 cwd=SOURCE,
+                env=child_environment(),
                 creationflags=subprocess.CREATE_NEW_CONSOLE,
             )
 
@@ -2272,6 +2317,7 @@ async def run_full_setup():
                 subprocess.Popen(
                     prefix + command,
                     cwd=SOURCE,
+                    env=child_environment(),
                 )
 
                 log(f"Setup window opened via {prefix[0]}.")
@@ -2642,14 +2688,12 @@ async def start_openflight():
 
         # The manager's own venv must not leak into the kiosk
         # launcher: uv would warn that it does not match the
-        # OpenFlight project environment.
-        launch_env = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith("VIRTUAL_ENV")
-        }
-
-        launch_env["PYTHONUNBUFFERED"] = "1"
+        # OpenFlight project environment. child_environment() also
+        # strips the frozen build's extraction paths, without which
+        # chromium inherits the bundled libgcc_s and fails to start.
+        launch_env = child_environment(
+            PYTHONUNBUFFERED="1",
+        )
 
         try:
             process = subprocess.Popen(
@@ -3393,6 +3437,7 @@ async def scan_settings_from_camera():
         check = await asyncio.to_thread(
             subprocess.run,
             ["pgrep", "-f", "openflight-server"],
+            env=child_environment(),
             text=True,
             stdout=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
@@ -3423,6 +3468,7 @@ async def scan_settings_from_camera():
         subprocess.Popen,
         [str(python), "-I", "-c", CAMERA_QR_SCRIPT, "60"],
         cwd=SOURCE,
+        env=child_environment(),
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -4026,6 +4072,7 @@ async def _run_hw_check(script, arguments, timeout):
             subprocess.run,
             [str(python), "-I", "-c", script, *arguments],
             cwd=SOURCE,
+            env=child_environment(),
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
