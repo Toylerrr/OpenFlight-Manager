@@ -935,6 +935,295 @@ async def ensure_camera_packages():
     return python if probe.returncode == 0 else None
 
 
+# ============================================================
+# OPS rolling buffer setup & trigger test
+# ============================================================
+#
+# Wraps the OpenFlight repo's own hardware test
+# (scripts/hardware-test/test_rolling_buffer_persist.py). Phase
+# --setup configures rolling buffer mode and saves it to the radar's
+# persistent memory; phase --test waits for hardware triggers
+# (HOST_INT) and verifies the captures parse as I/Q. The power-cycle
+# step between the two phases is a physical action only the operator
+# can do - the OPS243-A mode-switch bug that makes this necessary is
+# documented in the upstream script.
+
+BUFFER_TEST_SCRIPT = Path("scripts/hardware-test/test_rolling_buffer_persist.py")
+
+buffer_test = {
+    "process": None,
+    "status_label": None,
+    "test_button": None,
+    "stop_button": None,
+}
+
+def _buffer_trigger_args():
+    """Script arguments drawn from the Settings-tab configuration."""
+
+    flags = settings.get("flags") or {}
+
+    pre_trigger = int(flags.get("sound_pre_trigger") or 12)
+    sample_rate = int(flags.get("sample_rate") or 30)
+
+    args = [
+        "--pre-trigger", str(pre_trigger),
+        "--sample-rate", str(sample_rate),
+    ]
+
+    ops_port = (settings.get("ops_port") or "").strip()
+
+    if ops_port:
+        args += ["--port", ops_port]
+
+    return args
+
+def _buffer_test_ui_refresh():
+    """Reflect the running state on the Hardware-tab buttons/label."""
+
+    running = buffer_test["process"] is not None
+
+    test_button = buffer_test["test_button"]
+    stop_button = buffer_test["stop_button"]
+    status_label = buffer_test["status_label"]
+
+    if test_button is not None:
+        try:
+            with test_button.client:
+                test_button.set_visibility(not running)
+        except Exception:
+            pass
+
+    if stop_button is not None:
+        try:
+            with stop_button.client:
+                stop_button.set_visibility(running)
+        except Exception:
+            pass
+
+    if status_label is not None and not running:
+        try:
+            with status_label.client:
+                status_label.set_text("Trigger test stopped.")
+        except Exception:
+            pass
+
+def _buffer_server_guard(action):
+    """Refuse radar work while the OpenFlight server owns the port."""
+
+    try:
+        check = subprocess.run(
+            ["pgrep", "-f", "openflight-server"],
+            env=child_environment(),
+            text=True,
+            stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            timeout=5,
+        )
+
+    except Exception:
+        return None
+
+    if check.returncode == 0:
+        notify(
+            "OpenFlight is running and owns the radar. Stop it first, "
+            f"then {action}.",
+            type="warning",
+            timeout=0,
+            close_button="Dismiss",
+        )
+        return "busy"
+
+    return None
+
+async def run_buffer_setup():
+    """Phase 1: persist rolling buffer mode to the radar's memory."""
+
+    if buffer_test["process"] is not None:
+        notify(
+            "The trigger test is still running. Stop it first.",
+            type="warning",
+        )
+        return
+
+    if not is_installed():
+        notify("Install OpenFlight first.", type="negative")
+        return
+
+    python = await asyncio.to_thread(server_python)
+
+    if python is None:
+        notify(
+            "OpenFlight venv not found. Run setup first.",
+            type="negative",
+        )
+        return
+
+    busy = await _buffer_server_guard("set up the rolling buffer")
+
+    if busy:
+        return
+
+    pending_error = flush_pending_settings()
+
+    if pending_error:
+        ui.notify(f"Blocked: {pending_error}", type="negative")
+        return
+
+    command = [
+        str(python), str(BUFFER_TEST_SCRIPT), "--setup",
+        *_buffer_trigger_args(),
+    ]
+
+    log("Setting up the rolling buffer (persistent memory)...")
+    log("$ " + " ".join(str(arg) for arg in command))
+
+    success, _ = await run_command(command, cwd=SOURCE, timeout=300)
+
+    if success:
+        log("Rolling buffer configuration saved. "
+            "Power cycle the radar, then run TEST TRIGGER.")
+
+        notify(
+            "Rolling buffer mode saved to the radar. POWER CYCLE it "
+            "now - GPIO wiring: pull the 5V jumper on OPS J3 pin 9 "
+            "(USB wiring: unplug and replug) - then run TEST TRIGGER.",
+            type="positive",
+            timeout=0,
+            close_button="Dismiss",
+        )
+    else:
+        notify(
+            "Rolling buffer setup failed. Check logs.",
+            type="negative",
+            timeout=0,
+            close_button="Dismiss",
+        )
+
+async def read_buffer_test_output(proc):
+    """Stream the trigger test's output into the Logs tab."""
+
+    status_label = buffer_test["status_label"]
+
+    try:
+        while True:
+            line = await asyncio.to_thread(proc.stdout.readline)
+
+            if not line:
+                break
+
+            text = line.rstrip()
+
+            log(text)
+
+            if status_label is not None and any(
+                marker in text for marker in (
+                    "Waiting for trigger",
+                    "TRIGGER RECEIVED",
+                    "SWING DETECTED",
+                    "No swing",
+                    "Timeout",
+                    "Success rate",
+                    "Failed to parse",
+                )
+            ):
+                _safe_set(status_label, text)
+
+        await asyncio.to_thread(proc.wait)
+
+        if proc.returncode:
+            log(f"Trigger test exited with code {proc.returncode}.")
+        else:
+            log("Trigger test finished.")
+
+    except Exception as error:
+        log(f"Trigger test reader error: {error}")
+
+    finally:
+        if buffer_test["process"] is proc:
+            buffer_test["process"] = None
+            _buffer_test_ui_refresh()
+
+async def run_buffer_test():
+    """Phase 2: verify hardware triggers and I/Q capture quality."""
+
+    if buffer_test["process"] is not None:
+        notify("The trigger test is already running.", type="warning")
+        return
+
+    if not is_installed():
+        notify("Install OpenFlight first.", type="negative")
+        return
+
+    python = await asyncio.to_thread(server_python)
+
+    if python is None:
+        notify(
+            "OpenFlight venv not found. Run setup first.",
+            type="negative",
+        )
+        return
+
+    busy = await _buffer_server_guard("test the trigger")
+
+    if busy:
+        return
+
+    command = [
+        str(python), str(BUFFER_TEST_SCRIPT), "--test",
+        "--timeout", "30", *_buffer_trigger_args(),
+    ]
+
+    log("Starting the trigger test - make a sound near the sensor "
+        "to fire HOST_INT. Use STOP TEST to finish (the summary "
+        "lands in the Logs tab).")
+    log("$ " + " ".join(str(arg) for arg in command))
+
+    proc = await asyncio.to_thread(
+        subprocess.Popen,
+        command,
+        cwd=SOURCE,
+        env=child_environment(),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        bufsize=1,
+    )
+
+    buffer_test["process"] = proc
+
+    _buffer_test_ui_refresh()
+
+    context_client = getattr(ui.context, "client", None)
+
+    background_tasks.create(
+        read_buffer_test_output(proc),
+        name="buffer-trigger-test-reader",
+        context=context_client,
+    )
+
+    notify(
+        "Trigger test running. Make a sound near the sensor or "
+        "swing a club; STOP TEST when you are done.",
+        type="positive",
+        timeout=6,
+    )
+
+async def stop_buffer_test():
+    """Stop the trigger test; the script then prints its summary."""
+
+    proc = buffer_test["process"]
+
+    if proc is None or proc.poll() is not None:
+        notify("No trigger test is running.", type="info", timeout=3)
+        return
+
+    # SIGINT, not terminate: the script catches KeyboardInterrupt and
+    # prints its session summary before disconnecting the radar.
+    proc.send_signal(signal.SIGINT)
+
+    notify("Stopping the trigger test...", type="info", timeout=3)
+
 async def run_ops_check():
     """Check OPS243 firmware version and rolling-buffer state."""
 
@@ -5107,6 +5396,7 @@ def build_ui():
     global log_textarea
     global iwr_result_label
     global ops_result_label, battery_result_label, camera_result_label
+    global buffer_test_status_label, buffer_test_test_button, buffer_test_stop_button
 
     # ============================================================
     # Appearance
@@ -5838,6 +6128,41 @@ def build_ui():
             ).style(
                 "white-space: pre-wrap; width: 100%;"
             )
+
+            ui.separator()
+
+            ui.label("OPS rolling buffer").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            buffer_test_test_button = ui.button(
+                "SETUP ROLLING BUFFER",
+                icon="tune",
+                on_click=run_buffer_setup,
+            ).classes("of-md-btn w-full")
+
+            buffer_test_stop_button = ui.button(
+                "STOP TRIGGER TEST",
+                icon="stop",
+                on_click=stop_buffer_test,
+            ).props("color=negative").classes(
+                "of-md-btn w-full"
+            ).set_visibility(False)
+
+            buffer_test_status_label = ui.label("").classes(
+                "text-caption of-footer"
+            ).style(
+                "white-space: pre-wrap; width: 100%;"
+            )
+
+            ui.label(
+                "SETUP saves rolling buffer mode (S# pre-trigger, "
+                "sample rate) to the radar's persistent memory, then "
+                "the board must be power cycled by hand. TEST waits "
+                "for hardware triggers and verifies the I/Q captures "
+                "- make a sound near the sensor. Stop OpenFlight "
+                "first; it owns the radar."
+            ).classes("text-caption opacity-60")
 
             ui.separator()
 
