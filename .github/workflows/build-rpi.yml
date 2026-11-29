@@ -53,7 +53,15 @@ jobs:
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          pip install -r requirements.txt pyinstaller pyflakes
+
+      - name: Static sanity (undefined names)
+        # py_compile only checks syntax - a NameError like a
+        # function call whose definition was lost in a revert
+        # compiles fine and then dead-ends a UI button at runtime,
+        # invisible on a headless kiosk. Pyflakes catches undefined
+        # names before the app is ever packaged.
+        run: python -m pyflakes app.py
 
       - name: Build binary
         run: |

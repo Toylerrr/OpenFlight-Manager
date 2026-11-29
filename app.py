@@ -1152,9 +1152,12 @@ def _ops_wait_trigger(ser, timeout, cancel_event):
                     continue
 
                 capture_started = True
-                deadline = max(deadline, monotonic() + grace)
+                last_data = monotonic()
+                deadline = max(deadline, last_data + grace)
 
             response += chunk
+
+            # (deadline was already extended at first byte)
 
             full = response.decode("ascii", errors="ignore")
             q_index = full.rfind('"Q"')
