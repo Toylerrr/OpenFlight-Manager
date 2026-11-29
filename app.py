@@ -1473,7 +1473,7 @@ async def ops_step_configure():
     total = len(sequence)
 
     for index, (cmd, label) in enumerate(sequence, 1):
-        _ops_status(f"[{index}/{total}] {label}...")
+        _ops_status(f"[{index}/{total}] {label}...", "busy")
 
         reply = await asyncio.to_thread(_ops_reply, ser, cmd)
 
@@ -1544,6 +1544,8 @@ async def ops_step_verify():
     _ops_status(
         f"Connected: {ops_wizard['port']} @ {ops_wizard['baud']} baud, "
         f"firmware {firmware}. {result_text}"
+   ,
+        "good" if good else "warn",
     )
 
     if good:
@@ -1664,7 +1666,7 @@ async def ops_step_test():
         "needed again when the sample rate or pre-trigger changes."
     )
 
-    _ops_status(summary)
+    _ops_status(summary, "good")
 
     notify(
         "Rolling buffer wizard finished: "
