@@ -54,10 +54,12 @@ Good to know:
   `releases/latest`, which needs the repository to be **public**
   (edit `BASE=` inside the launcher to point at a mirror otherwise).
 - **Self-update**: a release binary checks `releases/latest`
-  periodically and offers **UPDATE MANAGER** on the Dashboard when a
-  newer release exists; one tap swaps the binary and restarts. The
-  cached copy is kept current automatically, so the launcher's
-  `latest` download only ever matters on first boot.
+  periodically and offers **UPDATE MANAGER** on the Dashboard when
+  a newer release exists. The download lands in place; the banner
+  then turns into **RESTART NOW** — tapping it closes the kiosk and
+  restarts straight into the new release (a fresh kiosk opens on
+  its own). The cached copy is kept current automatically, so the
+  launcher's `latest` download only ever matters on first boot.
 - **Autostart**: the Settings tab's startup switch installs a
   systemd user unit that starts the installed manager when the rig
   boots to its desktop.

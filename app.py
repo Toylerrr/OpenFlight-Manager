@@ -4498,8 +4498,11 @@ async def load_default_settings():
 # Manager self-update
 # ============================================================
 
-# Dashboard banner elements, filled by build_ui.
-update_ui = {"row": None, "label": None, "button": None, "tag": None}
+# Dashboard banner elements, filled by build_ui. The row carries
+# two phases: UPDATE MANAGER while a newer release is out there,
+# then RESTART NOW once the download is on disk.
+update_ui = {"row": None, "label": None, "button": None,
+             "restart": None, "tag": None, "downloaded": None}
 
 def _version_tuple(text):
     """('v0.1.2') -> (0, 1, 2); returns None for non-versions."""
@@ -4664,64 +4667,81 @@ async def run_manager_update():
         )
         return
 
+    # Deliberately no live swap here: the running UI keeps serving,
+    # the download lands in place, and the banner turns into
+    # RESTART NOW. Restarting is an operator decision with a clean,
+    # deterministic sequence - no reconnect racing, no dead
+    # windows.
+    update_ui["tag"] = None
+    update_ui["downloaded"] = tag
+
+    _safe_set(
+        update_ui["label"],
+        f"Updated to {tag} - restart to run it.",
+    )
+
+    button = update_ui["button"]
+
+    if button is not None:
+        button.set_visibility(False)
+
+    restart = update_ui["restart"]
+
+    if restart is not None:
+        restart.set_visibility(True)
+
+    log(f"Manager updated to {tag}; restart to run it.")
+
+    notify(
+        f"Manager updated to {tag}. Tap RESTART NOW (or close the "
+        "kiosk and relaunch) whenever you are ready.",
+        type="positive",
+        timeout=8,
+    )
+
+async def run_manager_restart():
+    """Restart into the already-downloaded update binary."""
+
+    if not getattr(sys, "frozen", False):
+        notify(
+            "Restarting applies to the installed manager build.",
+            type="info",
+            timeout=4,
+        )
+        return
+
+    tag = update_ui.get("downloaded") or ""
+
     try:
         flush_pending_settings()
     except Exception:
         pass
 
-    # execv skips interpreter teardown (which would otherwise hang
-    # on leftover threads) and multiprocessing's daemon cleanup, so
-    # stop the tracked children explicitly and re-run the new image
-    # in place. Chromium stays up and its page reconnects to the
-    # restarted server.
+    # A deliberate close: the kiosk window goes away first, so the
+    # restarted manager opens a fresh one instead of racing the old
+    # page. execve with a scrubbed environment makes the new
+    # bootloader unpack its own bundle - a plain execv reuses the
+    # old extraction (the v0.2.5 lesson: the binary swaps, the code
+    # does not).
     kill_window_processes()
 
-    log(f"Manager updated to {tag}; restarting.")
+    pid = kiosk_browser_pid
 
-    notify(
-        f"Manager updated to {tag}. The kiosk refreshes itself in a "
-        "few seconds (a first boot after the swap can take up to "
-        "half a minute) - just leave it alone and it recovers on "
-        "its own.",
-        type="positive",
-        timeout=8,
-    )
+    if pid is not None and _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
 
-    # Arm the version-guarded reload before the image swap: the
-    # page polls /of-version once a second and reloads only when
-    # the responder's version differs from this build's - which can
-    # only be the restarted server. Chromium's own reconnect racing
-    # the new server is exactly what left a stale UI after the last
-    # update. The poll keeps failing (silently) until the new
-    # server binds, so the kiosk never shows a connection-error
-    # page.
-    identity = json.dumps(APP_VERSION or APP_STAMP)
+        deadline = monotonic() + 5
 
-    ui.run_javascript(
-        "(function (old) {"
-        "  setInterval(function () {"
-        "    fetch('/of-version')"
-        "      .then(function (r) { return r.json(); })"
-        "      .then(function (v) {"
-        "        if (v.version && v.version !== old) {"
-        "          location.reload();"
-        "        }"
-        "      })"
-        "      .catch(function () {});"
-        "  }, 1000);"
-        "})(" + identity + ");"
-    )
+        while monotonic() < deadline and _pid_alive(pid):
+            sleep(0.25)
+
+    log(f"Manager restarting into {tag or 'the updated build'}.")
 
     sleep(1.5)
 
-    # Re-exec with a scrubbed environment: a onefile child receives
-    # its extraction directory through _MEIPASS2, and a plain execv
-    # hands it to the new bootloader, which then REUSES the previous
-    # build's extracted Python instead of unpacking this one - the
-    # binary file swaps but the running code does not (seen live:
-    # /of-version kept answering the old tag through a fresh boot
-    # stamp). child_environment() drops _MEIPASS2 with the other
-    # _MEI components, so the new image extracts its own bundle.
     target = Path(sys.executable).resolve()
 
     os.execve(
@@ -4732,6 +4752,11 @@ async def run_manager_update():
 
 async def check_update():
     """Refresh the Dashboard's update banner (frozen builds only)."""
+
+    if update_ui.get("downloaded"):
+        # A downloaded update waits for its restart; the RESTART NOW
+        # banner stays up regardless of what the release API says.
+        return
 
     update_ui["tag"] = await asyncio.to_thread(_update_available)
 
@@ -5385,6 +5410,12 @@ def build_ui():
                     icon="cloud_download",
                     on_click=run_manager_update,
                 ).classes("of-md-btn")
+
+                update_ui["restart"] = ui.button(
+                    "RESTART NOW",
+                    icon="restart_alt",
+                    on_click=run_manager_restart,
+                ).classes("of-md-btn").set_visibility(False)
 
             ui.button(
                 "START",
