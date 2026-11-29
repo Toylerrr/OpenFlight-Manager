@@ -2236,7 +2236,7 @@ async def install_openflight():
         branch,
         "--single-branch",
         "--progress",
-        "https://github.com/open-flight/openflight.git",
+        openflight_repo_url(),
         str(SOURCE),
     ]
 
@@ -2370,6 +2370,15 @@ async def update_openflight():
         )
 
     log(f"Updating OpenFlight to branch: {branch}")
+
+    # Honor the dev-configured repository on existing checkouts:
+    # point the clone's origin at the Settings URL before fetching,
+    # so UPDATE follows the configured repo rather than the one the
+    # checkout was cloned from.
+    await run_command(
+        ["git", "remote", "set-url", "origin", openflight_repo_url()],
+        cwd=SOURCE,
+    )
 
     # Fetch remote branches and tags.
     success, _ = await run_command(
@@ -5684,11 +5693,13 @@ def build_ui():
 
             ui.label("OpenFlight Installation").classes("text-h6")
 
-            ui.label("Official repository:")
+            ui.label(
+                "Configured repository (Settings, DEV section):"
+            )
 
             ui.link(
-                "github.com/open-flight/openflight",
-                "https://github.com/open-flight/openflight",
+                openflight_repo_url(),
+                openflight_repo_url(),
                 new_tab=True,
             )
 
