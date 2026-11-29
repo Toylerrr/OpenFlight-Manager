@@ -4726,22 +4726,24 @@ async def check_update():
 AUTOSTART_SERVICE = "openflight-manager.service"
 AUTOSTART_UNIT_DIR = Path.home() / ".config/systemd/user"
 
-# A user-session service rather than a system one: it starts with
-# the rig's desktop, where DISPLAY exists and chromium can open the
-# kiosk. The manager itself decides to exit when its kiosk closes,
-# so Restart stays off deliberately.
+# A user-session unit bound to default.target: Raspberry Pi OS's
+# labwc session never activates graphical-session.target, so an
+# enabled unit after it simply never runs (seen live on trixie).
+# default.target of the user manager is always reached at login;
+# ExecStartPre then waits for the desktop's XWayland socket before
+# the manager starts, so chromium gets a real display. The manager
+# itself exits when its kiosk closes, so Restart stays off.
 MANAGER_UNIT = """\
 [Unit]
 Description=OpenFlight Control Center
-PartOf=graphical-session.target
-After=graphical-session.target
 
 [Service]
 Environment=DISPLAY=:0
+ExecStartPre=/bin/sh -c 'd=0; while [ $d -lt 120 ] && ! [ -S /tmp/.X11-unix/X0 ]; do sleep 1; d=$((d+1)); done'
 ExecStart=%h/.openflight/openflight-manager
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=default.target
 """
 
 def manager_autostart_enabled():
