@@ -4849,27 +4849,14 @@ async def run_manager_restart():
     except Exception:
         pass
 
-    # A deliberate close: the kiosk window goes away first, so the
-    # restarted manager opens a fresh one instead of racing the old
-    # page. execve with a scrubbed environment makes the new
-    # bootloader unpack its own bundle - a plain execv reuses the
-    # old extraction (the v0.2.5 lesson: the binary swaps, the code
-    # does not).
-    kill_window_processes()
-
-    pid = kiosk_browser_pid
-
-    if pid is not None and _pid_alive(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
-
-        deadline = monotonic() + 5
-
-        while monotonic() < deadline and _pid_alive(pid):
-            sleep(0.25)
-
+    # Deliberately no kiosk kill here: the kiosk watcher lives in
+    # this same process and hard-exits when it sees the tracked
+    # browser die, which won the race against the restart's execve
+    # and left the server dead with the update still half-staged
+    # (seen live: the 19:03:05 v0.3.2 restart). The new process's
+    # own launch_kiosk_browser() replaces the open window after the
+    # swap instead, so the operator's screen goes: old window -
+    # second or two - fresh window on the new build.
     log(f"Manager restarting into {tag or 'the updated build'}.")
 
     sleep(1.5)
