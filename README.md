@@ -92,6 +92,7 @@ Everything on the Settings tab **autosaves** once you stop touching the form —
 - **Serial port scan**: USB + on-board UARTs, including `/dev/ttyAMA0` and `/dev/serial0` aliases
 - **Bluetooth LE** (`--ble`): first-class switch; launching through the wrapper auto-installs its dependency extra
 - **Advanced flags**: every OpenFlight server flag, grouped like the official docs
+- **Autostart** (bottom of the page): installs a systemd user unit so the installed manager starts with the desktop; toggle off removes it
 - **Export/Import**: file-based JSON, load and save settings between rigs
 - **QR transfer**: SHOW SETTINGS QR to photograph; SCAN QR FROM CAMERA to read a QR shown on another rig's screen — with a change confirmation listing exactly what would be applied before it commits
 
