@@ -4649,7 +4649,11 @@ async def run_manager_update():
         )
         return
 
-    notify(f"Downloading {tag}...", type="info", timeout=30)
+    notify(
+        f"Downloading {tag}...",
+        type="info",
+        timeout=30,
+    )
 
     if not await asyncio.to_thread(_download_manager_update, tag):
         notify(
@@ -4675,9 +4679,12 @@ async def run_manager_update():
     log(f"Manager updated to {tag}; restarting.")
 
     notify(
-        f"Manager updated to {tag}; restarting.",
+        f"Manager updated to {tag}. The kiosk refreshes itself in a "
+        "few seconds (a first boot after the swap can take up to "
+        "half a minute) - just leave it alone and it recovers on "
+        "its own.",
         type="positive",
-        timeout=3,
+        timeout=8,
     )
 
     # Arm the version-guarded reload before the image swap: the
@@ -6308,6 +6315,29 @@ async def inject_client_scripts():
 
     ui.run_javascript(THEME_JS)
     ui.run_javascript(TOUCH_SCROLL_JS)
+
+    # Always-on identity guard: every page carries the build it was
+    # served by and reloads itself the moment a DIFFERENT build
+    # answers /of-version - covering self-update restarts whether or
+    # not the operator taps refresh, plus any restart where the
+    # old page survived. While the server is down the probe fails
+    # quietly and the page just keeps its reconnect banner.
+    identity = json.dumps(APP_VERSION or APP_STAMP)
+
+    ui.run_javascript(
+        "(function (old) {"
+        "  setInterval(function () {"
+        "    fetch('/of-version')"
+        "      .then(function (r) { return r.json(); })"
+        "      .then(function (v) {"
+        "        if (v.version && v.version !== old) {"
+        "          location.reload();"
+        "        }"
+        "      })"
+        "      .catch(function () {});"
+        "  }, 2000);"
+        "})(" + identity + ");"
+    )
 
 @app.post("/of-shutdown")
 def of_shutdown():
