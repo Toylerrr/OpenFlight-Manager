@@ -6453,15 +6453,17 @@ def _pid_alive(pid):
 def _find_running_kiosk(port):
     """PID of a chromium already running this app's kiosk, or None.
 
-    The pattern starts with ".*" because pgrep would otherwise read
-    the leading "--kiosk" as its own option flag.
+    Match on the URL alone, not the "--kiosk" flag: the flag list
+    may carry other options between --kiosk and the address (the
+    keyring/first-run flags do), and pgrep would also swallow a
+    leading "--kiosk" as its own option flag.
     """
 
     url = f"http://127.0.0.1:{port}"
 
     try:
         probe = subprocess.run(
-            ["pgrep", "-f", f".*--kiosk {url}"],
+            ["pgrep", "-f", url],
             env=child_environment(),
             capture_output=True,
             text=True,
