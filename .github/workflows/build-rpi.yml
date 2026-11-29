@@ -87,7 +87,20 @@ jobs:
         run: |
           set -euo pipefail
           code=0
+          # The page-render probe must run while the server is
+          # still alive: timeout ends the run at 30 s, so checking
+          # afterwards only ever sees a dead port. The probe fires
+          # ~6 s in, after the boot, and records its verdict.
+          ( sleep 6
+            for attempt in 1 2 3 4 5; do
+              curl -fsS -o /dev/null http://127.0.0.1:8081/ \
+                  && { echo PAGE_OK > page.state; break; }
+              echo PAGE_FAIL > page.state
+              sleep 2
+            done ) &
+          probe_pid=$!
           timeout 30 ./dist/openflight-manager > smoke.log 2>&1 || code=$?
+          wait $probe_pid
           echo "---- smoke.log ----"
           cat smoke.log
           echo "---- manager.log ----"
@@ -99,15 +112,10 @@ jobs:
             echo "::error::Frozen server exited early (exit code $code)"
             exit 1
           fi
-          # The page must actually RENDER: ui.run(root=build_ui) runs
-          # the page builder on the GET, so an exception anywhere in
-          # build_ui returns a 500 that the boot-only checks above
-          # cannot see (a shipped release once 500'd this way).
-          for attempt in 1 2 3 4 5; do
-            curl -fsS -o /dev/null http://127.0.0.1:8081/ && break
-            sleep 2
-          done
-          curl -fsS -o /dev/null http://127.0.0.1:8081/
+          if [ "$(cat page.state)" != "PAGE_OK" ]; then
+            echo "::error::The index page failed to render (500? see build_ui)"
+            exit 1
+          fi
           if grep -q "pywebview" smoke.log; then
             echo "::error::Frozen server attempted to open a window"
             exit 1
