@@ -6102,11 +6102,6 @@ def build_ui():
                     for key, kind, hint, choices in entries:
                         create_flag_input(key, kind, hint, choices)
 
-            # Autosave: once a control stops changing for a moment,
-            # the configuration is written; no save button needed.
-            saved_widget_values.clear()
-            saved_widget_values.update(save_widget_values())
-
             ui.label("Changes are saved automatically").classes(
                 "text-caption opacity-60"
             )
@@ -6260,11 +6255,18 @@ def build_ui():
                 ).classes("w-full")
 
                 ui.label(
-                    "Changes auto-save like every other setting. The "
-                    "manager branch takes effect on the next update "
-                    "check; only releases tagged from that branch are "
-                    "offered."
+                    "Changes auto-save like every other setting. Blank "
+                    "fields fall back to the published defaults; a "
+                    "manager repository that is not github.com-based "
+                    "disables the self-update check."
                 ).classes("text-caption opacity-60")
+
+                # Autosave baseline: must run AFTER every Settings
+                # control exists (moved here from the advanced flags
+                # block, where the DEV section's inputs did not exist
+                # yet and every page load died with a NameError).
+                saved_widget_values.clear()
+                saved_widget_values.update(save_widget_values())
 
         # --------------------------------------------------------
         # Logs

@@ -99,6 +99,15 @@ jobs:
             echo "::error::Frozen server exited early (exit code $code)"
             exit 1
           fi
+          # The page must actually RENDER: ui.run(root=build_ui) runs
+          # the page builder on the GET, so an exception anywhere in
+          # build_ui returns a 500 that the boot-only checks above
+          # cannot see (a shipped release once 500'd this way).
+          for attempt in 1 2 3 4 5; do
+            curl -fsS -o /dev/null http://127.0.0.1:8081/ && break
+            sleep 2
+          done
+          curl -fsS -o /dev/null http://127.0.0.1:8081/
           if grep -q "pywebview" smoke.log; then
             echo "::error::Frozen server attempted to open a window"
             exit 1
