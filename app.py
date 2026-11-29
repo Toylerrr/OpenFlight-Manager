@@ -1327,7 +1327,7 @@ def ops_wizard_intro():
     """Step 0: look for the radar."""
 
     async def on_connect():
-        busy = await _buffer_server_guard("configure the radar")
+        busy = _buffer_server_guard("configure the radar")
 
         if busy:
             _ops_status(
