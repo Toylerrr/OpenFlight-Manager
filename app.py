@@ -4707,9 +4707,21 @@ async def run_manager_update():
 
     sleep(1.5)
 
+    # Re-exec with a scrubbed environment: a onefile child receives
+    # its extraction directory through _MEIPASS2, and a plain execv
+    # hands it to the new bootloader, which then REUSES the previous
+    # build's extracted Python instead of unpacking this one - the
+    # binary file swaps but the running code does not (seen live:
+    # /of-version kept answering the old tag through a fresh boot
+    # stamp). child_environment() drops _MEIPASS2 with the other
+    # _MEI components, so the new image extracts its own bundle.
     target = Path(sys.executable).resolve()
 
-    os.execv(str(target), [str(target), *sys.argv[1:]])
+    os.execve(
+        str(target),
+        [str(target), *sys.argv[1:]],
+        child_environment(),
+    )
 
 async def check_update():
     """Refresh the Dashboard's update banner (frozen builds only)."""
@@ -6581,6 +6593,50 @@ def launch_kiosk_browser(port):
 
     threading.Thread(target=run, daemon=True).start()
 
+def cleanup_stale_extracted_bundles():
+    """Delete /tmp/_MEI extraction dirs orphaned by self-updates.
+
+    Replacing the running image skips PyInstaller's normal temp-dir
+    cleanup, so every update would leave its whole extracted Python
+    (hundreds of MB in tmpfs) behind. A dir is ours and orphaned
+    only if it carries this app's version marker and no running
+    process still has _MEIPASS2 pointed at it.
+    """
+
+    ours = str(getattr(sys, "_MEIPASS", "") or "")
+
+    referenced = set()
+
+    try:
+        for entry in Path("/proc").glob("[0-9]*"):
+            try:
+                environment = (entry / "environ").read_bytes()
+            except OSError:
+                continue
+
+            for item in environment.split(b"\0"):
+                if item.startswith(b"_MEIPASS2="):
+                    referenced.add(
+                        item[10:].decode(errors="replace")
+                    )
+
+    except Exception as error:
+        log(f"Extraction cleanup skipped: {error}")
+        return
+
+    for directory in Path("/tmp").glob("_MEI*"):
+        if str(directory) == ours or str(directory) in referenced:
+            continue
+
+        if not (directory / "build_version.txt").exists():
+            continue
+
+        try:
+            shutil.rmtree(directory)
+            log(f"Removed stale extraction dir {directory}.")
+        except OSError:
+            pass
+
 def main():
     log(f"Control Center build {APP_STAMP}")
 
@@ -6615,6 +6671,9 @@ def main():
 
     finally:
         probe.close()
+
+    # Shed extraction dirs orphaned by earlier self-update swaps.
+    cleanup_stale_extracted_bundles()
 
     exit_code = 0
     gui_window = gui_backend_available()
