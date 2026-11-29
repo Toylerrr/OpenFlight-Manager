@@ -24,53 +24,43 @@ While OpenFlight runs, the manager **minimizes itself** and comes back when Open
 
 ## Desktop launcher (download once, run anywhere)
 
-The rig can install itself. Download
+The launcher performs a one-time download of the newest release's
+binary into `~/.openflight/` (plus the app icon), caches it, and
+every later launch runs that copy — nothing else is installed on
+the rig. On the Pi it serves its kiosk in the rig's own chromium;
+closing the window (or the on-screen close button) shuts everything
+down.
+
+**Download the launcher:**
 [`openflight-manager.desktop`](https://github.com/Toylerrr/OpenFlight-Manager/raw/main/openflight-manager.desktop)
-into `~/.local/share/applications/` (a browser fetch lands in
-`~/Downloads`; `mv` it over) and the first launch downloads the
-newest release's binary — plus the app icon — into the rig's home;
-every launch afterwards runs the cached copy. Nothing else is
-installed on the rig. The full entry, for copy-paste instead of
-download:
 
-```
-[Desktop Entry]
-Type=Application
-Name=OpenFlight Manager
-Comment=Downloads (once) and starts the OpenFlight Control Center
-Exec=/bin/sh -c 'TARGET="$HOME/.openflight/openflight-manager"; LOG="$HOME/.openflight/logs"; BASE="https://github.com/Toylerrr/OpenFlight-Manager"; URL="$BASE/releases/latest/download/openflight-manager"; ICON="$BASE/raw/main/photos/manager-logo.png"; mkdir -p "$HOME/.openflight" "$LOG"; if ! [ -x "$TARGET" ]; then echo "[$(date +%%T)] downloading $URL" >> "$LOG/desktop.log"; curl -fsSL "$URL" -o "$TARGET.part" && chmod +x "$TARGET.part" && mv -f "$TARGET.part" "$TARGET" || { notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%%T)] download from $URL failed" >> "$LOG/desktop.log"; exit 1; }; mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps"; curl -fsSL "$ICON" -o "$HOME/.local/share/icons/hicolor/256x256/apps/openflight-manager.png" || true; echo "[$(date +%%T)] downloaded $(stat -c %%s "$TARGET") bytes from $URL" >> "$LOG/desktop.log"; fi; exec "$TARGET"'
-TryExec=curl
-Terminal=false
-Icon=openflight-manager
-Categories=Utility;Electronics;
-StartupNotify=true
-X-GNOME-UsesNotifications=true
-```
+Then either:
 
-Adjust per rig by editing `BASE=` inside `Exec=`:
+- **Point and click**: save it to the desktop in the browser and set
+  it executable with the file manager's menu (the "Allow launching"
+  / executable checkbox entry; `.desktop` files prompt otherwise),
+  or
+- **Copy-paste one command** that downloads it, installs it into the
+  applications menu and makes it executable in one go:
 
-- If the rig's file manager shows an open/execute prompt for the
-  `.desktop` (typical for a copy left on the desktop), one-time:
-  `chmod +x <file>` and
-  `gio set <file> metadata::trusted true` — launchers installed in
-  `~/.local/share/applications/` never prompt.
-- URLs resolve against the repository's `main` branch and the
-  **newest release**: `releases/latest/download/…` re-fetches the
-  binary when the cached copy is deleted, so updating the rig after
-  a new release is to delete
-  `~/.openflight/openflight-manager`.
-- This works from an unauthenticated curl only while the repository
-  is **public**; otherwise point `BASE=` at a mirror or extract the
-  release tarball manually.
-- First launch logs its progress to `logs/desktop.log` and shows a
-  critical notification on failure.
-- **Self-update**: a release binary identifies itself by tag and
-  checks `releases/latest` shortly after the kiosk opens (then
-  every 15 minutes); when a newer release exists, the Dashboard
-  shows an **UPDATE MANAGER** button that downloads it, replaces
-  the cached binary in place and restarts — chromium's page
-  reconnects to the new server. Source runs stay on the build
-  stamp and are never auto-updated.
+  ```bash
+  mkdir -p ~/.local/share/applications && curl -fsSL "https://github.com/Toylerrr/OpenFlight-Manager/raw/main/openflight-manager.desktop" -o ~/.local/share/applications/openflight-manager.desktop && chmod +x ~/.local/share/applications/openflight-manager.desktop
+  ```
+
+Good to know:
+
+- First launch logs to `logs/desktop.log` with a critical
+  notification on failure. The download URL resolves to
+  `releases/latest`, which needs the repository to be **public**
+  (edit `BASE=` inside the launcher to point at a mirror otherwise).
+- **Self-update**: a release binary checks `releases/latest`
+  periodically and offers **UPDATE MANAGER** on the Dashboard when a
+  newer release exists; one tap swaps the binary and restarts. The
+  cached copy is kept current automatically, so the launcher's
+  `latest` download only ever matters on first boot.
+- **Autostart**: the Settings tab's startup switch installs a
+  systemd user unit that starts the installed manager when the rig
+  boots to its desktop.
 
 The frozen binary has no GUI stack of its own: on the Pi it starts
 as a server and opens its kiosk in the rig's own chromium
