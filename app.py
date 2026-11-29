@@ -6449,13 +6449,17 @@ def _pid_alive(pid):
         return False
 
 def _find_running_kiosk(port):
-    """PID of a chromium already running this app's kiosk, or None."""
+    """PID of a chromium already running this app's kiosk, or None.
+
+    The pattern starts with ".*" because pgrep would otherwise read
+    the leading "--kiosk" as its own option flag.
+    """
 
     url = f"http://127.0.0.1:{port}"
 
     try:
         probe = subprocess.run(
-            ["pgrep", "-f", f"--kiosk {url}"],
+            ["pgrep", "-f", f".*--kiosk {url}"],
             env=child_environment(),
             capture_output=True,
             text=True,
@@ -6504,33 +6508,27 @@ def launch_kiosk_browser(port):
 
         global kiosk_browser_pid
 
-        # Attach across a self-update restart: chromium refuses a
-        # second instance on the same profile (the existing window
-        # keeps running, the new process exits at once), which made
-        # the watcher shut the freshly exec'd server down and made
-        # the update look like a dead screen. Give a leftover
-        # browser 10 s to prove it is real before trusting it.
-        attached = _find_running_kiosk(port)
+        # A leftover kiosk can still be alive across a self-update
+        # restart — or hold an error page from an F5 pressed during
+        # the server swap, whose dead page has no poller to recover.
+        # Chromium allows one instance per profile, so the previous
+        # window is replaced: terminate it, then spawn a fresh kiosk
+        # so the screen never keeps a dead page and the watcher
+        # always owns the browser.
+        leftover = _find_running_kiosk(port)
 
-        if attached:
-            kiosk_browser_pid = attached
-            log(f"Attaching to the running kiosk browser "
-                f"(PID {attached}).")
+        if leftover:
+            log(f"Replacing the previous kiosk browser (PID {leftover}).")
 
-            grace = monotonic() + 10
+            try:
+                os.kill(leftover, signal.SIGTERM)
+            except OSError:
+                pass
 
-            while monotonic() < grace and _pid_alive(attached):
-                sleep(1)
+            grace = monotonic() + 5
 
-            if _pid_alive(attached):
-                while _pid_alive(attached):
-                    sleep(1)
-
-                log("Kiosk browser closed; shutting down.")
-                sleep(0.5)
-                os._exit(0)
-
-            log("Existing kiosk browser exited; opening a new one.")
+            while monotonic() < grace and _pid_alive(leftover):
+                sleep(0.25)
 
         # --password-store=basic: keep chromium out of the GNOME
         # keyring, whose unlock prompt otherwise blocks the kiosk
