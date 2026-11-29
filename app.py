@@ -1236,13 +1236,31 @@ def _ops_rebuild_with_buttons(button_defs):
 
     _ops_wizard_rebuild(builder)
 
+def _buffer_server_guard(action):
+    """Refuse radar work while the OpenFlight server owns the port.
+
+    Returns "busy" when the server process is present. Callers
+    surface this inside the wizard dialog (visible, with a retry
+    button) rather than as a lone toast.
+    """
+
+    try:
+        check = subprocess.run(
+            ["pgrep", "-f", "openflight-server"],
+            env=child_environment(),
+            text=True,
+            stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            timeout=5,
+        )
+
+    except Exception:
+        return None
+
+    return "busy" if check.returncode == 0 else None
+
 async def start_ops_wizard():
     """Open the rolling buffer wizard dialog."""
-
-    busy = await _buffer_server_guard("configure the radar")
-
-    if busy:
-        return
 
     ops_wizard["cancel"] = threading.Event()
     ops_wizard["serial"] = None
@@ -1306,6 +1324,20 @@ def ops_wizard_intro():
     """Step 0: look for the radar."""
 
     async def on_connect():
+        busy = await _buffer_server_guard("configure the radar")
+
+        if busy:
+            _ops_status(
+                "OpenFlight is running and owns the radar. Stop it, "
+                "wait a few seconds for it to exit, then press CHECK "
+                "AGAIN."
+            )
+
+            _ops_rebuild_with_buttons([
+                ("CHECK AGAIN", "refresh", on_connect),
+            ])
+            return
+
         _ops_status("Looking for the radar (ports x bauds)...")
 
         try:
