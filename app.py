@@ -844,10 +844,18 @@ async def ensure_camera_packages():
         "import cv2, picamera2\n"
     )
 
+    # env=child_environment(): the frozen app sets LD_LIBRARY_PATH
+    # to its extraction dir, and -I ignores PYTHON* variables but
+    # NOT the loader path - the venv's cv2 would try to load the
+    # bundle's libraries and fail, sending the installer into an
+    # endless "packages missing" loop while every import actually
+    # works. Scrubbing the inherited env is what the QR capture
+    # subprocess already does.
     probe = await asyncio.to_thread(
         subprocess.run,
         [str(python), "-I", "-c", probe_code],
         cwd=SOURCE,
+        env=child_environment(),
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -866,10 +874,18 @@ async def ensure_camera_packages():
         timeout=600,
     )
 
+    # env=child_environment(): the frozen app sets LD_LIBRARY_PATH
+    # to its extraction dir, and -I ignores PYTHON* variables but
+    # NOT the loader path - the venv's cv2 would try to load the
+    # bundle's libraries and fail, sending the installer into an
+    # endless "packages missing" loop while every import actually
+    # works. Scrubbing the inherited env is what the QR capture
+    # subprocess already does.
     probe = await asyncio.to_thread(
         subprocess.run,
         [str(python), "-I", "-c", probe_code],
         cwd=SOURCE,
+        env=child_environment(),
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
