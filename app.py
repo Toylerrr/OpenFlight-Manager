@@ -90,7 +90,7 @@ except OSError:
 
 _MANAGER_REPO = "https://github.com/Toylerrr/OpenFlight-Manager"
 _MANAGER_REPO_API = "https://api.github.com/repos/Toylerrr/OpenFlight-Manager"
-_OPENFLIGHT_REPO_DEFAULT = "https://github.com/open-flight/openflight.git"
+_OPENFLIGHT_REPO_DEFAULT = "https://github.com/open-flight/openflight"
 _MANAGER_REPO_DEFAULT = _MANAGER_REPO
 
 def openflight_repo_url():
