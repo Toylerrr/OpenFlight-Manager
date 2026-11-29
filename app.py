@@ -1048,16 +1048,24 @@ def _ops_probe_firmware(ser):
 
     return None
 
-def _ops_connect():
+def _ops_connect(on_progress=None):
     """Open a radar connection, probing ports and bauds.
 
-    Returns (serial, port, baud, firmware) or raises ConnectionError.
+    on_progress(text) narrates every attempt into the popup, so the
+    probing period is never silent. Returns (serial, port, baud,
+    firmware) or raises ConnectionError.
     """
 
     import serial as _serial
 
+    def progress(text):
+        if on_progress is not None:
+            on_progress(text)
+
     for port in _ops_candidates():
         for baud in _OPS_BAUDS:
+            progress(f"Trying {port} at {baud} baud...")
+
             try:
                 ser = _serial.Serial(
                     port=port,
@@ -1066,8 +1074,11 @@ def _ops_connect():
                     write_timeout=1.0,
                 )
 
-            except (OSError, _serial.SerialException):
+            except (OSError, _serial.SerialException) as error:
+                progress(f"{port}: cannot open ({error})")
                 continue
+
+            progress(f"{port} @ {baud}: probing for a radar...")
 
             try:
                 firmware = _ops_probe_firmware(ser)
@@ -1076,6 +1087,7 @@ def _ops_connect():
                 firmware = None
 
             if firmware:
+                progress(f"Radar found: {port} @ {baud} baud.")
                 return ser, port, baud, firmware
 
             ser.close()
@@ -1084,7 +1096,6 @@ def _ops_connect():
         "No OPS243 answered on any port at any baud. "
         + _OPS_UART_HINT
     )
-
 def _ops_mode(ser):
     """The current OperationMode string from G?."""
 
@@ -1200,13 +1211,31 @@ def _ops_close():
 
     ops_wizard["serial"] = None
 
-def _ops_status(message):
+_OPS_TONE_COLORS = {
+    "good": "#4ade80",
+    "warn": "#fbbf24",
+    "busy": "#60a5fa",
+}
+
+def _ops_status(message, tone=None):
+    """Narrate a wizard step in the popup AND the Logs tab.
+
+    tone: "good"/"warn"/"busy" recolors the popup status line so the
+    operator can tell at a glance whether the state is a verdict or
+    work in progress.
+    """
+
     status_label = ops_wizard["status_label"]
 
     if status_label is not None:
         try:
             with status_label.client:
                 status_label.set_text(message)
+                color = _OPS_TONE_COLORS.get(tone if tone else "")
+                status_label.style(
+                    "white-space: pre-wrap; width: 100%;"
+                    + (f" color: {color};" if color else "")
+                )
 
         except Exception:
             pass
@@ -1345,7 +1374,8 @@ def ops_wizard_intro():
 
         try:
             ser, port, baud, firmware = await asyncio.to_thread(
-                _ops_connect
+                _ops_connect,
+                lambda text: _ops_status(text, "busy"),
             )
 
         except ConnectionError as error:
@@ -1381,17 +1411,14 @@ def ops_wizard_intro():
             "continuous" in lowered or "rolling" in lowered
         )
 
-        _ops_status(
-            f"Connected: {port} @ {baud} baud, "
-            f"firmware {firmware}, mode: {mode or 'unknown'}"
-            + (
-                " - already in rolling buffer mode, "
-                "ready for a trigger test."
-                if already_buffering else ""
-            )
-        )
-
         if already_buffering:
+            _ops_status(
+                "GOOD TO GO: the radar is already in rolling buffer "
+                f"mode ({port} @ {baud} baud, firmware {firmware}). "
+                "RUN TRIGGER TEST - clap near the sensor or swing a "
+                "club to fire the hardware trigger.",
+                "good",
+            )
             _ops_rebuild_with_buttons([
                 ("RUN TRIGGER TEST", "graphic_eq",
                  lambda: asyncio.ensure_future(ops_step_test())),
@@ -1400,6 +1427,14 @@ def ops_wizard_intro():
             ])
 
         else:
+            _ops_status(
+                f"Connected: {port} @ {baud} baud, firmware ",
+                f"{firmware}. Mode: {mode or 'unknown'} - the radar "
+                "needs CONFIGURE AND SAVE below (one flash save, "
+                "then a power cycle).",
+                "warn",
+            )
+
             _ops_rebuild_with_buttons([
                 ("CONFIGURE AND SAVE", "save",
                  lambda: asyncio.ensure_future(ops_step_configure())),
@@ -1449,12 +1484,14 @@ async def ops_step_configure():
     await asyncio.to_thread(_ops_reply, ser, "A!", quiet_s=0.6)
 
     _ops_status(
-        "Saved to the radar's persistent memory.\n\n"
+        "SAVED to the radar's persistent memory.\n\n"
         "POWER CYCLE the radar now:\n"
         "- GPIO wiring: pull the 5V jumper on OPS J3 pin 9 for 3 s, "
         "reconnect (leave TX/RX and ground connected).\n"
         "- USB wiring: unplug the USB cable for 3 s, replug.\n\n"
-        "Then tap CONTINUE and restore power."
+        "Then tap CONTINUE and restore power - the wizard will "
+        "confirm whether the board came back in rolling buffer "
+        "mode."
     )
 
     _ops_rebuild_with_buttons([
