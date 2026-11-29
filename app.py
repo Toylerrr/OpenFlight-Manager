@@ -4504,6 +4504,10 @@ async def load_default_settings():
 update_ui = {"row": None, "label": None, "button": None,
              "restart": None, "tag": None, "downloaded": None}
 
+# Update-check failure streak: one log line per outage, not one
+# per 15-minute poll.
+_update_check_failed = False
+
 def _version_tuple(text):
     """('v0.1.2') -> (0, 1, 2); returns None for non-versions."""
 
@@ -4538,8 +4542,18 @@ def _update_available():
             tag = str(json.load(response).get("tag_name") or "")
 
     except Exception as error:
-        log(f"Update check failed: {error}")
+        # A permanently offline rig would log one of these every 15
+        # minutes; only the first failure of a streak speaks, and a
+        # later success resets it.
+        global _update_check_failed
+
+        if not _update_check_failed:
+            log(f"Update check failed: {error}")
+            _update_check_failed = True
+
         return None
+
+    _update_check_failed = False
 
     mine = _version_tuple(APP_VERSION)
     theirs = _version_tuple(tag)
