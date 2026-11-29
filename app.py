@@ -4628,7 +4628,20 @@ async def run_manager_update():
 
         tag = await asyncio.to_thread(_update_available)
 
-    if not tag:
+    # Version guard: a banner can survive a restart in a reconnected
+    # page's DOM and offer a version that is already running (seen
+    # live after the v0.2.4 swap). Only a strictly newer release
+    # may trigger the swap; anything else clears the banner.
+    if not (tag
+            and _version_tuple(str(tag)) is not None
+            and _version_tuple(str(tag)) > _version_tuple(APP_VERSION)):
+        update_ui["tag"] = None
+
+        row = update_ui["row"]
+
+        if row is not None:
+            row.set_visibility(False)
+
         notify(
             "You are already up to date.",
             type="info",
