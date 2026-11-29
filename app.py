@@ -4564,22 +4564,40 @@ def _update_available():
     return None
 
 def _download_manager_update(tag):
-    """Replace the running frozen binary with the release's asset.
+    """Install the release's package over the current install.
 
-    Returns True on success. The download lands as <binary>.part
-    and is moved into place, so a failure never leaves a broken
-    launcher and the running process keeps its inode (replacing a
-    running onefile is safe on Linux; the old image stays mapped).
+    The release package is a tarball whose top level is always the
+    application folder "openflight-manager"; it is downloaded and
+    unpacked into a staging folder, then swapped into
+    ~/.openflight/ with renames: the running process keeps its old
+    inode/directory through the swap, so a failure never leaves a
+    broken install. Legacy installs keep the manager as a bare
+    file; moving that file aside frees the name for the folder.
+
+    Returns True on success.
     """
 
-    part = None
+    ball = None
+    stage = None
 
     try:
-        target = Path(sys.executable).resolve()
-        part = target.with_name(target.name + ".part")
+        target_exe = Path(sys.executable).resolve()
+
+        # New-style installs run from inside the application folder;
+        # legacy onefile installs are the bare file next to it.
+        if target_exe.parent.name == "openflight-manager":
+            app_dir = target_exe.parent
+        else:
+            app_dir = target_exe.parent / "openflight-manager"
+
+        base = app_dir.parent
+        ball = base / "update.tar.gz"
+        stage = base / ".update-stage"
+        prev = base / "openflight-manager.prev"
+
         url = (
             f"{_MANAGER_REPO}/releases/download/{tag}"
-            "/openflight-manager"
+            "/openflight-manager-linux-arm64.tar.gz"
         )
 
         import urllib.request
@@ -4592,7 +4610,7 @@ def _download_manager_update(tag):
         size = 0
 
         with urllib.request.urlopen(request, timeout=60) as response, \
-                part.open("wb") as out:
+                ball.open("wb") as out:
             while True:
                 chunk = response.read(1 << 16)
 
@@ -4605,10 +4623,38 @@ def _download_manager_update(tag):
                 if size and size % (16 << 20) < (1 << 16):
                     log(f"Manager update download: {size} bytes...")
 
-        part.chmod(0o755)
-        part.replace(target)
+        shutil.rmtree(stage, ignore_errors=True)
+        stage.mkdir(parents=True)
 
-        log(f"Manager update written: {target} ({size} bytes).")
+        tar_exit = subprocess.run(
+            ["tar", "-xzf", str(ball), "-C", str(stage)],
+            env=child_environment(),
+            capture_output=True,
+            text=True,
+            timeout=300,
+        ).returncode
+
+        staged = stage / "openflight-manager"
+
+        if tar_exit != 0 or not staged.exists():
+            raise OSError(f"Package extraction failed (tar exit {tar_exit})")
+
+        shutil.rmtree(prev, ignore_errors=True)
+
+        if app_dir.exists():
+            shutil.move(str(app_dir), str(prev))
+
+        shutil.move(str(staged), str(app_dir))
+
+        shutil.rmtree(stage, ignore_errors=True)
+        shutil.rmtree(prev, ignore_errors=True)
+
+        ball.unlink(missing_ok=True)
+
+        log(f"Manager update installed: {app_dir} "
+            f"({size} bytes downloaded).")
+
+        _refresh_installed_launcher()
 
         return True
 
@@ -4616,12 +4662,60 @@ def _download_manager_update(tag):
         log(f"Manager update failed: {error}")
 
         try:
-            if part is not None:
-                part.unlink(missing_ok=True)
+            if ball is not None:
+                ball.unlink(missing_ok=True)
+            if stage is not None:
+                shutil.rmtree(stage, ignore_errors=True)
         except OSError:
             pass
 
         return False
+
+LAUNCHER_DESKTOP = """\
+[Desktop Entry]
+Type=Application
+Name=OpenFlight Manager
+Comment=Downloads (once) and starts the OpenFlight Control Center
+Exec=/bin/sh -c 'T="$HOME/.openflight"; LOG="$T/logs"; BASE="https://github.com/Toylerrr/OpenFlight-Manager"; URL="$BASE/releases/latest/download/openflight-manager-linux-arm64.tar.gz"; ICON="$BASE/raw/main/photos/manager-logo.png"; BIN="$T/openflight-manager/openflight-manager"; mkdir -p "$T" "$LOG"; if ! [ -x "$BIN" ]; then echo "[$(date +%%T)] downloading $URL" >> "$LOG/desktop.log"; curl -fsSL "$URL" -o "$T/pkg.tar.gz" || { notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%%T)] download from $URL failed" >> "$LOG/desktop.log"; exit 1; }; rm -rf "$T/.stage"; mkdir -p "$T/.stage"; tar -xzf "$T/pkg.tar.gz" -C "$T/.stage" && rm -rf "$T/openflight-manager.prev"; if [ -e "$T/openflight-manager" ]; then mv "$T/openflight-manager" "$T/openflight-manager.prev"; fi; mv "$T/.stage/openflight-manager" "$T/openflight-manager" && chmod +x "$BIN" || { echo "[$(date +%%T)] package extraction failed" >> "$LOG/desktop.log"; exit 1; }; rm -rf "$T/.stage" "$T/pkg.tar.gz" "$T/openflight-manager.prev"; mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps"; curl -fsSL "$ICON" -o "$HOME/.local/share/icons/hicolor/256x256/apps/openflight-manager.png" || true; echo "[$(date +%%T)] installed from $URL" >> "$LOG/desktop.log"; fi; exec "$BIN"'
+TryExec=curl
+Terminal=false
+Icon=openflight-manager
+Categories=Utility;Electronics;
+StartupNotify=true
+X-GNOME-UsesNotifications=true
+"""
+
+def _refresh_installed_launcher():
+    """Keep copied launchers in step with the current install layout.
+
+    The tarball package installs the manager as a folder with the
+    binary inside, so launchers that still exec the bare legacy file
+    would break. Copies of the launcher in the applications menu and
+    on the desktop are rewritten with the current Exec shape.
+    """
+
+    home = Path.home()
+
+    candidates = [
+        home / ".local/share/applications"
+        / "openflight-manager.desktop",
+
+        home / "Desktop" / "openflight-manager.desktop",
+    ]
+
+    for path in candidates:
+        try:
+            if not path.exists():
+                continue
+
+            path.write_text(
+                LAUNCHER_DESKTOP, encoding="utf-8", newline="\n"
+            )
+            path.chmod(0o755)
+            log(f"Launcher refreshed: {path}")
+
+        except OSError as error:
+            log(f"Could not refresh {path}: {error}")
 
 async def run_manager_update():
     """Install the newer release and restart the manager into it."""
@@ -4756,7 +4850,16 @@ async def run_manager_restart():
 
     sleep(1.5)
 
-    target = Path(sys.executable).resolve()
+    # The package install moves the manager into an application
+    # folder, so the restart execs the binary inside it when that
+    # layout is present; legacy onefile installs keep sys.executable.
+    exe = Path(sys.executable).resolve()
+
+    if exe.parent.name == "openflight-manager":
+        target = exe
+    else:
+        in_folder = exe.parent / "openflight-manager" / "openflight-manager"
+        target = in_folder if in_folder.is_file() else exe
 
     os.execve(
         str(target),
@@ -4811,7 +4914,7 @@ Description=OpenFlight Control Center
 [Service]
 Environment=DISPLAY=:0
 ExecStartPre=/bin/sh -c 'd=0; while [ $d -lt 120 ] && ! [ -S /tmp/.X11-unix/X0 ]; do sleep 1; d=$((d+1)); done'
-ExecStart=%h/.openflight/openflight-manager
+ExecStart=%h/.openflight/openflight-manager/openflight-manager
 
 [Install]
 WantedBy=default.target
@@ -4968,6 +5071,16 @@ def build_ui():
         font-family: 'Outfit', system-ui, -apple-system, sans-serif;
         touch-action: manipulation;
         -webkit-tap-highlight-color: transparent;
+        /* A control panel: scroll drags must not sweep text into
+         * selection; editable fields keep their own selection. */
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
+    }
+
+    input, textarea {
+        -webkit-user-select: text;
+        user-select: text;
     }
 
     .q-header {

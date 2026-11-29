@@ -102,12 +102,17 @@ jobs:
           fi
 
       - name: Package
-        # Two release assets: the raw binary (what the .desktop
-        # launcher downloads straight into ~/.openflight/) and the
-        # tarball (for manual placement / file-server mirrors).
+        # Release packages always carry the application FOLDER at
+        # their top level (the onefile era shipped the binary alone
+        # inside it; onedir builds ship the whole folder), so every
+        # consumer - the launcher and the self-update - installs the
+        # same layout. The raw binary rides along for launchers that
+        # still download it directly.
         run: |
+          mkdir -p pack/openflight-manager
+          cp dist/openflight-manager pack/openflight-manager/
           cp dist/openflight-manager openflight-manager
-          tar -C dist -czf openflight-manager-linux-arm64.tar.gz openflight-manager
+          tar -C pack -czf openflight-manager-linux-arm64.tar.gz openflight-manager
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
