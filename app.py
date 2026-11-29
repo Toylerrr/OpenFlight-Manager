@@ -5852,7 +5852,6 @@ def build_ui():
     global log_textarea
     global iwr_result_label
     global ops_result_label, battery_result_label, camera_result_label
-    global ops_wizard_button
 
     # ============================================================
     # Appearance
@@ -6537,6 +6536,42 @@ def build_ui():
                     "of-md-btn flex-grow"
                 )
 
+            ui.separator()
+
+            ui.label("FIRST-TIME SETUP ORDER").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.label(
+                "1) INSTALL the repo and 2) RUN SETUP (DEPS) above, "
+                "then finish with the two steps below."
+            ).classes("text-caption opacity-60")
+
+            ui.button(
+                "3. OPS ROLLING BUFFER WIZARD",
+                icon="auto_fix_high",
+                on_click=start_ops_wizard,
+            ).classes("of-md-btn w-full")
+
+            ui.label(
+                "Saves rolling buffer mode to the radar's persistent "
+                "memory (power cycle the board when prompted), then "
+                "verifies hardware triggers with live I/Q checks. "
+                "Talks to the radar directly over serial - stop "
+                "OpenFlight first, it owns the radar."
+            ).classes("text-caption opacity-60")
+
+            ui.button(
+                "4. CHECK CAMERA DRIVER",
+                icon="camera",
+                on_click=run_camera_check,
+            ).classes("of-md-btn w-full")
+
+            ui.label(
+                "Confirms the high-speed camera driver and sensor are "
+                "ready for capture."
+            ).classes("text-caption opacity-60")
+
             install_version_widgets.update(
                 create_version_panel()
             )
@@ -6585,26 +6620,6 @@ def build_ui():
                 "white-space: pre-wrap; width: 100%;"
             )
 
-            ui.separator()
-
-            ui.label("OPS rolling buffer").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            ops_wizard_button = ui.button(
-                "ROLLING BUFFER WIZARD",
-                icon="auto_fix_high",
-                on_click=start_ops_wizard,
-            ).classes("of-md-btn w-full")
-
-            ui.label(
-                "Interactive wizard: configure rolling buffer mode and "
-                "save it to the radar's persistent memory, power cycle "
-                "the board by hand when prompted, verify the mode, and "
-                "run a live trigger test that counts valid I/Q "
-                "captures. Talks to the radar directly over serial; "
-                "stop OpenFlight first - it owns the radar."
-            ).classes("text-caption opacity-60")
 
             ui.separator()
 
