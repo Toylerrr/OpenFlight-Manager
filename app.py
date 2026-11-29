@@ -90,6 +90,39 @@ except OSError:
 
 _MANAGER_REPO = "https://github.com/Toylerrr/OpenFlight-Manager"
 _MANAGER_REPO_API = "https://api.github.com/repos/Toylerrr/OpenFlight-Manager"
+_OPENFLIGHT_REPO_DEFAULT = "https://github.com/open-flight/openflight.git"
+
+def openflight_repo_url():
+    """The dev-configurable OpenFlight repository URL (or default)."""
+
+    return (settings.get("openflight_repo") or "").strip() \
+        or DEFAULT_SETTINGS["openflight_repo"]
+
+def manager_repo_url():
+    """The dev-configurable manager repository URL (or default)."""
+
+    return (settings.get("manager_repo") or "").strip() \
+        or DEFAULT_SETTINGS["manager_repo"]
+
+def _manager_repo_api():
+    """GitHub API base for the manager repo, or None for mirrors.
+
+    The releases API only exists on github.com hosts; a non-GitHub
+    mirror configured in the dev section simply disables the
+    self-update check rather than failing every poll.
+    """
+
+    import re
+
+    match = re.match(
+        r"https://github\.com/([^/]+/[^/]+)/?$",
+        manager_repo_url().rstrip("/"),
+    )
+
+    if not match:
+        return None
+
+    return f"https://api.github.com/repos/{match.group(1)}"
 
 for directory in (ROOT, CONFIG, LOGS, BACKUPS):
     directory.mkdir(parents=True, exist_ok=True)
@@ -173,6 +206,11 @@ except Exception:
 
 DEFAULT_SETTINGS = {
     "branch": "main",
+    # Repository URLs for the dev section: the OpenFlight checkout
+    # and the manager's own release source. Blank falls back to the
+    # published defaults at read time.
+    "openflight_repo": _OPENFLIGHT_REPO_DEFAULT,
+    "manager_repo": _MANAGER_REPO,
     # The OpenFlight kiosk defaults its own UI to 8080; the
     # Control Center sits alongside it on 8081 to avoid the clash.
     "web_port": 8081,
@@ -1981,7 +2019,7 @@ async def get_git_branches():
             "git",
             "ls-remote",
             "--heads",
-            "https://github.com/open-flight/openflight.git",
+            openflight_repo_url(),
         ],
         cwd=ROOT,
         timeout=30,
@@ -2042,7 +2080,7 @@ async def check_openflight_update():
             [
                 "git",
                 "ls-remote",
-                "https://github.com/open-flight/openflight.git",
+                openflight_repo_url(),
                 f"refs/heads/{branch}",
             ],
             cwd=SOURCE,
@@ -2504,6 +2542,8 @@ def save_widget_values():
         # "web_port" (the kiosk --web-port flag).
         "cc_port": web_port_input.value,
         "extra_args": extra_args_input.value,
+        "openflight_repo": openflight_repo_input.value,
+        "manager_repo": manager_repo_input.value,
     }
 
     for key, widget in flag_controls.items():
@@ -3049,6 +3089,25 @@ def apply_configuration():
 
         old_port = settings["web_port"]
 
+        # Dev repository URLs: blank is allowed and means "use the
+        # built-in default at read time".
+        openflight_repo = (openflight_repo_input.value or "").strip()
+        manager_repo = (manager_repo_input.value or "").strip()
+
+        for repo_value, repo_label in (
+            (openflight_repo, "OpenFlight repository"),
+            (manager_repo, "Manager repository"),
+        ):
+            if repo_value and not repo_value.startswith(
+                ("http://", "https://", "git@")
+            ):
+                raise ValueError(
+                    f"Invalid {repo_label} URL: {repo_value!r}"
+                )
+
+        settings["openflight_repo"] = openflight_repo
+        settings["manager_repo"] = manager_repo
+
         settings["branch"] = branch_input.value or "main"
         settings["web_port"] = web_port
         settings["ops_port"] = ops_port
@@ -3214,6 +3273,7 @@ def _qr_keymap():
     keys = [
         "branch", "web_port", "ops_port", "trigger",
         "iwr6843", "mock", "ble", "extra_args",
+        "openflight_repo", "manager_repo",
     ]
 
     for _group_name, entries in ADVANCED_FLAG_GROUPS:
@@ -3264,6 +3324,7 @@ def settings_qr_payload():
     for key in (
         "branch", "web_port", "ops_port", "trigger",
         "iwr6843", "mock", "ble", "extra_args",
+        "openflight_repo", "manager_repo",
     ):
         value = settings.get(key)
 
@@ -3994,6 +4055,7 @@ def settings_diff_lines(incoming):
     for key in (
         "branch", "web_port", "ops_port", "trigger",
         "iwr6843", "mock", "ble", "extra_args",
+        "openflight_repo", "manager_repo",
     ):
         new = incoming.get(key)
         old = settings.get(key)
@@ -4108,6 +4170,10 @@ def _sanitize_imported_settings(data):
         if not isinstance(clean.get(key), str):
             clean[key] = DEFAULT_SETTINGS[key]
 
+    for key in ("openflight_repo", "manager_repo"):
+        if not isinstance(clean.get(key), str):
+            clean[key] = DEFAULT_SETTINGS[key]
+
     clean["iwr6843"] = bool(clean.get("iwr6843"))
     clean["mock"] = bool(clean.get("mock"))
     clean["ble"] = bool(clean.get("ble"))
@@ -4126,6 +4192,8 @@ def _apply_settings_to_widgets():
         mock_checkbox.value = settings["mock"]
         web_port_input.value = settings["web_port"]
         extra_args_input.value = settings.get("extra_args", "")
+        openflight_repo_input.value = settings.get("openflight_repo", "")
+        manager_repo_input.value = settings.get("manager_repo", "")
 
         flag_values = settings.get("flags") or {}
 
@@ -4549,8 +4617,15 @@ def _update_available():
     import urllib.request
 
     try:
+        api = _manager_repo_api()
+
+        if not api:
+            # A non-GitHub mirror in the dev settings: no releases
+            # API to poll, so stay quiet rather than fail forever.
+            return None
+
         request = urllib.request.Request(
-            f"{_MANAGER_REPO_API}/releases/latest",
+            f"{api}/releases/latest",
             headers={"User-Agent": "openflight-manager"},
         )
 
@@ -4612,7 +4687,7 @@ def _download_manager_update(tag):
         prev = base / "openflight-manager.prev"
 
         url = (
-            f"{_MANAGER_REPO}/releases/download/{tag}"
+            f"{manager_repo_url()}/releases/download/{tag}"
             "/openflight-manager-linux-arm64.tar.gz"
         )
 
@@ -5018,6 +5093,7 @@ def build_ui():
     global ops_port_input, ops_port_select
     global trigger_input, iwr_checkbox, ble_checkbox, mock_checkbox
     global web_port_input, extra_args_input
+    global openflight_repo_input, manager_repo_input
     global log_textarea
     global iwr_result_label
     global ops_result_label, battery_result_label, camera_result_label
@@ -6156,6 +6232,39 @@ def build_ui():
                 )
 
             autostart_switch.on_value_change(on_autostart_change)
+
+            ui.separator()
+
+            with ui.expansion(
+                "DEV - REPOSITORIES", icon="code"
+            ).classes("w-full"):
+                ui.label(
+                    "Repository URLs for the OpenFlight install and the "
+                    "manager's own update source. Blank falls back to "
+                    "the published defaults. Updates to an existing "
+                    "OpenFlight checkout still fetch from its Git "
+                    "origin; the manager branch limits self-updates to "
+                    "releases cut from that branch (main = all)."
+                ).classes("text-caption opacity-60")
+
+                openflight_repo_input = ui.input(
+                    "OpenFlight repository",
+                    value=settings.get("openflight_repo") or "",
+                    placeholder=_OPENFLIGHT_REPO_DEFAULT,
+                ).classes("w-full")
+
+                manager_repo_input = ui.input(
+                    "Manager repository",
+                    value=settings.get("manager_repo") or "",
+                    placeholder=_MANAGER_REPO_DEFAULT,
+                ).classes("w-full")
+
+                ui.label(
+                    "Changes auto-save like every other setting. The "
+                    "manager branch takes effect on the next update "
+                    "check; only releases tagged from that branch are "
+                    "offered."
+                ).classes("text-caption opacity-60")
 
         # --------------------------------------------------------
         # Logs
