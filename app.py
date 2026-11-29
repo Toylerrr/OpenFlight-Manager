@@ -4500,7 +4500,7 @@ async def load_default_settings():
 
 # Dashboard banner elements, filled by build_ui. The row carries
 # two phases: UPDATE MANAGER while a newer release is out there,
-# then RESTART NOW once the download is on disk.
+# then CLOSE NOW once the download is on disk.
 update_ui = {"row": None, "label": None, "button": None,
              "restart": None, "tag": None, "downloaded": None}
 
@@ -4676,7 +4676,7 @@ LAUNCHER_DESKTOP = """\
 Type=Application
 Name=OpenFlight Manager
 Comment=Downloads (once) and starts the OpenFlight Control Center
-Exec=/bin/sh -c 'T="$HOME/.openflight"; LOG="$T/logs"; BASE="https://github.com/Toylerrr/OpenFlight-Manager"; URL="$BASE/releases/latest/download/openflight-manager-linux-arm64.tar.gz"; ICON="$BASE/raw/main/photos/manager-logo.png"; BIN="$T/openflight-manager/openflight-manager"; mkdir -p "$T" "$LOG"; if ! [ -x "$BIN" ]; then echo "[$(date +%%T)] downloading $URL" >> "$LOG/desktop.log"; curl -fsSL "$URL" -o "$T/pkg.tar.gz" || { notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%%T)] download from $URL failed" >> "$LOG/desktop.log"; exit 1; }; rm -rf "$T/.stage"; mkdir -p "$T/.stage"; tar -xzf "$T/pkg.tar.gz" -C "$T/.stage" && rm -rf "$T/openflight-manager.prev"; if [ -e "$T/openflight-manager" ]; then mv "$T/openflight-manager" "$T/openflight-manager.prev"; fi; mv "$T/.stage/openflight-manager" "$T/openflight-manager" && chmod +x "$BIN" || { echo "[$(date +%%T)] package extraction failed" >> "$LOG/desktop.log"; exit 1; }; rm -rf "$T/.stage" "$T/pkg.tar.gz" "$T/openflight-manager.prev"; mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps"; curl -fsSL "$ICON" -o "$HOME/.local/share/icons/hicolor/256x256/apps/openflight-manager.png" || true; echo "[$(date +%%T)] installed from $URL" >> "$LOG/desktop.log"; fi; exec "$BIN"'
+Exec=/bin/sh -c 'T="$HOME/.openflight"; LOG="$T/logs"; BASE="https://github.com/Toylerrr/OpenFlight-Manager"; URL="$BASE/releases/latest/download/openflight-manager-linux-arm64.tar.gz"; ICON="$BASE/raw/main/photos/manager-logo.png"; BIN="$T/openflight-manager/openflight-manager"; mkdir -p "$T" "$LOG"; if ! [ -x "$BIN" ]; then echo "[$(date +%%T)] downloading $URL" >> "$LOG/desktop.log"; curl -fsSL "$URL" -o "$T/part" && chmod +x "$T/part" && mv -f "$T/part" "$BIN" || { notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%%T)] download from $URL failed" >> "$LOG/desktop.log"; exit 1; }; mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps"; curl -fsSL "$ICON" -o "$HOME/.local/share/icons/hicolor/256x256/apps/openflight-manager.png" || true; echo "[$(date +%%T)] installed from $URL" >> "$LOG/desktop.log"; fi; exec "$BIN"'
 TryExec=curl
 Terminal=false
 Icon=openflight-manager
@@ -4801,15 +4801,14 @@ async def run_manager_update():
 
     # Deliberately no live swap here: the running UI keeps serving,
     # the download lands in place, and the banner turns into
-    # RESTART NOW. Restarting is an operator decision with a clean,
-    # deterministic sequence - no reconnect racing, no dead
-    # windows.
+    # CLOSE NOW. Closing is an operator decision and a clean
+    # exit; reopening the launcher runs the new build.
     update_ui["tag"] = None
     update_ui["downloaded"] = tag
 
     _safe_set(
         update_ui["label"],
-        f"Updated to {tag} - restart to run it.",
+        f"Updated to {tag} - close to run it.",
     )
 
     button = update_ui["button"]
@@ -4822,21 +4821,26 @@ async def run_manager_update():
     if restart is not None:
         restart.set_visibility(True)
 
-    log(f"Manager updated to {tag}; restart to run it.")
+    log(f"Manager updated to {tag}; close to run it.")
 
     notify(
-        f"Manager updated to {tag}. Tap RESTART NOW (or close the "
-        "kiosk and relaunch) whenever you are ready.",
+        f"Manager updated to {tag}. Tap CLOSE NOW, then reopen from "
+        "the launcher whenever you are ready.",
         type="positive",
         timeout=8,
     )
 
-async def run_manager_restart():
-    """Restart into the already-downloaded update binary."""
+async def run_manager_close():
+    """Close the Control Center after an update lands.
+
+    The downloaded build is already on disk in place; the operator
+    reopens the launcher and the updated binary runs. Closing is a
+    plain, clean exit - no exec, no swap, nothing left racing.
+    """
 
     if not getattr(sys, "frozen", False):
         notify(
-            "Restarting applies to the installed manager build.",
+            "Closing applies to the installed manager build.",
             type="info",
             timeout=4,
         )
@@ -4849,40 +4853,33 @@ async def run_manager_restart():
     except Exception:
         pass
 
-    # Deliberately no kiosk kill here: the kiosk watcher lives in
-    # this same process and hard-exits when it sees the tracked
-    # browser die, which won the race against the restart's execve
-    # and left the server dead with the update still half-staged
-    # (seen live: the 19:03:05 v0.3.2 restart). The new process's
-    # own launch_kiosk_browser() replaces the open window after the
-    # swap instead, so the operator's screen goes: old window -
-    # second or two - fresh window on the new build.
-    log(f"Manager restarting into {tag or 'the updated build'}.")
+    log(f"Manager closing to run {tag or 'the updated build'}.")
 
-    sleep(1.5)
+    # Closing the tracked kiosk window is enough: the kiosk watcher
+    # sees the browser die and exits the process - which is exactly
+    # what is wanted here, unlike during an exec-based restart where
+    # that hard exit outran the swap.
+    pid = kiosk_browser_pid
 
-    # The package install moves the manager into an application
-    # folder, so the restart execs the binary inside it when that
-    # layout is present; legacy onefile installs keep sys.executable.
-    exe = Path(sys.executable).resolve()
+    if pid is not None and _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
 
-    if exe.parent.name == "openflight-manager":
-        target = exe
-    else:
-        in_folder = exe.parent / "openflight-manager" / "openflight-manager"
-        target = in_folder if in_folder.is_file() else exe
+        return
 
-    os.execve(
-        str(target),
-        [str(target), *sys.argv[1:]],
-        child_environment(),
-    )
+    def stop():
+        sleep(0.5)
+        os._exit(0)
+
+    threading.Thread(target=stop, daemon=True).start()
 
 async def check_update():
     """Refresh the Dashboard's update banner (frozen builds only)."""
 
     if update_ui.get("downloaded"):
-        # A downloaded update waits for its restart; the RESTART NOW
+        # A downloaded update waits for the close; the CLOSE NOW
         # banner stays up regardless of what the release API says.
         return
 
@@ -4925,7 +4922,7 @@ Description=OpenFlight Control Center
 [Service]
 Environment=DISPLAY=:0
 ExecStartPre=/bin/sh -c 'd=0; while [ $d -lt 120 ] && ! [ -S /tmp/.X11-unix/X0 ]; do sleep 1; d=$((d+1)); done'
-ExecStart=%h/.openflight/openflight-manager/openflight-manager
+ExecStart=%h/.openflight/openflight-manager
 
 [Install]
 WantedBy=default.target
@@ -5550,9 +5547,9 @@ def build_ui():
                 ).classes("of-md-btn")
 
                 update_ui["restart"] = ui.button(
-                    "RESTART NOW",
-                    icon="restart_alt",
-                    on_click=run_manager_restart,
+                    "CLOSE NOW",
+                    icon="close",
+                    on_click=run_manager_close,
                 ).classes("of-md-btn").set_visibility(False)
 
             ui.button(

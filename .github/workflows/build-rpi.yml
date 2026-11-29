@@ -62,7 +62,7 @@ jobs:
           # on the build-stamp identity, outside update eligibility.
           echo "$GITHUB_REF_NAME" > build_version.txt
           python -m PyInstaller \
-            --onedir \
+            --onefile \
             --name openflight-manager \
             --clean \
             --noconfirm \
@@ -87,7 +87,7 @@ jobs:
         run: |
           set -euo pipefail
           code=0
-          timeout 30 ./dist/openflight-manager/openflight-manager > smoke.log 2>&1 || code=$?
+          timeout 30 ./dist/openflight-manager > smoke.log 2>&1 || code=$?
           echo "---- smoke.log ----"
           cat smoke.log
           echo "---- manager.log ----"
@@ -105,21 +105,28 @@ jobs:
           fi
 
       - name: Package
-        # onedir dist is the application folder itself: the tarball
-        # carries it at the top level, which is the only release
-        # asset - one file installers belong to the onefile era.
+        # Two release assets: the raw binary (what the launcher
+        # downloads straight into ~/.openflight/) and the tarball,
+        # whose top level is always an entry named
+        # openflight-manager so the tarball-aware updater stays
+        # format-stable.
         run: |
+          cp dist/openflight-manager openflight-manager
           tar -C dist -czf openflight-manager-linux-arm64.tar.gz openflight-manager
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: openflight-manager-linux-arm64
-          path: openflight-manager-linux-arm64.tar.gz
+          path: |
+            openflight-manager
+            openflight-manager-linux-arm64.tar.gz
           retention-days: 14
 
       - name: Attach to release (tags only)
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: openflight-manager-linux-arm64.tar.gz
+          files: |
+            openflight-manager
+            openflight-manager-linux-arm64.tar.gz
