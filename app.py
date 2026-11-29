@@ -1376,15 +1376,34 @@ def ops_wizard_intro():
 
         mode = await asyncio.to_thread(_ops_mode, ser)
 
+        lowered = mode.lower()
+        already_buffering = (
+            "continuous" in lowered or "rolling" in lowered
+        )
+
         _ops_status(
             f"Connected: {port} @ {baud} baud, "
             f"firmware {firmware}, mode: {mode or 'unknown'}"
+            + (
+                " - already in rolling buffer mode, "
+                "ready for a trigger test."
+                if already_buffering else ""
+            )
         )
 
-        _ops_rebuild_with_buttons([
-            ("CONFIGURE AND SAVE", "save",
-             lambda: ops_step_configure()),
-        ])
+        if already_buffering:
+            _ops_rebuild_with_buttons([
+                ("RUN TRIGGER TEST", "graphic_eq",
+                 lambda: asyncio.ensure_future(ops_step_test())),
+                ("RECONFIGURE AND SAVE", "save",
+                 lambda: asyncio.ensure_future(ops_step_configure())),
+            ])
+
+        else:
+            _ops_rebuild_with_buttons([
+                ("CONFIGURE AND SAVE", "save",
+                 lambda: asyncio.ensure_future(ops_step_configure())),
+            ])
 
     _ops_rebuild_with_buttons([
         ("BEGIN", "play_arrow",
