@@ -4719,6 +4719,92 @@ async def check_update():
     else:
         row.set_visibility(False)
 
+# ============================================================
+# Manager autostart
+# ============================================================
+
+AUTOSTART_SERVICE = "openflight-manager.service"
+AUTOSTART_UNIT_DIR = Path.home() / ".config/systemd/user"
+
+# A user-session service rather than a system one: it starts with
+# the rig's desktop, where DISPLAY exists and chromium can open the
+# kiosk. The manager itself decides to exit when its kiosk closes,
+# so Restart stays off deliberately.
+MANAGER_UNIT = """\
+[Unit]
+Description=OpenFlight Control Center
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Environment=DISPLAY=:0
+ExecStart=%h/.openflight/openflight-manager
+
+[Install]
+WantedBy=graphical-session.target
+"""
+
+def manager_autostart_enabled():
+    """Current is-enabled state, tolerant of systemd oddities."""
+
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "is-enabled", AUTOSTART_SERVICE],
+            env=child_environment(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return False
+
+    return result.returncode == 0 \
+        and result.stdout.strip() == "enabled"
+
+async def set_manager_autostart(enabled):
+    """Install/remove and enable/disable the autostart unit."""
+
+    try:
+        if enabled:
+            await asyncio.to_thread(
+                AUTOSTART_UNIT_DIR.mkdir, parents=True, exist_ok=True)
+
+            await asyncio.to_thread(
+                (AUTOSTART_UNIT_DIR / AUTOSTART_SERVICE).write_text,
+                MANAGER_UNIT,
+            )
+
+        commands = (
+            ("daemon-reload", ["systemctl", "--user", "daemon-reload"]),
+            ("enable" if enabled else "disable",
+             ["systemctl", "--user",
+              "enable" if enabled else "disable",
+              AUTOSTART_SERVICE]),
+        )
+
+        for name, command in commands:
+            result = await asyncio.to_thread(
+                subprocess.run,
+                command,
+                env=child_environment(),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or "").strip()
+                log(f"systemctl --user {name} failed: {detail}")
+                return False
+
+        log(f"Manager autostart {'enabled' if enabled else 'disabled'}.")
+
+        return True
+
+    except Exception as error:
+        log(f"Autostart change failed: {error}")
+        return False
+
 def build_ui():
     """Build the whole UI for the connected client.
 
@@ -5812,6 +5898,48 @@ def build_ui():
                 ).classes(
                     "of-md-btn flex-grow"
                 )
+
+            ui.separator()
+
+            ui.label("STARTUP").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            autostart_switch = ui.switch(
+                "Start the Control Center on boot",
+                value=manager_autostart_enabled(),
+            ).classes("w-full")
+
+            ui.label(
+                "Installs a systemd user unit that starts the "
+                "installed manager (~/.openflight/openflight-manager) "
+                "when the rig boots to its desktop. Turning this off "
+                "removes it again."
+            ).classes("text-caption opacity-60")
+
+            async def on_autostart_change(event):
+                ok = await set_manager_autostart(bool(event.value))
+
+                if not ok:
+                    notify(
+                        "Could not change the startup setting. Check logs.",
+                        type="negative",
+                        timeout=0,
+                        close_button="Dismiss",
+                    )
+
+                    autostart_switch.value = manager_autostart_enabled()
+                    return
+
+                notify(
+                    "The manager will start with the desktop."
+                    if event.value
+                    else "The manager will not start with the desktop.",
+                    type="positive",
+                    timeout=3,
+                )
+
+            autostart_switch.on_value_change(on_autostart_change)
 
         # --------------------------------------------------------
         # Logs
