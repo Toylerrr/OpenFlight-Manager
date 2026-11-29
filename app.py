@@ -4717,6 +4717,30 @@ def _refresh_installed_launcher():
         except OSError as error:
             log(f"Could not refresh {path}: {error}")
 
+    # The autostart unit carries the same Exec path; refresh it and
+    # reload the user manager so the next boot executes the folder
+    # layout.
+    unit = home / ".config/systemd/user" / AUTOSTART_SERVICE
+
+    try:
+        if unit.exists():
+            unit.write_text(
+                MANAGER_UNIT, encoding="utf-8", newline="\n"
+            )
+
+            subprocess.run(
+                ["systemctl", "--user", "daemon-reload"],
+                env=child_environment(),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+            log("Autostart unit refreshed.")
+
+    except OSError as error:
+        log(f"Could not refresh the autostart unit: {error}")
+
 async def run_manager_update():
     """Install the newer release and restart the manager into it."""
 
