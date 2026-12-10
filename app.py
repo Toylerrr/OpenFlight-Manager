@@ -55,6 +55,7 @@ SOURCE = ROOT / "source"
 CONFIG = ROOT / "config"
 LOGS = ROOT / "logs"
 BACKUPS = ROOT / "backups"
+PROFILES_DIR = ROOT / "profiles"
 
 SETTINGS_FILE = CONFIG / "settings.json"
 LOG_FILE = LOGS / "manager.log"
@@ -125,7 +126,7 @@ def _manager_repo_api():
 
     return f"https://api.github.com/repos/{match.group(1)}"
 
-for directory in (ROOT, CONFIG, LOGS, BACKUPS):
+for directory in (ROOT, CONFIG, LOGS, BACKUPS, PROFILES_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
 # ============================================================
@@ -4841,6 +4842,292 @@ def settings_diff_lines(incoming):
 
     return lines
 
+# ============================================================
+# Running profiles
+# ============================================================
+#
+# Named snapshots of the shooting configuration. A profile captures
+# everything that changes between rigs' use cases (radar, trigger,
+# flags) but deliberately excludes machine-level keys: the web port,
+# the OpenFlight branch and the dev repository URLs. Applying a
+# profile switches the live configuration in one tap; the QR share
+# stays tied to the configuration that is currently active.
+
+PROFILE_EXCLUDED_KEYS = (
+    "branch", "web_port", "openflight_repo", "manager_repo",
+)
+
+def _profile_path(name):
+    return PROFILES_DIR / f"{name}.json"
+
+def list_profiles():
+    """Sorted profile names found on disk."""
+
+    try:
+        return sorted(
+            path.stem for path in PROFILES_DIR.glob("*.json")
+        )
+
+    except OSError:
+        return []
+
+def profile_snapshot():
+    """The current settings minus the machine-level keys."""
+
+    return {
+        key: value
+        for key, value in settings.items()
+        if key not in PROFILE_EXCLUDED_KEYS
+    }
+
+def _profile_name_valid(name):
+    import re
+
+    return bool(name) and bool(
+        re.fullmatch(r"[\w\-().][\w \-().]{0,63}", name)
+    )
+
+async def save_profile():
+    """Snapshot the current configuration under the given name."""
+
+    name = (profile_name_input.value or "").strip()
+
+    if not _profile_name_valid(name):
+        notify(
+            "Profile name: use letters, numbers, spaces, dots, "
+            "dashes or parentheses.",
+            type="warning",
+        )
+        return
+
+    pending_error = flush_pending_settings()
+
+    if pending_error:
+        ui.notify(
+            f"Blocked: {pending_error}",
+            type="negative",
+            timeout=0,
+            close_button="Dismiss",
+        )
+        return
+
+    existed = _profile_path(name).exists()
+
+    try:
+        _profile_path(name).write_text(
+            json.dumps(profile_snapshot(), indent=2),
+            encoding="utf-8",
+        )
+
+    except OSError as io_error:
+        log(f"Profile save failed: {io_error}")
+
+        notify(
+            "Profile save failed. Check logs.",
+            type="negative",
+        )
+        return
+
+    log(f"Profile {'overwritten' if existed else 'saved'}: {name}")
+
+    notify(
+        f"Profile {name} "
+        + ("overwritten" if existed else "saved")
+        + ".",
+        type="positive",
+        timeout=4,
+    )
+
+    _refresh_profile_ui()
+
+def _profile_apply_merged(merged, applied_name):
+    """Replace the per-profile keys and refresh the whole UI."""
+
+    for key, value in merged.items():
+        # machine-level keys (branch, ports, repo URLs) survive a
+        # profile switch: they belong to the rig, not the profile.
+        if key in PROFILE_EXCLUDED_KEYS:
+            continue
+
+        settings[key] = value
+
+    save_settings()
+    _apply_settings_to_widgets()
+    update_config_summary()
+
+async def apply_profile():
+    """Switch the live configuration to the selected profile."""
+
+    name = profile_select.value
+
+    if not name:
+        notify("Pick a profile first.", type="info", timeout=3)
+        return
+
+    pending_error = flush_pending_settings()
+
+    if pending_error:
+        ui.notify(
+            f"Blocked: {pending_error}",
+            type="negative",
+            timeout=0,
+            close_button="Dismiss",
+        )
+        return
+
+    try:
+        profile = json.loads(
+            _profile_path(name).read_text(encoding="utf-8")
+        )
+
+    except (OSError, json.JSONDecodeError) as io_error:
+        log(f"Profile read failed ({name}): {io_error}")
+
+        notify(
+            "Could not read that profile.",
+            type="negative",
+        )
+        return
+
+    if not isinstance(profile, dict):
+        notify("That profile file is not valid.", type="negative")
+        return
+
+    merged = _sanitize_imported_settings({**settings, **profile})
+
+    if merged is None:
+        notify("That profile file is not valid.", type="negative")
+        return
+
+    changes = settings_diff_lines(merged)
+
+    if not changes:
+        notify(
+            f"{name} matches the current configuration.",
+            type="info",
+            timeout=4,
+        )
+        return
+
+    confirm = ui.dialog().props("persistent")
+
+    with confirm, ui.card().classes("of-qr-card"):
+        ui.label(
+            f"Applying {name} changes "
+            f"{len(changes)} setting"
+            + ("" if len(changes) == 1 else "s") + ":"
+        ).classes("of-section text-caption")
+
+        with ui.scroll_area().classes("of-diff-scroll"):
+            for line in changes:
+                ui.label(line).classes(
+                    "text-caption font-mono of-diff-line"
+                )
+
+        with ui.row().classes("w-full"):
+            ui.button(
+                "DISCARD",
+                icon="block",
+                on_click=lambda: confirm.submit(False),
+            ).classes("of-md-btn flex-grow").props("color=negative")
+
+            ui.button(
+                "APPLY",
+                icon="download",
+                on_click=lambda: confirm.submit(True),
+            ).classes("of-md-btn flex-grow").props("color=positive")
+
+    approved = await confirm
+
+    if approved is not True:
+        notify("Profile switch discarded.", type="info", timeout=3)
+        return
+
+    await _profile_apply_merged(merged, name)
+
+    log(f"Profile applied: {name} ({len(changes)} changes).")
+
+    notify(f"Profile {name} applied.", type="positive", timeout=4)
+
+def delete_profile():
+    """Remove the selected profile file from the rig."""
+
+    name = profile_select.value
+
+    if not name:
+        notify("Pick a profile first.", type="info", timeout=3)
+        return
+
+    def do_delete():
+        target = _profile_path(name)
+
+        try:
+            target.unlink(missing_ok=True)
+
+        except OSError as io_error:
+            log(f"Profile delete failed: {io_error}")
+
+            notify("Profile delete failed. Check logs.", type="negative")
+            return
+
+        log(f"Profile deleted: {name}")
+
+        notify(f"Profile {name} deleted.", type="positive", timeout=4)
+        _refresh_profile_ui()
+
+    confirm = ui.dialog().props("persistent")
+
+    with confirm, ui.card().classes("of-qr-card"):
+        ui.label(
+            f"Delete profile {name} from this rig?"
+        ).classes("of-section text-caption")
+
+        with ui.row().classes("w-full"):
+            ui.button(
+                "KEEP",
+                icon="block",
+                on_click=lambda: confirm.submit(False),
+            ).classes("of-md-btn flex-grow")
+
+            ui.button(
+                "DELETE",
+                icon="delete",
+                on_click=lambda: confirm.submit(True),
+            ).props("color=negative").classes("of-md-btn flex-grow")
+
+    async def run_confirm():
+        return await confirm
+
+    def wrapped():
+        import asyncio as _asyncio
+
+        approved = _asyncio.ensure_future(run_confirm())
+
+        _asyncio.get_event_loop().run_until_complete(approved)
+
+    threading.Thread(target=wrapped, daemon=True).start()
+
+def _refresh_profile_ui():
+    """Reload the profile select options from disk."""
+
+    profiles = list_profiles()
+
+    select = profile_select
+
+    if select is None:
+        return
+
+    current = select.value
+
+    try:
+        with select.client:
+            select.options = profiles
+            select.value = current if current in profiles else None
+            select.update()
+
+    except Exception:
+        pass
+
 def _sanitize_imported_settings(data):
     """Validate an exported settings dict.
 
@@ -5849,6 +6136,7 @@ def build_ui():
     global trigger_input, iwr_checkbox, ble_checkbox, mock_checkbox
     global web_port_input, extra_args_input
     global openflight_repo_input, manager_repo_input
+    global profile_select, profile_name_input
     global log_textarea
     global iwr_result_label
     global ops_result_label, battery_result_label, camera_result_label
@@ -6698,6 +6986,56 @@ def build_ui():
         # --------------------------------------------------------
 
         with ui.tab_panel(settings_tab):
+
+            ui.label("PROFILES").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            with ui.row().classes("w-full items-center"):
+                profile_select = ui.select(
+                    list_profiles(),
+                    label="Saved profile",
+                    value=None,
+                ).classes("flex-grow")
+
+                ui.button(
+                    icon="refresh",
+                    on_click=_refresh_profile_ui,
+                ).props("flat round").tooltip("Reload the profile list")
+
+            ui.label(
+                "APPLY switches the whole shooting configuration in "
+                "one confirmed step; DELETE removes the profile from "
+                "the rig. Save yours with the field below."
+            ).classes("text-caption opacity-60")
+
+            with ui.row().classes("w-full items-center"):
+                profile_name_input = ui.input(
+                    "New profile name",
+                    value="",
+                    placeholder="e.g. indoor net, driving range",
+                ).classes("flex-grow")
+
+                ui.button(
+                    "SAVE PROFILE",
+                    icon="save",
+                    on_click=save_profile,
+                ).classes("of-md-btn")
+
+            with ui.row().classes("w-full"):
+                ui.button(
+                    "APPLY PROFILE",
+                    icon="download",
+                    on_click=apply_profile,
+                ).classes("of-md-btn flex-grow")
+
+                ui.button(
+                    "DELETE PROFILE",
+                    icon="delete",
+                    on_click=delete_profile,
+                ).props("color=negative").classes("of-md-btn flex-grow")
+
+            ui.separator()
 
             ui.label("DEFAULTS").classes(
                 "of-section text-subtitle1 font-bold"
