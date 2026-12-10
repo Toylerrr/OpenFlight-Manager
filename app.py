@@ -4956,9 +4956,12 @@ def _profile_apply_merged(merged, applied_name):
     update_config_summary()
 
 async def apply_profile():
-    """Switch the live configuration to the selected profile."""
+    """Switch the live configuration to the Settings-tab selection."""
 
-    name = profile_select.value
+    await apply_profile_by_name(profile_select.value)
+
+async def apply_profile_by_name(name):
+    """Switch the live configuration to the named profile."""
 
     if not name:
         notify("Pick a profile first.", type="info", timeout=3)
@@ -5107,26 +5110,27 @@ def delete_profile():
 
     threading.Thread(target=wrapped, daemon=True).start()
 
+# Every profile select widget across pages, filled by build_ui.
+profile_widget_selects = []
+
 def _refresh_profile_ui():
-    """Reload the profile select options from disk."""
+    """Reload every profile select's options from disk."""
 
-    profiles = list_profiles()
+    for select in profile_widget_selects:
+        if select is None:
+            continue
 
-    select = profile_select
+        try:
+            with select.client:
+                select.options = list_profiles()
 
-    if select is None:
-        return
+                if select.value not in select.options:
+                    select.value = None
 
-    current = select.value
+                select.update()
 
-    try:
-        with select.client:
-            select.options = profiles
-            select.value = current if current in profiles else None
-            select.update()
-
-    except Exception:
-        pass
+        except Exception:
+            pass
 
 def _sanitize_imported_settings(data):
     """Validate an exported settings dict.
@@ -6136,7 +6140,7 @@ def build_ui():
     global trigger_input, iwr_checkbox, ble_checkbox, mock_checkbox
     global web_port_input, extra_args_input
     global openflight_repo_input, manager_repo_input
-    global profile_select, profile_name_input
+    global profile_select, profile_name_input, dash_profile_select
     global log_textarea
     global iwr_result_label
     global ops_result_label, battery_result_label, camera_result_label
@@ -6687,6 +6691,25 @@ def build_ui():
                     on_click=run_manager_close,
                 ).classes("of-md-btn").set_visibility(False)
 
+            with ui.row().classes("w-full items-center"):
+                ui.label("Profile:").classes(
+                    "text-caption opacity-60"
+                )
+
+                dash_profile_select = ui.select(
+                    list_profiles(),
+                    label="Quick swap",
+                    value=None,
+                ).classes("flex-grow")
+
+                ui.button(
+                    "SWAP",
+                    icon="swap_horiz",
+                    on_click=lambda **_kw: apply_profile_by_name(
+                        dash_profile_select.value
+                    ),
+                ).classes("of-md-btn")
+
             ui.button(
                 "START",
                 icon="play_arrow",
@@ -6710,6 +6733,8 @@ def build_ui():
             ui.timer(10.0, refresh_status)
             ui.timer(5.0, check_update, once=True)
             ui.timer(900.0, check_update)
+
+            profile_widget_selects.insert(0, dash_profile_select)
 
             # Faint provenance line at the bottom of the dashboard.
             dashboard_footer["line"] = ui.label("").classes(
@@ -6987,53 +7012,56 @@ def build_ui():
 
         with ui.tab_panel(settings_tab):
 
-            ui.label("PROFILES").classes(
-                "of-section text-subtitle1 font-bold"
-            )
+            with ui.expansion(
+                "PROFILES", icon="style"
+            ).classes("w-full"):
 
-            with ui.row().classes("w-full items-center"):
-                profile_select = ui.select(
-                    list_profiles(),
-                    label="Saved profile",
-                    value=None,
-                ).classes("flex-grow")
+                ui.label(
+                    "APPLY switches the whole shooting configuration in "
+                    "one confirmed step; DELETE removes the profile from "
+                    "the rig. Save yours with the field below."
+                ).classes("text-caption opacity-60")
 
-                ui.button(
-                    icon="refresh",
-                    on_click=_refresh_profile_ui,
-                ).props("flat round").tooltip("Reload the profile list")
+                with ui.row().classes("w-full items-center"):
+                    profile_select = ui.select(
+                        list_profiles(),
+                        label="Saved profile",
+                        value=None,
+                    ).classes("flex-grow")
 
-            ui.label(
-                "APPLY switches the whole shooting configuration in "
-                "one confirmed step; DELETE removes the profile from "
-                "the rig. Save yours with the field below."
-            ).classes("text-caption opacity-60")
+                    profile_widget_selects.append(profile_select)
 
-            with ui.row().classes("w-full items-center"):
-                profile_name_input = ui.input(
-                    "New profile name",
-                    value="",
-                    placeholder="e.g. indoor net, driving range",
-                ).classes("flex-grow")
+                    ui.button(
+                        icon="refresh",
+                        on_click=_refresh_profile_ui,
+                    ).props("flat round").tooltip("Reload the profile list")
 
-                ui.button(
-                    "SAVE PROFILE",
-                    icon="save",
-                    on_click=save_profile,
-                ).classes("of-md-btn")
+                with ui.row().classes("w-full items-center"):
+                    profile_name_input = ui.input(
+                        "New profile name",
+                        value="",
+                        placeholder="e.g. indoor net, driving range",
+                    ).classes("flex-grow")
 
-            with ui.row().classes("w-full"):
-                ui.button(
-                    "APPLY PROFILE",
-                    icon="download",
-                    on_click=apply_profile,
-                ).classes("of-md-btn flex-grow")
+                    ui.button(
+                        "SAVE PROFILE",
+                        icon="save",
+                        on_click=save_profile,
+                    ).classes("of-md-btn")
 
-                ui.button(
-                    "DELETE PROFILE",
-                    icon="delete",
-                    on_click=delete_profile,
-                ).props("color=negative").classes("of-md-btn flex-grow")
+                with ui.row().classes("w-full"):
+                    ui.button(
+                        "APPLY PROFILE",
+                        icon="download",
+                        on_click=apply_profile,
+                    ).classes("of-md-btn flex-grow")
+
+                    ui.button(
+                        "DELETE PROFILE",
+                        icon="delete",
+                        on_click=delete_profile,
+                    ).props("color=negative").classes("of-md-btn flex-grow")
+
 
             ui.separator()
 
