@@ -1681,6 +1681,81 @@ async def ops_step_test():
          lambda: start_ops_wizard()),
     ])
 
+# ============================================================
+# Header battery indicator
+# ============================================================
+
+battery_ui = {"row": None, "icon": None, "label": None}
+
+def _battery_icon_name(percent, external_power):
+    """Material battery icon matching the level and power state."""
+
+    if external_power:
+        return "battery_charging_full"
+
+    if percent >= 95:
+        return "battery_full"
+
+    tiers = (
+        (85, "battery_6_bar"),
+        (70, "battery_5_bar"),
+        (55, "battery_4_bar"),
+        (40, "battery_3_bar"),
+        (25, "battery_2_bar"),
+        (10, "battery_1_bar"),
+    )
+
+    for threshold, name in tiers:
+        if percent >= threshold:
+            return name
+
+    return "battery_0_bar"
+
+async def refresh_battery_icon():
+    """Probe the UPS and update the header battery indicator."""
+
+    row = battery_ui["row"]
+
+    if row is None:
+        return
+
+    data = await _run_hw_check(BATTERY_CHECK_SCRIPT, ["geekworm"], 30)
+
+    available = bool(
+        data and data.get("ok") and data.get("available")
+    )
+
+    try:
+        with row.client:
+            row.set_visibility(available)
+
+    except Exception:
+        pass
+
+    if not available:
+        return
+
+    percent = float(data.get("battery_percent") or 0)
+    external = bool(data.get("external_power"))
+    name = _battery_icon_name(percent, external)
+
+    icon = battery_ui["icon"]
+    label = battery_ui["label"]
+
+    try:
+        with icon.client:
+            icon.set_name(name)
+            icon.style(
+                "color: %s;" % ("#4ade80" if external else
+                                ("#ef4444" if percent <= 15
+                                 else "inherit"))
+            )
+
+    except Exception:
+        pass
+
+    _safe_set(label, f"{percent:.0f}%")
+
 async def run_ops_check():
     """Check OPS243 firmware version and rolling-buffer state."""
 
@@ -6630,6 +6705,16 @@ def build_ui():
 
         ui.space()
 
+        with ui.row().classes(
+            "items-center gap-1 no-wrap"
+        ).set_visibility(False) as battery_row:
+            battery_icon = ui.icon("battery_full").classes("text-xl")
+            battery_label = ui.label("").classes("text-caption")
+
+            battery_ui["row"] = battery_row
+            battery_ui["icon"] = battery_icon
+            battery_ui["label"] = battery_label
+
         # Client-side toggle, mirroring OpenFlight's theme switch;
         # js_handler without emit() keeps the server out of it.
         ui.button(
@@ -6748,6 +6833,8 @@ def build_ui():
             ui.timer(10.0, refresh_status)
             ui.timer(5.0, check_update, once=True)
             ui.timer(900.0, check_update)
+            ui.timer(3.0, refresh_battery_icon, once=True)
+            ui.timer(120.0, refresh_battery_icon)
 
             profile_widget_selects.insert(0, dash_profile_select)
 
