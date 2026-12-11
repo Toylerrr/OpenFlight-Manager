@@ -8030,6 +8030,43 @@ KEYBOARD_JS = """
         });
     }
 
+    function bringToTop(el) {
+        // Park the field just below the fixed header: on the small
+        // kiosk display, centering hides it behind the keyboard.
+        try {
+            var header = document.querySelector('.q-header');
+            var headerBottom = header
+                ? header.getBoundingClientRect().bottom : 0;
+
+            var node = el.parentElement;
+            var scroller = document.scrollingElement;
+
+            while (node && node !== document.documentElement) {
+                var style = getComputedStyle(node);
+
+                if (/(auto|scroll|overlay)/.test(style.overflowY)
+                        && node.scrollHeight > node.clientHeight + 4) {
+                    scroller = node;
+                    break;
+                }
+
+                node = node.parentElement;
+            }
+
+            var delta = el.getBoundingClientRect().top
+                - (headerBottom + 16);
+
+            if (Math.abs(delta) > 4) {
+                if (scroller === document.scrollingElement) {
+                    window.scrollBy(0, delta);
+                } else {
+                    scroller.scrollTop += delta;
+                }
+            }
+
+        } catch (e) {}
+    }
+
     function show() {
         if (!root) {
             build();
@@ -8042,10 +8079,8 @@ KEYBOARD_JS = """
 
         if (target) {
             setTimeout(function () {
-                try {
-                    target.scrollIntoView({ block: 'center' });
-                } catch (e) {}
-            }, 250);
+                bringToTop(target);
+            }, 300);
         }
     }
 
