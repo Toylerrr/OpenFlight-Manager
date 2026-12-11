@@ -8100,6 +8100,10 @@ KEYBOARD_JS = """
                 return;
 
             case 'HIDE':
+                if (target) {
+                    target.blur();
+                }
+
                 hide();
                 return;
 
@@ -8153,20 +8157,40 @@ KEYBOARD_JS = """
         }
     });
 
-    document.addEventListener('focusout', function (event) {
-        var next = event.relatedTarget;
-
-        if (next && root && root.contains(next)) {
+    // Tapping a field that ALREADY has focus fires no focusin (the
+    // HIDE key leaves it focused), so a plain click also opens the
+    // keyboard. The scroll shim suppresses clicks that end drags,
+    // so scrolling never pops the keyboard by accident.
+    document.addEventListener('click', function (event) {
+        if (!enabled) {
             return;
         }
 
-        if (isEditable(event.target) && event.target === target) {
-            setTimeout(function () {
-                if (document.activeElement !== target) {
-                    hide();
-                }
-            }, 150);
+        if (isEditable(event.target)) {
+            target = event.target;
+            show();
         }
+    });
+
+    document.addEventListener('focusout', function (event) {
+        if (!isEditable(event.target)) {
+            return;
+        }
+
+        // Focus may be moving to ANOTHER editable field (tap a
+        // different input): keep the keyboard up and follow it.
+        // Only hide when nothing editable holds focus.
+        setTimeout(function () {
+            var active = document.activeElement;
+
+            if (isEditable(active)) {
+                target = active;
+                show();
+                return;
+            }
+
+            hide();
+        }, 250);
     });
 
     window.OFtoggleKeyboard = function () {
