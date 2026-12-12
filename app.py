@@ -2274,6 +2274,22 @@ async def run_camera_check():
             "OpenFlight venv not found. Run setup first.",
             type="negative",
         )
+
+
+async def reset_camera_exposure():
+    """Delete the per‑camera exposure override file.
+    The OpenFlight UI writes camera‑exposure.json under the user's
+    config directory; removing it forces the defaults to be used.
+    """
+    path = pathlib.Path.home() / ".config" / "openflight" / "camera-exposure.json"
+    try:
+        path.unlink(missing_ok=True)
+        notify("Camera exposure config removed.", type="positive")
+        log(f"Removed {path}")
+    except Exception as e:
+        log(f"Failed to remove {path}: {e}")
+        notify(f"Could not delete config: {e}", type="negative")
+
         return
 
     log("Checking camera driver...")
@@ -7071,6 +7087,12 @@ def build_ui():
             )
 
             camera_result_label = ui.label("").classes(
+
+ui.button(
+    "RESET CAMERA EXPOSURE",
+    icon="refresh",
+    on_click=reset_camera_exposure,
+).classes("of-md-btn w-full")
                 "text-caption of-footer"
             ).style(
                 "white-space: pre-wrap; width: 100%;"
