@@ -55,6 +55,7 @@ SOURCE = ROOT / "source"
 CONFIG = ROOT / "config"
 LOGS = ROOT / "logs"
 BACKUPS = ROOT / "backups"
+PROFILES_DIR = ROOT / "profiles"
 
 SETTINGS_FILE = CONFIG / "settings.json"
 LOG_FILE = LOGS / "manager.log"
@@ -125,7 +126,7 @@ def _manager_repo_api():
 
     return f"https://api.github.com/repos/{match.group(1)}"
 
-for directory in (ROOT, CONFIG, LOGS, BACKUPS):
+for directory in (ROOT, CONFIG, LOGS, BACKUPS, PROFILES_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
 # ============================================================
@@ -1679,6 +1680,81 @@ async def ops_step_test():
         ("RUN AGAIN", "refresh",
          lambda: start_ops_wizard()),
     ])
+
+# ============================================================
+# Header battery indicator
+# ============================================================
+
+battery_ui = {"row": None, "icon": None, "label": None}
+
+def _battery_icon_name(percent, external_power):
+    """Material battery icon matching the level and power state."""
+
+    if external_power:
+        return "battery_charging_full"
+
+    if percent >= 95:
+        return "battery_full"
+
+    tiers = (
+        (85, "battery_6_bar"),
+        (70, "battery_5_bar"),
+        (55, "battery_4_bar"),
+        (40, "battery_3_bar"),
+        (25, "battery_2_bar"),
+        (10, "battery_1_bar"),
+    )
+
+    for threshold, name in tiers:
+        if percent >= threshold:
+            return name
+
+    return "battery_0_bar"
+
+async def refresh_battery_icon():
+    """Probe the UPS and update the header battery indicator."""
+
+    row = battery_ui["row"]
+
+    if row is None:
+        return
+
+    data = await _run_hw_check(BATTERY_CHECK_SCRIPT, ["geekworm"], 30)
+
+    available = bool(
+        data and data.get("ok") and data.get("available")
+    )
+
+    try:
+        with row.client:
+            row.set_visibility(available)
+
+    except Exception:
+        pass
+
+    if not available:
+        return
+
+    percent = float(data.get("battery_percent") or 0)
+    external = bool(data.get("external_power"))
+    name = _battery_icon_name(percent, external)
+
+    icon = battery_ui["icon"]
+    label = battery_ui["label"]
+
+    try:
+        with icon.client:
+            icon.set_name(name)
+            icon.style(
+                "color: %s;" % ("#4ade80" if external else
+                                ("#ef4444" if percent <= 15
+                                 else "inherit"))
+            )
+
+    except Exception:
+        pass
+
+    _safe_set(label, f"{percent:.0f}%")
 
 async def run_ops_check():
     """Check OPS243 firmware version and rolling-buffer state."""
@@ -4841,6 +4917,296 @@ def settings_diff_lines(incoming):
 
     return lines
 
+# ============================================================
+# Running profiles
+# ============================================================
+#
+# Named snapshots of the shooting configuration. A profile captures
+# everything that changes between rigs' use cases (radar, trigger,
+# flags) but deliberately excludes machine-level keys: the web port,
+# the OpenFlight branch and the dev repository URLs. Applying a
+# profile switches the live configuration in one tap; the QR share
+# stays tied to the configuration that is currently active.
+
+PROFILE_EXCLUDED_KEYS = (
+    "branch", "web_port", "openflight_repo", "manager_repo",
+)
+
+def _profile_path(name):
+    return PROFILES_DIR / f"{name}.json"
+
+def list_profiles():
+    """Sorted profile names found on disk."""
+
+    try:
+        return sorted(
+            path.stem for path in PROFILES_DIR.glob("*.json")
+        )
+
+    except OSError:
+        return []
+
+def profile_snapshot():
+    """The current settings minus the machine-level keys."""
+
+    return {
+        key: value
+        for key, value in settings.items()
+        if key not in PROFILE_EXCLUDED_KEYS
+    }
+
+def _profile_name_valid(name):
+    import re
+
+    return bool(name) and bool(
+        re.fullmatch(r"[\w\-().][\w \-().]{0,63}", name)
+    )
+
+async def save_profile():
+    """Snapshot the current configuration under the given name."""
+
+    name = (profile_name_input.value or "").strip()
+
+    if not _profile_name_valid(name):
+        notify(
+            "Profile name: use letters, numbers, spaces, dots, "
+            "dashes or parentheses.",
+            type="warning",
+        )
+        return
+
+    pending_error = flush_pending_settings()
+
+    if pending_error:
+        ui.notify(
+            f"Blocked: {pending_error}",
+            type="negative",
+            timeout=0,
+            close_button="Dismiss",
+        )
+        return
+
+    existed = _profile_path(name).exists()
+
+    try:
+        _profile_path(name).write_text(
+            json.dumps(profile_snapshot(), indent=2),
+            encoding="utf-8",
+        )
+
+    except OSError as io_error:
+        log(f"Profile save failed: {io_error}")
+
+        notify(
+            "Profile save failed. Check logs.",
+            type="negative",
+        )
+        return
+
+    log(f"Profile {'overwritten' if existed else 'saved'}: {name}")
+
+    notify(
+        f"Profile {name} "
+        + ("overwritten" if existed else "saved")
+        + ".",
+        type="positive",
+        timeout=4,
+    )
+
+    _refresh_profile_ui()
+
+def _profile_apply_merged(merged, applied_name):
+    """Replace the per-profile keys and refresh the whole UI."""
+
+    for key, value in merged.items():
+        # machine-level keys (branch, ports, repo URLs) survive a
+        # profile switch: they belong to the rig, not the profile.
+        if key in PROFILE_EXCLUDED_KEYS:
+            continue
+
+        settings[key] = value
+
+    save_settings()
+    _apply_settings_to_widgets()
+    update_config_summary()
+
+async def apply_profile():
+    """Switch the live configuration to the Settings-tab selection."""
+
+    await apply_profile_by_name(profile_select.value)
+
+async def apply_profile_by_name(name):
+    """Switch the live configuration to the named profile."""
+
+    if not name:
+        notify("Pick a profile first.", type="info", timeout=3)
+        return
+
+    pending_error = flush_pending_settings()
+
+    if pending_error:
+        ui.notify(
+            f"Blocked: {pending_error}",
+            type="negative",
+            timeout=0,
+            close_button="Dismiss",
+        )
+        return
+
+    try:
+        profile = json.loads(
+            _profile_path(name).read_text(encoding="utf-8")
+        )
+
+    except (OSError, json.JSONDecodeError) as io_error:
+        log(f"Profile read failed ({name}): {io_error}")
+
+        notify(
+            "Could not read that profile.",
+            type="negative",
+        )
+        return
+
+    if not isinstance(profile, dict):
+        notify("That profile file is not valid.", type="negative")
+        return
+
+    merged = _sanitize_imported_settings({**settings, **profile})
+
+    if merged is None:
+        notify("That profile file is not valid.", type="negative")
+        return
+
+    changes = settings_diff_lines(merged)
+
+    if not changes:
+        notify(
+            f"{name} matches the current configuration.",
+            type="info",
+            timeout=4,
+        )
+        return
+
+    confirm = ui.dialog().props("persistent")
+
+    with confirm, ui.card().classes("of-qr-card"):
+        ui.label(
+            f"Applying {name} changes "
+            f"{len(changes)} setting"
+            + ("" if len(changes) == 1 else "s") + ":"
+        ).classes("of-section text-caption")
+
+        with ui.scroll_area().classes("of-diff-scroll"):
+            for line in changes:
+                ui.label(line).classes(
+                    "text-caption font-mono of-diff-line"
+                )
+
+        with ui.row().classes("w-full"):
+            ui.button(
+                "DISCARD",
+                icon="block",
+                on_click=lambda: confirm.submit(False),
+            ).classes("of-md-btn flex-grow").props("color=negative")
+
+            ui.button(
+                "APPLY",
+                icon="download",
+                on_click=lambda: confirm.submit(True),
+            ).classes("of-md-btn flex-grow").props("color=positive")
+
+    approved = await confirm
+
+    if approved is not True:
+        notify("Profile switch discarded.", type="info", timeout=3)
+        return
+
+    await _profile_apply_merged(merged, name)
+
+    log(f"Profile applied: {name} ({len(changes)} changes).")
+
+    notify(f"Profile {name} applied.", type="positive", timeout=4)
+
+def delete_profile():
+    """Remove the selected profile file from the rig."""
+
+    name = profile_select.value
+
+    if not name:
+        notify("Pick a profile first.", type="info", timeout=3)
+        return
+
+    def do_delete():
+        target = _profile_path(name)
+
+        try:
+            target.unlink(missing_ok=True)
+
+        except OSError as io_error:
+            log(f"Profile delete failed: {io_error}")
+
+            notify("Profile delete failed. Check logs.", type="negative")
+            return
+
+        log(f"Profile deleted: {name}")
+
+        notify(f"Profile {name} deleted.", type="positive", timeout=4)
+        _refresh_profile_ui()
+
+    confirm = ui.dialog().props("persistent")
+
+    with confirm, ui.card().classes("of-qr-card"):
+        ui.label(
+            f"Delete profile {name} from this rig?"
+        ).classes("of-section text-caption")
+
+        with ui.row().classes("w-full"):
+            ui.button(
+                "KEEP",
+                icon="block",
+                on_click=lambda: confirm.submit(False),
+            ).classes("of-md-btn flex-grow")
+
+            ui.button(
+                "DELETE",
+                icon="delete",
+                on_click=lambda: confirm.submit(True),
+            ).props("color=negative").classes("of-md-btn flex-grow")
+
+    async def run_confirm():
+        return await confirm
+
+    def wrapped():
+        import asyncio as _asyncio
+
+        approved = _asyncio.ensure_future(run_confirm())
+
+        _asyncio.get_event_loop().run_until_complete(approved)
+
+    threading.Thread(target=wrapped, daemon=True).start()
+
+# Every profile select widget across pages, filled by build_ui.
+profile_widget_selects = []
+
+def _refresh_profile_ui():
+    """Reload every profile select's options from disk."""
+
+    for select in profile_widget_selects:
+        if select is None:
+            continue
+
+        try:
+            with select.client:
+                select.options = list_profiles()
+
+                if select.value not in select.options:
+                    select.value = None
+
+                select.update()
+
+        except Exception:
+            pass
+
 def _sanitize_imported_settings(data):
     """Validate an exported settings dict.
 
@@ -5522,7 +5888,7 @@ LAUNCHER_DESKTOP = """\
 Type=Application
 Name=OpenFlight Manager
 Comment=Downloads (once) and starts the OpenFlight Control Center
-Exec=/bin/sh -c 'T="$HOME/.openflight"; LOG="$T/logs"; BASE="https://github.com/Toylerrr/OpenFlight-Manager"; URL="$BASE/releases/latest/download/openflight-manager-linux-arm64.tar.gz"; ICON="$BASE/raw/main/photos/manager-logo.png"; BIN="$T/openflight-manager/openflight-manager"; mkdir -p "$T" "$LOG"; if ! [ -x "$BIN" ]; then echo "[$(date +%%T)] downloading $URL" >> "$LOG/desktop.log"; curl -fsSL "$URL" -o "$T/part" && chmod +x "$T/part" && mv -f "$T/part" "$BIN" || { notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%%T)] download from $URL failed" >> "$LOG/desktop.log"; exit 1; }; mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps"; curl -fsSL "$ICON" -o "$HOME/.local/share/icons/hicolor/256x256/apps/openflight-manager.png" || true; echo "[$(date +%%T)] installed from $URL" >> "$LOG/desktop.log"; fi; exec "$BIN"'
+Exec=/bin/sh -c 'T="$HOME/.openflight"; LOG="$T/logs"; BASE="https://github.com/Toylerrr/OpenFlight-Manager"; URL="$BASE/releases/latest/download/openflight-manager-linux-arm64.tar.gz"; ICON="$BASE/raw/main/photos/manager-logo.png"; BIN="$T/openflight-manager/openflight-manager"; mkdir -p "$T" "$LOG"; if ! [ -x "$BIN" ]; then echo "[$(date +%%T)] downloading $URL" >> "$LOG/desktop.log"; a=0; until curl -fsSL "$URL" -o "$T/part" && [ -s "$T/part" ]; do a=$((a+1)); if [ "$a" -ge 3 ]; then notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%%T)] download from $URL failed after 3 attempts" >> "$LOG/desktop.log"; rm -f "$T/part"; exit 1; fi; echo "[$(date +%%T)] download attempt $a failed; retrying in 5 s" >> "$LOG/desktop.log"; sleep 5; done; chmod +x "$T/part" && mv -f "$T/part" "$BIN" || { echo "[$(date +%%T)] install step failed" >> "$LOG/desktop.log"; exit 1; }; mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps"; curl -fsSL "$ICON" -o "$HOME/.local/share/icons/hicolor/256x256/apps/openflight-manager.png" || true; echo "[$(date +%%T)] installed from $URL" >> "$LOG/desktop.log"; fi; exec "$BIN"'
 TryExec=curl
 Terminal=false
 Icon=openflight-manager
@@ -5849,6 +6215,7 @@ def build_ui():
     global trigger_input, iwr_checkbox, ble_checkbox, mock_checkbox
     global web_port_input, extra_args_input
     global openflight_repo_input, manager_repo_input
+    global profile_select, profile_name_input, dash_profile_select
     global log_textarea
     global iwr_result_label
     global ops_result_label, battery_result_label, camera_result_label
@@ -6338,6 +6705,16 @@ def build_ui():
 
         ui.space()
 
+        with ui.row().classes(
+            "items-center gap-1 no-wrap"
+        ).set_visibility(False) as battery_row:
+            battery_icon = ui.icon("battery_full").classes("text-xl")
+            battery_label = ui.label("").classes("text-caption")
+
+            battery_ui["row"] = battery_row
+            battery_ui["icon"] = battery_icon
+            battery_ui["label"] = battery_label
+
         # Client-side toggle, mirroring OpenFlight's theme switch;
         # js_handler without emit() keeps the server out of it.
         ui.button(
@@ -6352,6 +6729,21 @@ def build_ui():
             "click",
             js_handler="""
                 () => window.OFtoggleTheme();
+            """,
+        )
+
+        ui.button(
+            icon="keyboard",
+        ).props(
+            "flat round"
+        ).tooltip(
+            "Show / hide the on-screen keyboard"
+        ).classes(
+            "of-header-keyboard"
+        ).on(
+            "click",
+            js_handler="""
+                () => window.OFtoggleKeyboard();
             """,
         )
 
@@ -6399,6 +6791,25 @@ def build_ui():
                     on_click=run_manager_close,
                 ).classes("of-md-btn").set_visibility(False)
 
+            with ui.row().classes("w-full items-center"):
+                ui.label("Profile:").classes(
+                    "text-caption opacity-60"
+                )
+
+                dash_profile_select = ui.select(
+                    list_profiles(),
+                    label="Quick swap",
+                    value=None,
+                ).classes("flex-grow")
+
+                ui.button(
+                    "SWAP",
+                    icon="swap_horiz",
+                    on_click=lambda **_kw: apply_profile_by_name(
+                        dash_profile_select.value
+                    ),
+                ).classes("of-md-btn")
+
             ui.button(
                 "START",
                 icon="play_arrow",
@@ -6422,6 +6833,10 @@ def build_ui():
             ui.timer(10.0, refresh_status)
             ui.timer(5.0, check_update, once=True)
             ui.timer(900.0, check_update)
+            ui.timer(3.0, refresh_battery_icon, once=True)
+            ui.timer(120.0, refresh_battery_icon)
+
+            profile_widget_selects.insert(0, dash_profile_select)
 
             # Faint provenance line at the bottom of the dashboard.
             dashboard_footer["line"] = ui.label("").classes(
@@ -6698,6 +7113,59 @@ def build_ui():
         # --------------------------------------------------------
 
         with ui.tab_panel(settings_tab):
+
+            with ui.expansion(
+                "PROFILES", icon="style"
+            ).classes("w-full"):
+
+                ui.label(
+                    "APPLY switches the whole shooting configuration in "
+                    "one confirmed step; DELETE removes the profile from "
+                    "the rig. Save yours with the field below."
+                ).classes("text-caption opacity-60")
+
+                with ui.row().classes("w-full items-center"):
+                    profile_select = ui.select(
+                        list_profiles(),
+                        label="Saved profile",
+                        value=None,
+                    ).classes("flex-grow")
+
+                    profile_widget_selects.append(profile_select)
+
+                    ui.button(
+                        icon="refresh",
+                        on_click=_refresh_profile_ui,
+                    ).props("flat round").tooltip("Reload the profile list")
+
+                with ui.row().classes("w-full items-center"):
+                    profile_name_input = ui.input(
+                        "New profile name",
+                        value="",
+                        placeholder="e.g. indoor net, driving range",
+                    ).classes("flex-grow")
+
+                    ui.button(
+                        "SAVE PROFILE",
+                        icon="save",
+                        on_click=save_profile,
+                    ).classes("of-md-btn")
+
+                with ui.row().classes("w-full"):
+                    ui.button(
+                        "APPLY PROFILE",
+                        icon="download",
+                        on_click=apply_profile,
+                    ).classes("of-md-btn flex-grow")
+
+                    ui.button(
+                        "DELETE PROFILE",
+                        icon="delete",
+                        on_click=delete_profile,
+                    ).props("color=negative").classes("of-md-btn flex-grow")
+
+
+            ui.separator()
 
             ui.label("DEFAULTS").classes(
                 "of-section text-subtitle1 font-bold"
@@ -7396,12 +7864,403 @@ TOUCH_SCROLL_JS = """
 })();
 """
 
+KEYBOARD_JS = """
+(function () {
+    if (window.OFtoggleKeyboard) {
+        return;
+    }
+
+    var ENABLED_KEY = 'openflight.keyboard';
+    var enabled = localStorage.getItem(ENABLED_KEY) !== 'off';
+    var target = null;
+    var shifted = false;
+    var root = null;
+
+    var LAYOUT = [
+        ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '_'],
+        ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '@', '.'],
+        ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', '/', ':'],
+        ['SHIFT', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '?', 'DEL'],
+        ['SPACE', 'ENTER', 'HIDE'],
+    ];
+
+    var WIDE = ['SHIFT', 'SPACE', 'ENTER', 'DEL', 'HIDE'];
+
+    function isEditable(el) {
+        if (!el || !el.tagName) {
+            return false;
+        }
+
+        var tag = el.tagName.toLowerCase();
+
+        if (tag !== 'input' && tag !== 'textarea') {
+            return false;
+        }
+
+        if (el.readOnly || el.disabled) {
+            return false;
+        }
+
+        if (tag === 'input') {
+            var type = (el.type || 'text').toLowerCase();
+
+            if (['checkbox', 'radio', 'file', 'range', 'color', 'date',
+                 'datetime-local', 'month', 'time', 'week'].indexOf(type)
+                >= 0) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    function injectStyle() {
+        if (document.getElementById('of-kb-style')) {
+            return;
+        }
+
+        var style = document.createElement('style');
+        style.id = 'of-kb-style';
+        style.textContent = [
+            '.of-keys { position: fixed; left: 0; right: 0; bottom: 0;',
+            '  z-index: 9999; display: none;',
+            '  background: var(--of-surface, #16181a);',
+            '  border-top: 1px solid var(--of-border-soft, #333);',
+            '  padding: 6px 8px calc(10px + env(safe-area-inset-bottom));',
+            '  touch-action: manipulation; }',
+            '.of-keys.of-show { display: block; }',
+            '.of-krow { display: flex; gap: 4px; margin: 4px 0;',
+            '  justify-content: center; }',
+            '.of-key { flex: 1 1 0; min-width: 28px; height: 44px;',
+            '  border-radius: 4px;',
+            '  border: 1px solid var(--of-border-soft, #333);',
+            '  background: var(--of-bg, #0e0f10);',
+            '  color: var(--of-text, #fff);',
+            '  font-size: 16px; font-weight: 600; cursor: pointer;',
+            '  user-select: none; -webkit-user-select: none; }',
+            '.of-key.of-wide { flex: 3 1 0; font-size: 13px; }',
+            '.of-key.of-shift { border-color: var(--of-accent, #d4af37); }',
+            '.of-key:active { background: var(--of-accent, #d4af37);',
+            '  color: var(--of-accent-fg, #0b0b0c); }',
+            '.of-keys { user-select: none; -webkit-user-select: none; }',
+            'body.of-kb-open .nicegui-content {',
+            '  padding-bottom: 300px !important; }',
+        ].join('\\n');
+
+        document.head.appendChild(style);
+    }
+
+    function build() {
+        injectStyle();
+
+        root = document.createElement('div');
+        root.className = 'of-keys';
+        root.setAttribute('role', 'group');
+        root.setAttribute('aria-label', 'On-screen keyboard');
+
+        // Keep the focused field focused when tapping a key.
+        root.addEventListener('mousedown', function (event) {
+            event.preventDefault();
+        }, true);
+        root.addEventListener('pointerdown', function (event) {
+            event.preventDefault();
+        }, true);
+
+        LAYOUT.forEach(function (row) {
+            var rowEl = document.createElement('div');
+            rowEl.className = 'of-krow';
+
+            row.forEach(function (key) {
+                var btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'of-key';
+
+                if (WIDE.indexOf(key) >= 0) {
+                    btn.classList.add('of-wide');
+                }
+
+                if (key === 'SHIFT') {
+                    btn.classList.add('of-shift');
+                }
+
+                btn.textContent = label(key);
+
+                btn.addEventListener('click', function () {
+                    press(key, btn);
+                });
+
+                rowEl.appendChild(btn);
+            });
+
+            root.appendChild(rowEl);
+        });
+
+        document.body.appendChild(root);
+    }
+
+    function label(key) {
+        switch (key) {
+            case 'DEL': return '⌫';
+            case 'ENTER': return 'ENTER';
+            case 'SPACE': return 'SPACE';
+            case 'HIDE': return 'HIDE';
+            case 'SHIFT': return shifted ? 'SHIFT ▲' : 'SHIFT';
+            default:
+                return shifted && /^[a-z]$/.test(key)
+                    ? key.toUpperCase() : key;
+        }
+    }
+
+    function relabel() {
+        if (!root) {
+            return;
+        }
+
+        var buttons = root.querySelectorAll('.of-key');
+        var index = 0;
+
+        LAYOUT.forEach(function (row) {
+            row.forEach(function (key) {
+                var btn = buttons[index++];
+
+                if (btn) {
+                    btn.textContent = label(key);
+                }
+            });
+        });
+    }
+
+    function bringToTop(el) {
+        // Park the field just below the fixed header: on the small
+        // kiosk display, centering hides it behind the keyboard.
+        try {
+            var header = document.querySelector('.q-header');
+            var headerBottom = header
+                ? header.getBoundingClientRect().bottom : 0;
+
+            var node = el.parentElement;
+            var scroller = document.scrollingElement;
+
+            while (node && node !== document.documentElement) {
+                var style = getComputedStyle(node);
+
+                if (/(auto|scroll|overlay)/.test(style.overflowY)
+                        && node.scrollHeight > node.clientHeight + 4) {
+                    scroller = node;
+                    break;
+                }
+
+                node = node.parentElement;
+            }
+
+            var delta = el.getBoundingClientRect().top
+                - (headerBottom + 16);
+
+            if (Math.abs(delta) > 4) {
+                if (scroller === document.scrollingElement) {
+                    window.scrollBy(0, delta);
+                } else {
+                    scroller.scrollTop += delta;
+                }
+            }
+
+        } catch (e) {}
+    }
+
+    function show() {
+        if (!root) {
+            build();
+        }
+
+        // Rebuild keeps the theme classes fresh and code simple;
+        // only rebuild when hidden to avoid churn while typing.
+        root.classList.add('of-show');
+        document.body.classList.add('of-kb-open');
+
+        if (target) {
+            setTimeout(function () {
+                bringToTop(target);
+            }, 300);
+        }
+    }
+
+    function hide() {
+        if (root) {
+            root.classList.remove('of-show');
+        }
+
+        document.body.classList.remove('of-kb-open');
+    }
+
+    function insert(text) {
+        if (!target) {
+            return;
+        }
+
+        target.focus();
+
+        var start = target.selectionStart;
+        var end = target.selectionEnd;
+
+        if (start === null || start === undefined) {
+            start = target.value.length;
+            end = start;
+        }
+
+        if (shifted && /^[a-z]$/.test(text)) {
+            text = text.toUpperCase();
+        }
+
+        if (typeof target.setRangeText === 'function') {
+            target.setRangeText(text, start, end, 'end');
+        } else {
+            target.value += text;
+        }
+
+        target.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    function press(key, btn) {
+        if (!target) {
+            return;
+        }
+
+        var start;
+        var end;
+
+        switch (key) {
+            case 'SHIFT':
+                shifted = !shifted;
+                relabel();
+                return;
+
+            case 'HIDE':
+                if (target) {
+                    target.blur();
+                }
+
+                hide();
+                return;
+
+            case 'DEL':
+                target.focus();
+                start = target.selectionStart;
+                end = target.selectionEnd;
+
+                if (start === null || start === undefined) {
+                    return;
+                }
+
+                if (start === end && start > 0) {
+                    target.setRangeText('', start - 1, start, 'end');
+                } else {
+                    target.setRangeText('', start, end, 'end');
+                }
+
+                target.dispatchEvent(
+                    new Event('input', { bubbles: true })
+                );
+                return;
+
+            case 'ENTER':
+                target.blur();
+                hide();
+                return;
+
+            case 'SPACE':
+                insert(' ');
+                return;
+
+            default:
+                insert(key);
+        }
+
+        if (shifted && /^[a-z]$/.test(key)) {
+            shifted = false;
+            relabel();
+        }
+    }
+
+    document.addEventListener('focusin', function (event) {
+        if (!enabled) {
+            return;
+        }
+
+        if (isEditable(event.target)) {
+            target = event.target;
+            show();
+        }
+    });
+
+    // Tapping a field that ALREADY has focus fires no focusin (the
+    // HIDE key leaves it focused), so a plain click also opens the
+    // keyboard. The scroll shim suppresses clicks that end drags,
+    // so scrolling never pops the keyboard by accident.
+    document.addEventListener('click', function (event) {
+        if (!enabled) {
+            return;
+        }
+
+        if (isEditable(event.target)) {
+            target = event.target;
+            show();
+        }
+    });
+
+    document.addEventListener('focusout', function (event) {
+        if (!isEditable(event.target)) {
+            return;
+        }
+
+        // Focus may be moving to ANOTHER editable field (tap a
+        // different input): keep the keyboard up and follow it.
+        // Only hide when nothing editable holds focus.
+        setTimeout(function () {
+            var active = document.activeElement;
+
+            if (isEditable(active)) {
+                target = active;
+                show();
+                return;
+            }
+
+            hide();
+        }, 250);
+    });
+
+    window.OFtoggleKeyboard = function () {
+        enabled = !enabled;
+        localStorage.setItem(ENABLED_KEY, enabled ? 'on' : 'off');
+
+        if (enabled) {
+            if (!target || !isEditable(target)) {
+                target = document.querySelector(
+                    'input.q-field__native, input:not([type]), '
+                    + 'input[type=text], textarea'
+                );
+            }
+
+            if (target && isEditable(target)) {
+                show();
+            }
+        } else {
+            hide();
+        }
+    };
+
+    if (enabled && 'ontouchstart' in window) {
+        // Touch kiosks: nothing to do until a field is focused.
+    }
+})();
+"""
+
 @app.on_connect
 async def inject_client_scripts():
     """Apply the stored theme and scroll shim on browser connect."""
 
     ui.run_javascript(THEME_JS)
     ui.run_javascript(TOUCH_SCROLL_JS)
+    ui.run_javascript(KEYBOARD_JS)
 
     # Always-on identity guard: every page carries the build it was
     # served by and reloads itself the moment a DIFFERENT build
