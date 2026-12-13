@@ -4113,6 +4113,395 @@ def save_flag_values():
     return values
 
 # ============================================================
+# OpenFlight cloud uploader
+# ============================================================
+#
+# OpenFlight's `openflight-cloud` uploader keeps its server and its
+# device token in ~/.config/openflight/cloud.json (mode 0600). The
+# manager changes only the endpoint there and pairs through the
+# uploader's own `link` command, so the file stays OpenFlight's. The
+# endpoint is deliberately NOT a manager setting: it never travels
+# in exports, profiles or settings QRs.
+
+CLOUD_CONFIG_PATH = Path.home() / ".config" / "openflight" / "cloud.json"
+
+# OpenFlight's own default, used only when its source cannot be read.
+_CLOUD_ENDPOINT_FALLBACK = "https://flightweb.fly.dev"
+
+_CLOUD_LINK_LINE = re.compile(r"Go to (\S+) and enter code:\s*(\S+)")
+
+# Settings-tab widgets, assigned by build_ui().
+cloud_endpoint_input = None
+cloud_status_label = None
+cloud_link_button = None
+cloud_raw_switch = None
+
+def cloud_default_endpoint():
+    """The upload server OpenFlight uses when none is configured."""
+
+    config_source = SOURCE / "src" / "openflight" / "cloud" / "config.py"
+
+    try:
+        match = re.search(
+            r"""^DEFAULT_ENDPOINT\s*=\s*["']([^"']+)["']""",
+            config_source.read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+
+        if match:
+            return match.group(1).rstrip("/")
+
+    except OSError:
+        pass
+
+    return _CLOUD_ENDPOINT_FALLBACK
+
+def load_cloud_config():
+    """cloud.json as a dict; {} when it is absent or unreadable."""
+
+    try:
+        data = json.loads(CLOUD_CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+    return data if isinstance(data, dict) else {}
+
+def cloud_endpoint_override():
+    """The configured server, or "" when OpenFlight's default applies."""
+
+    endpoint = str(load_cloud_config().get("endpoint") or "")
+    endpoint = endpoint.strip().rstrip("/")
+
+    return "" if endpoint == cloud_default_endpoint() else endpoint
+
+def cloud_endpoint():
+    """The server uploads actually go to."""
+
+    return cloud_endpoint_override() or cloud_default_endpoint()
+
+def _write_cloud_config(data):
+    """Atomically write cloud.json, never world-readable (bearer token)."""
+
+    CLOUD_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    temporary = CLOUD_CONFIG_PATH.with_name(CLOUD_CONFIG_PATH.name + ".tmp")
+
+    descriptor = os.open(
+        str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2)
+        handle.write("\n")
+
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, CLOUD_CONFIG_PATH)
+
+def normalize_cloud_endpoint(value):
+    """A typed server as stored: "" for OpenFlight's default.
+
+    Raises ValueError for anything that is not an http(s) URL.
+    """
+
+    endpoint = (value or "").strip().rstrip("/")
+
+    if endpoint and not endpoint.startswith(("http://", "https://")):
+        raise ValueError(f"Invalid cloud upload server: {endpoint!r}")
+
+    return "" if endpoint == cloud_default_endpoint() else endpoint
+
+def cloud_is_linked():
+    """True when cloud.json holds a device token and id."""
+
+    data = load_cloud_config()
+
+    return bool(data.get("device_token") and data.get("device_id"))
+
+def cloud_server_healthy(endpoint, timeout=6):
+    """True when `endpoint` answers the uploader's health check."""
+
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(
+                f"{endpoint.rstrip('/')}/v1/health",
+                timeout=timeout) as response:
+            return 200 <= response.status < 300
+
+    except Exception:
+        return False
+
+def set_cloud_endpoint(value):
+    """Point the uploader at `value`; blank means OpenFlight's default.
+
+    A device token belongs to the server that issued it, so a real
+    server change clears the link: uploads stop until the rig is
+    linked to the new server. Returns True when the rig was unlinked
+    by the change. Raises ValueError for a URL that is not http(s).
+    """
+
+    endpoint = normalize_cloud_endpoint(value)
+
+    if endpoint == cloud_endpoint_override():
+        return False
+
+    data = load_cloud_config()
+    unlinked = bool(data.get("device_token") or data.get("device_id"))
+
+    if endpoint:
+        data["endpoint"] = endpoint
+    else:
+        data.pop("endpoint", None)   # OpenFlight falls back to its default
+
+    if "device_token" in data or "device_id" in data:
+        data["device_token"] = ""
+        data["device_id"] = ""
+
+    try:
+        _write_cloud_config(data)
+    except OSError as error:
+        raise ValueError(f"Could not save the cloud server: {error}")
+
+    log(f"Cloud upload server set to {endpoint or cloud_default_endpoint()}"
+        + (" (default)" if not endpoint else "")
+        + ("; this rig was unlinked from the previous server."
+           if unlinked else "."))
+
+    return unlinked
+
+def cloud_status_text():
+    """One line on where uploads go and whether this rig is linked."""
+
+    data = load_cloud_config()
+    endpoint = cloud_endpoint()
+
+    if data.get("device_token") and data.get("device_id"):
+        state = "linked"
+
+        if data.get("enabled") is False:
+            state += ", uploads paused"
+
+        return (f"{state.capitalize()} to {endpoint} "
+                f"(device {str(data['device_id'])[:8]})")
+
+    return f"Not linked to {endpoint}. Uploads are off until you link."
+
+def refresh_cloud_status():
+    """Re-read cloud.json into the Settings-tab cloud controls."""
+
+    if cloud_status_label is not None:
+        _safe_set(cloud_status_label, cloud_status_text())
+
+    if cloud_link_button is not None:
+        _safe_set(cloud_link_button,
+                  "RELINK CLOUD" if cloud_is_linked() else "LINK CLOUD")
+
+    if cloud_raw_switch is not None:
+        cloud_raw_switch.set_value(
+            load_cloud_config().get("upload_raw") is True)
+
+async def run_cloud_cli(*arguments, timeout=180):
+    """Run `openflight-cloud <arguments>` in OpenFlight's venv.
+
+    Returns (succeeded, output lines). The uploader never prints the
+    device token, so its output is safe to log and show.
+    """
+
+    python = await asyncio.to_thread(server_python)
+
+    if python is None or not is_installed():
+        return False, ["OpenFlight is not installed."]
+
+    command = [str(python), "-m", "openflight.cloud.cli", *arguments]
+
+    log("$ openflight-cloud " + " ".join(arguments))
+
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            command,
+            cwd=SOURCE,
+            env=child_environment(),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+
+    except subprocess.TimeoutExpired:
+        return False, [f"Timed out after {timeout} s."]
+
+    except OSError as error:
+        return False, [f"Could not run the uploader: {error}"]
+
+    lines = (result.stdout or "").strip().splitlines()
+
+    for line in lines:
+        log(f"[cloud] {line}")
+
+    return result.returncode == 0, lines
+
+async def confirm_action(question, action_label):
+    """A yes/no dialog; True only when the action is confirmed."""
+
+    dialog = ui.dialog().props("persistent")
+
+    with dialog, ui.card().classes("of-qr-card"):
+        ui.label(question).classes("text-body1")
+
+        with ui.row().classes("w-full"):
+            ui.button(
+                "CANCEL", icon="close",
+                on_click=lambda: dialog.submit(False),
+            ).classes("of-md-btn flex-grow")
+
+            ui.button(
+                action_label, icon="check",
+                on_click=lambda: dialog.submit(True),
+            ).classes("of-md-btn flex-grow").props("color=primary")
+
+    return await dialog is True
+
+async def link_cloud(on_finish=None):
+    """Pair this rig with the upload server via `openflight-cloud link`.
+
+    The uploader prints a code and polls the server until the code is
+    approved on its /link page (or expires), then stores the device
+    token itself. The dialog mirrors the code, plus a QR of the /link
+    page so a phone can open it.
+    """
+
+    if not is_installed():
+        notify("Install OpenFlight first.", type="negative")
+        return
+
+    python = await asyncio.to_thread(server_python)
+
+    if python is None:
+        notify("OpenFlight's Python environment is missing. "
+               "Run the setup first.", type="negative")
+        return
+
+    endpoint = cloud_endpoint()
+
+    log(f"Linking this rig to the cloud at {endpoint}...")
+
+    try:
+        proc = await asyncio.to_thread(
+            subprocess.Popen,
+            [str(python), "-u", "-m", "openflight.cloud.cli", "link"],
+            cwd=SOURCE,
+            env=child_environment(),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+        )
+
+    except OSError as error:
+        log(f"Cloud link could not start: {error}")
+        notify("Could not start the cloud link. Check logs.",
+               type="negative")
+        return
+
+    dialog = ui.dialog().props("persistent")
+
+    with dialog, ui.card().classes("of-qr-card"):
+        ui.label("LINK CLOUD").classes(
+            "of-section text-subtitle1 font-bold")
+
+        with ui.row().classes("items-center no-wrap gap-4"):
+            link_qr = ui.image("").classes("of-qr-image").props(
+                "fit=contain")
+            link_qr.set_visibility(False)
+
+            with ui.column().classes("of-qr-text"):
+                code_label = ui.label("").classes(
+                    "text-h4 font-mono font-bold")
+
+                message = ui.label(
+                    f"Contacting {endpoint}..."
+                ).classes("text-caption")
+
+        cancelled = {"on": False}
+
+        def cancel():
+            if proc.poll() is None:
+                cancelled["on"] = True
+                proc.terminate()
+            else:
+                dialog.close()
+
+        close_button = ui.button(
+            "CANCEL", icon="close", on_click=cancel,
+        ).classes("of-md-btn w-full")
+
+    dialog.open()
+
+    last_line = ""
+
+    try:
+        while True:
+            line = await asyncio.to_thread(proc.stdout.readline)
+
+            if not line:
+                break
+
+            text = line.strip()
+
+            if not text:
+                continue
+
+            last_line = text
+            log(f"[cloud] {text}")
+
+            match = _CLOUD_LINK_LINE.search(text)
+
+            if match:
+                link_url, code = match.groups()
+
+                _safe_set(code_label, code)
+                _safe_set(message,
+                          f"Open {link_url} (or scan the QR), sign in "
+                          "and approve this code.")
+
+                try:
+                    link_qr.set_source(
+                        "data:image/png;base64,"
+                        + render_settings_qr(link_url))
+                    link_qr.set_visibility(True)
+                except Exception:
+                    pass   # the code and URL still show
+
+        await asyncio.to_thread(proc.wait)
+
+    except Exception as error:
+        log(f"Cloud link error: {error}")
+
+        if proc.poll() is None:
+            proc.terminate()
+
+    if cancelled["on"]:
+        log("Cloud link cancelled.")
+        dialog.close()
+
+    elif proc.returncode == 0:
+        log("Cloud link complete.")
+
+        _safe_set(message, f"Linked to {endpoint}. Uploads are on.")
+        _safe_set(close_button, "CLOSE")
+
+        notify("This rig is linked to the cloud.", type="positive",
+               timeout=5)
+
+    else:
+        _safe_set(message, f"Not linked: {last_line or 'see Logs'}")
+        _safe_set(close_button, "CLOSE")
+
+    if on_finish is not None:
+        on_finish()
+
+# ============================================================
 # Settings export / import
 # ============================================================
 
@@ -6251,6 +6640,8 @@ def build_ui():
     global trigger_input, iwr_checkbox, ble_checkbox, mock_checkbox
     global web_port_input, extra_args_input
     global openflight_repo_input, manager_repo_input
+    global cloud_endpoint_input, cloud_status_label
+    global cloud_link_button, cloud_raw_switch
     global profile_select, profile_name_input, dash_profile_select
     global log_textarea
     global iwr_result_label
@@ -6461,6 +6852,12 @@ def build_ui():
 
     .of-qr-text {
         max-width: min(42vw, 260px);
+    }
+
+    /* openflight-cloud status/push output: keep its line layout. */
+    .of-cloud-report {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
     }
 
     /* Scanner card: locked size so it never jumps as the
@@ -7567,12 +7964,191 @@ def build_ui():
                     "disables the self-update check."
                 ).classes("text-caption opacity-60")
 
-                # Autosave baseline: must run AFTER every Settings
-                # control exists (moved here from the advanced flags
-                # block, where the DEV section's inputs did not exist
-                # yet and every page load died with a NameError).
-                saved_widget_values.clear()
-                saved_widget_values.update(save_widget_values())
+            with ui.expansion(
+                "DEV - CLOUD UPLOADS", icon="cloud_upload"
+            ).classes("w-full"):
+                ui.label(
+                    "The server OpenFlight's cloud uploader sends "
+                    "sessions to, such as a self-hosted openflight-cloud. "
+                    "Blank uses OpenFlight's default. A new server is "
+                    "saved only when you link to it, since a rig's link "
+                    "belongs to one server."
+                ).classes("text-caption opacity-60")
+
+                cloud_endpoint_input = ui.input(
+                    "Cloud upload server",
+                    value=cloud_endpoint_override(),
+                    placeholder=cloud_default_endpoint(),
+                ).classes("w-full")
+
+                cloud_status_label = ui.label(
+                    cloud_status_text()
+                ).classes("text-caption font-mono")
+
+                async def on_link_cloud():
+                    try:
+                        endpoint = normalize_cloud_endpoint(
+                            cloud_endpoint_input.value)
+                    except ValueError as error:
+                        notify(str(error), type="negative")
+                        return
+
+                    target = endpoint or cloud_default_endpoint()
+                    changing = endpoint != cloud_endpoint_override()
+
+                    if cloud_is_linked():
+                        if changing:
+                            question = (
+                                f"Send uploads to {target}? This rig "
+                                f"is unlinked from {cloud_endpoint()} "
+                                "and must be linked to the new server.")
+                        else:
+                            question = (
+                                f"Link this rig to {target} again? "
+                                "The server will list it as a new "
+                                "device.")
+
+                        if not await confirm_action(question, "LINK"):
+                            return
+
+                    if changing:
+                        # A typo must not cost the current link.
+                        _safe_set(cloud_status_label,
+                                  f"Checking {target}...")
+
+                        healthy = await asyncio.to_thread(
+                            cloud_server_healthy, target)
+
+                        if not healthy:
+                            refresh_cloud_status()
+                            notify(
+                                f"{target} did not answer. Check the "
+                                "address; nothing was changed.",
+                                type="negative",
+                                timeout=0,
+                                close_button="Dismiss",
+                            )
+                            return
+
+                        try:
+                            set_cloud_endpoint(endpoint)
+                        except ValueError as error:
+                            refresh_cloud_status()
+                            notify(str(error), type="negative")
+                            return
+
+                        refresh_cloud_status()
+
+                    await link_cloud(on_finish=refresh_cloud_status)
+
+                cloud_link_button = ui.button(
+                    "RELINK CLOUD" if cloud_is_linked() else "LINK CLOUD",
+                    icon="link",
+                    on_click=on_link_cloud,
+                ).tooltip(
+                    "Pair this rig with the upload server"
+                ).classes("of-md-btn w-full")
+
+                ui.label("UPLOADS").classes(
+                    "of-section text-subtitle2 font-bold")
+
+                cloud_raw_switch = ui.switch(
+                    "Upload raw radar data and IWR6843 dumps (testing)",
+                    value=load_cloud_config().get("upload_raw") is True,
+                ).classes("w-full")
+
+                async def on_raw_change(event):
+                    wanted = bool(event.value)
+
+                    # refresh_cloud_status() also sets this switch;
+                    # only a real change runs the uploader.
+                    if (load_cloud_config().get("upload_raw") is True) \
+                            == wanted:
+                        return
+
+                    ok, lines = await run_cloud_cli(
+                        "raw", "on" if wanted else "off", timeout=60)
+
+                    if not ok:
+                        notify("Could not change raw uploads: "
+                               + (lines[-1] if lines else "see Logs"),
+                               type="negative")
+
+                    else:
+                        notify(
+                            "Raw uploads on. Restart OpenFlight to "
+                            "start saving IWR6843 dumps."
+                            if wanted else "Raw uploads off.",
+                            type="positive",
+                            timeout=5,
+                        )
+
+                    refresh_cloud_status()
+
+                cloud_raw_switch.on_value_change(on_raw_change)
+
+                cloud_report = ui.label("").classes(
+                    "text-caption font-mono of-cloud-report w-full")
+                cloud_report.set_visibility(False)
+
+                def show_cloud_report(lines):
+                    cloud_report.set_text(
+                        "\n".join(lines) or "(no output)")
+                    cloud_report.set_visibility(True)
+
+                async def on_cloud_status():
+                    _safe_set(cloud_report, "Checking...")
+                    cloud_report.set_visibility(True)
+
+                    _ok, lines = await run_cloud_cli("status", timeout=60)
+
+                    show_cloud_report(lines)
+                    refresh_cloud_status()
+
+                async def on_cloud_push():
+                    if not cloud_is_linked():
+                        notify("Link this rig first.", type="warning")
+                        return
+
+                    _safe_set(cloud_report, "Uploading...")
+                    cloud_report.set_visibility(True)
+
+                    ok, lines = await run_cloud_cli("push", timeout=900)
+
+                    show_cloud_report(lines)
+                    refresh_cloud_status()
+
+                    if not ok:
+                        notify("Upload stopped: "
+                               + (lines[-1] if lines else "see Logs"),
+                               type="negative",
+                               timeout=0,
+                               close_button="Dismiss")
+
+                with ui.row().classes("w-full"):
+                    ui.button(
+                        "UPLOAD STATUS",
+                        icon="fact_check",
+                        on_click=on_cloud_status,
+                    ).tooltip(
+                        "Sessions pending, parked or failed"
+                    ).classes("of-md-btn flex-grow")
+
+                    ui.button(
+                        "UPLOAD NOW",
+                        icon="cloud_upload",
+                        on_click=on_cloud_push,
+                    ).tooltip(
+                        "Send unpushed sessions without waiting for "
+                        "the timer"
+                    ).classes("of-md-btn flex-grow")
+
+            # Autosave baseline: must run AFTER every Settings
+            # control exists (moved here from the advanced flags
+            # block, where the DEV sections' inputs did not exist
+            # yet and every page load died with a NameError).
+            saved_widget_values.clear()
+            saved_widget_values.update(save_widget_values())
 
         # --------------------------------------------------------
         # Logs
