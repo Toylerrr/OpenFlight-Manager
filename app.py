@@ -4092,6 +4092,58 @@ def apply_configuration():
 # Advanced flag UI
 # ============================================================
 
+def iwr6843_config_default():
+    """OpenFlight's default --iwr6843-config, or "" if unreadable."""
+
+    try:
+        match = re.search(
+            r"""^DEFAULT_IWR6843_CONFIG\s*=\s*["']([^"']+)["']""",
+            (SOURCE / "src" / "openflight" / "iwr6843" / "monitor.py")
+            .read_text(encoding="utf-8"),
+            re.MULTILINE,
+        )
+
+    except OSError:
+        return ""
+
+    return match.group(1) if match else ""
+
+def iwr6843_config_options(current=""):
+    """Picker options: Default, every config/iwr6843_*.cfg, `current`.
+
+    Values are the repo-relative paths the flag takes (start-kiosk.sh
+    runs the server from the OpenFlight checkout), the same list
+    OpenFlight's own firmware checks offer. A custom path that is not
+    in the folder stays selectable.
+    """
+
+    default = iwr6843_config_default()
+
+    options = {
+        "": f"Default ({Path(default).name})" if default else "Default",
+    }
+
+    try:
+        for path in sorted((SOURCE / "config").glob("iwr6843_*.cfg")):
+            options[f"config/{path.name}"] = path.name
+    except OSError:
+        pass
+
+    if current and current not in options:
+        options[current] = f"{current} (custom)"
+
+    return options
+
+def set_iwr6843_config_value(widget, value):
+    """Select `value` in the picker, adding it first if it is new."""
+
+    value = value or ""
+
+    if value not in widget.options:
+        widget.set_options(iwr6843_config_options(value))
+
+    widget.value = value
+
 def create_flag_input(key, kind, hint, choices=None):
     """Create one advanced-flag control in the Settings tab."""
 
@@ -4125,6 +4177,27 @@ def create_flag_input(key, kind, hint, choices=None):
                 label,
                 value=saved,
             ).classes("w-full")
+
+        elif key == "iwr6843_config":
+            # A text flag shown as a picker of the checkout's cfgs.
+            # Typing still adds a custom path; the stored value stays
+            # the plain path, so QRs and the command are unchanged.
+            widget = ui.select(
+                iwr6843_config_options(saved or ""),
+                label=label,
+                value=saved or "",
+                with_input=True,
+                new_value_mode="add-unique",
+            ).classes("w-full")
+
+            def refresh_config_options(_event=None, picker=widget):
+                # Re-list on open: an OpenFlight update can add cfgs.
+                picker.set_options(
+                    iwr6843_config_options(picker.value or ""),
+                    value=picker.value or "",
+                )
+
+            widget.on("popup-show", refresh_config_options)
 
         else:
             widget = ui.input(
@@ -5835,6 +5908,10 @@ def _apply_settings_to_widgets():
 
                 elif kind == "choice":
                     widget.value = value if value else ""
+
+                elif key == "iwr6843_config":
+                    # A picker rejects values it does not list.
+                    set_iwr6843_config_value(widget, value)
 
                 elif value in (None, ""):
                     widget.value = (
