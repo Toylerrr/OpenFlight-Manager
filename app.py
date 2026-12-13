@@ -865,13 +865,19 @@ def _uv_sync_camera_extra_command():
     ]
 
 
-async def ensure_camera_packages():
-    """Make cv2 + picamera2 simply work: probe, install if missing."""
+def _uv_pip_install_zxing_command(python):
+    """Add the ZXing-C++ QR decoder to the OpenFlight venv."""
 
-    python = await asyncio.to_thread(server_python)
+    return [
+        bash_executable(), "-c",
+        'export PATH="$HOME/.local/bin:$PATH"; '
+        'uv pip install --quiet --python "$1" zxing-cpp',
+        "_", str(python),
+    ]
 
-    if python is None:
-        return None
+
+async def _venv_can_import(python, modules):
+    """True when the venv imports every module, the scan script's way."""
 
     # Probe exactly the way the scan script imports: the system
     # dist-packages path must be exposed, or picamera2 (an OS
@@ -881,7 +887,7 @@ async def ensure_camera_packages():
         'dist = "/usr/lib/python3/dist-packages"\n'
         "if dist not in sys.path:\n"
         "    sys.path.append(dist)\n"
-        "import cv2, picamera2\n"
+        f"import {', '.join(modules)}\n"
     )
 
     # env=child_environment(): the frozen app sets LD_LIBRARY_PATH
@@ -891,49 +897,64 @@ async def ensure_camera_packages():
     # endless "packages missing" loop while every import actually
     # works. Scrubbing the inherited env is what the QR capture
     # subprocess already does.
-    probe = await asyncio.to_thread(
-        subprocess.run,
-        [str(python), "-I", "-c", probe_code],
-        cwd=SOURCE,
-        env=child_environment(),
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        timeout=60,
-    )
+    try:
+        probe = await asyncio.to_thread(
+            subprocess.run,
+            [str(python), "-I", "-c", probe_code],
+            cwd=SOURCE,
+            env=child_environment(),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+        )
 
-    if probe.returncode == 0:
-        return python
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
-    log("Camera packages missing - installing automatically...")
+    return probe.returncode == 0
 
-    await run_command(
-        _uv_sync_camera_extra_command(),
-        cwd=SOURCE,
-        timeout=600,
-    )
 
-    # env=child_environment(): the frozen app sets LD_LIBRARY_PATH
-    # to its extraction dir, and -I ignores PYTHON* variables but
-    # NOT the loader path - the venv's cv2 would try to load the
-    # bundle's libraries and fail, sending the installer into an
-    # endless "packages missing" loop while every import actually
-    # works. Scrubbing the inherited env is what the QR capture
-    # subprocess already does.
-    probe = await asyncio.to_thread(
-        subprocess.run,
-        [str(python), "-I", "-c", probe_code],
-        cwd=SOURCE,
-        env=child_environment(),
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        timeout=60,
-    )
+async def ensure_camera_packages():
+    """Make cv2 + picamera2 (+ ZXing-C++) work: probe, install if missing."""
 
-    return python if probe.returncode == 0 else None
+    python = await asyncio.to_thread(server_python)
+
+    if python is None:
+        return None
+
+    if not await _venv_can_import(python, ("cv2", "picamera2")):
+        log("Camera packages missing - installing automatically...")
+
+        await run_command(
+            _uv_sync_camera_extra_command(),
+            cwd=SOURCE,
+            timeout=600,
+        )
+
+        if not await _venv_can_import(python, ("cv2", "picamera2")):
+            return None
+
+    # ZXing-C++ decodes the settings QR. OpenFlight does not declare
+    # it, so every `uv sync` (installs, updates, the camera extra
+    # above) prunes it again: probe and re-add it on each scan. A
+    # failed install is not fatal - the scan script falls back to
+    # OpenCV's detector.
+    if not await _venv_can_import(python, ("zxingcpp",)):
+        log("Installing the ZXing-C++ QR decoder...")
+
+        installed, _ = await run_command(
+            _uv_pip_install_zxing_command(python),
+            cwd=SOURCE,
+            timeout=300,
+        )
+
+        if not installed:
+            log("ZXing-C++ unavailable; QR scanning falls back "
+                "to OpenCV's detector.")
+
+    return python
 
 
 # ============================================================
@@ -4289,8 +4310,6 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np
-
 PREVIEW_PATH = "/tmp/of_qr_preview.jpg"
 RESULT_PATH = "/tmp/of_qr_result.json"
 
@@ -4344,6 +4363,24 @@ except Exception as error:
               "error": f"camera stack unavailable: {error!r}"}
     finish()
     raise SystemExit(0)
+
+# ZXing-C++ is the decoder: it finds, de-skews and decodes in one
+# pass, and reads codes OpenCV's QRCodeDetector only locates. The
+# manager installs it on demand; when that failed (offline rig),
+# OpenCV still decodes, just worse.
+try:
+    import zxingcpp  # noqa: PLC0415  pylint: disable=import-outside-toplevel
+except Exception:
+    zxingcpp = None
+
+if zxingcpp is not None:
+    try:
+        from importlib.metadata import version  # noqa: PLC0415
+        result["decoder"] = "zxing-cpp " + version("zxing-cpp")
+    except Exception:
+        result["decoder"] = "zxing-cpp"
+else:
+    result["decoder"] = "opencv (fallback)"
 
 timeout = float(sys.argv[1]) if len(sys.argv) > 1 else 45.0
 
@@ -4414,108 +4451,83 @@ try:
     # Let exposure settle towards a bright phone screen.
     time.sleep(0.8)
 
-    detector = cv2.QRCodeDetector()
     deadline = time.time() + timeout
 
-    # Multiple decode variants per frame: the stock cv2 detector
-    # is weak, so every frame is retried as a 2x upscale, in
-    # grayscale, and histogram-equalized, before moving on.
-    def decode_variants(frame):
-        yield frame
+    def barcode_valid(barcode):
+        """A ZXing result that decoded cleanly (not just located)."""
 
-        big = cv2.resize(frame, None, fx=2, fy=2,
-                         interpolation=cv2.INTER_CUBIC)
-        yield big
-        yield big[::2, ::2]
+        valid = getattr(barcode, "valid", None)
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        yield gray
-        yield cv2.equalizeHist(gray)
+        if valid is not None:
+            return bool(valid)
 
-    # When the QR is located but not decoded: straighten the
-    # detected quad into a large, flat square and decode that
-    # zoomed region - undoes camera angle and gives the decoder
-    # many pixels per module.
-    def warp_flat(frame, points, size=360):
-        pts = np.asarray(points, dtype="float32")\
-            .reshape(-1, 4, 2)[0]
+        return not getattr(barcode, "error", None)
 
-        sums = pts.sum(axis=1)
-        diffs = (pts[:, 1] - pts[:, 0]).ravel()
+    # read_barcodes keywords vary across zxing-cpp releases:
+    # return_errors (2.3+) also reports QRs that were located but
+    # failed to decode, which drives the "QR visible" counter. The
+    # first call form the installed version accepts is kept.
+    qr_format = getattr(
+        getattr(zxingcpp, "BarcodeFormat", None), "QRCode", None)
 
-        tl = pts[np.argmin(sums)]
-        br = pts[np.argmax(sums)]
-        tr = pts[np.argmin(diffs)]
-        bl = pts[np.argmax(diffs)]
+    read_forms = [
+        {"formats": qr_format, "return_errors": True},
+        {"formats": qr_format},
+        {},
+    ]
 
-        src = np.array([tl, tr, br, bl], dtype="float32")
-        dst = np.array(
-            [[0, 0], [size - 1, 0],
-             [size - 1, size - 1], [0, size - 1]],
-            dtype="float32",
-        )
+    def zxing_read(gray):
+        """Return (decoded text or "", QR located in the frame)."""
 
-        matrix = cv2.getPerspectiveTransform(src, dst)
+        for index, form in enumerate(read_forms):
+            kwargs = {k: v for k, v in form.items() if v is not None}
 
-        return cv2.warpPerspective(frame, matrix,
-                                   (size, size))
+            try:
+                found = zxingcpp.read_barcodes(gray, **kwargs)
+            except TypeError:
+                continue
+
+            del read_forms[:index]   # remember the accepted form
+            break
+        else:
+            raise RuntimeError("zxingcpp.read_barcodes rejected "
+                               "every call form")
+
+        for barcode in found:
+            if barcode_valid(barcode) and barcode.text:
+                return barcode.text, True
+
+        return "", bool(found)
+
+    detector = cv2.QRCodeDetector() if zxingcpp is None else None
+
+    def opencv_read(gray):
+        """Fallback decoder when ZXing-C++ is not installed."""
+
+        text, points, _ = detector.detectAndDecode(gray)
+
+        return text or "", points is not None
+
+    decode = zxing_read if zxingcpp is not None else opencv_read
 
     while time.time() < deadline:
         try:
             frame = picam.capture_array()
 
-            # Small frames are decoded after a clean upscale; cv2
-            # wants BGR, which is what BGR888 delivers.
-            scale = max(
-                1,
-                int(960 / max(frame.shape[0], 1)),
+            # Decoded at the camera's own resolution. "RGB888"
+            # delivers BGR byte order, which cv2 expects.
+            gray = (
+                frame if frame.ndim == 2
+                else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             )
 
-            if scale > 1:
-                frame = cv2.resize(
-                    frame,
-                    (frame.shape[1] * scale,
-                     frame.shape[0] * scale),
-                    interpolation=cv2.INTER_CUBIC,
-                )
+            text, qr_visible = decode(gray)
 
-            text = ""
-            qr_visible = False
-            detected_points = None
-
-            for variant in decode_variants(frame):
-                text, points, _ = detector.detectAndDecode(variant)
-
-                if points is not None:
-                    qr_visible = True
-                    detected_points = points
-
-                if text:
-                    break
-
-            # Located but not decoded: the stock detector's weak
-            # spot. Straighten and zoom the QR square, then retry.
-            if not text and detected_points is not None:
-                try:
-                    warped = warp_flat(frame, detected_points)
-
-                    flat_big = cv2.resize(
-                        warped, None, fx=2, fy=2,
-                        interpolation=cv2.INTER_CUBIC,
-                    )
-
-                    for variant in (
-                        flat_big,
-                        warped,
-                        cv2.cvtColor(flat_big, cv2.COLOR_BGR2GRAY),
-                    ):
-                        text, _, _ = detector.detectAndDecode(variant)
-
-                        if text:
-                            break
-
-                except Exception:
-                    pass  # warp edge cases; try the next frame
+            # A washed-out phone screen: stretch the contrast and
+            # give the decoder one more look at the same frame.
+            if not text:
+                text, seen_again = decode(cv2.equalizeHist(gray))
+                qr_visible = qr_visible or seen_again
 
             if qr_visible:
                 result["qr_seen"] = (
@@ -4718,11 +4730,14 @@ async def scan_settings_from_camera():
                 resolution = str(
                     scan_state.get("resolution", "unknown"))
 
+                decoder = str(scan_state.get("decoder", ""))
+
                 seen = int(scan_state.get("qr_seen", 0))
 
                 _safe_set(
                     status_resolution,
-                    f"resolution: {resolution}",
+                    f"resolution: {resolution}"
+                    + (f" · {decoder}" if decoder else ""),
                 )
 
                 _safe_set(
@@ -4790,6 +4805,9 @@ async def scan_settings_from_camera():
         result = outcome
 
     payload = (result or {}).get("payload") or ""
+
+    if result and result.get("decoder"):
+        log(f"QR decoder: {result['decoder']}")
 
     if not result or not result.get("ok") and not payload:
         error = str((result or {}).get("error", "unknown"))
