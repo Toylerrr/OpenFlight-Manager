@@ -474,6 +474,84 @@ ADVANCED_FLAG_GROUPS = [
         ("kld7_horizontal_offset", "float",
          "K-LD7 horizontal angle offset in degrees (default: 0.0)", None),
     ]),
+
+    # Groups below come from OpenFlight's feat/iwr-self-trigger
+    # branch. New groups go at the END of this registry: the
+    # settings-QR key codes are positional, so inserting earlier
+    # would remap every later flag in QRs from older managers.
+    ("IWR6843 self-trigger (feat/iwr-self-trigger)", [
+        ("iwr6843_self_trigger", "bool",
+         "Trigger from the IWR's club track crossing the tee instead of "
+         "the sound gate; freezes the IWR ring and sends S! to the OPS", None),
+        ("iwr6843_self_trigger_bin", "int",
+         "Range-FFT bin the self-trigger watches (default: the tape bin "
+         "from tee distance + array depth + range bias + correction). "
+         "Not with the offset below", None),
+        ("iwr6843_self_trigger_offset_m", "float",
+         "Move the default trigger bin this far downrange in whole bins; "
+         "negative moves it toward the radar (default: 0)", None),
+        ("iwr6843_self_trigger_snr", "float",
+         "Club threshold as a multiple of the firmware noise floor, "
+         "at least 1 (default: 1)", None),
+        ("iwr6843_range_correction_m", "float",
+         "This rig's measured range correction in metres "
+         "(tee_range_offset.py); set, the trigger aims at that bin with "
+         "no lead or offset (default: from the calibration)", None),
+        ("iwr6843_array_depth_m", "float",
+         "Antenna array depth behind the enclosure front, added to the "
+         "tee and net ranges (default: calibration, else 0.027; about "
+         "0.016 on the v1 front)", None),
+        ("iwr6843_ball_detector", "choice",
+         "Firmware ball-placement detector: on locks the ball and drives "
+         "the setup banner; follow also aims the trigger at the locked "
+         "ball (default: off). Its poll can drop a sound-trigger edge",
+         ["off", "on", "follow"]),
+        ("iwr6843_follow_lead_bins", "int",
+         "With the detector on follow: aim this many bins (4.7 cm each, "
+         "0-8) short of the locked ball. Needs firmware 1.0.6 "
+         "(default: 0)", None),
+        ("iwr6843_setup_poll_s", "float",
+         "Seconds between ball status polls for the setup banner "
+         "(default: 1.0)", None),
+        ("iwr6843_veto_no_ball", "bool",
+         "Skip the IWR readback and rearm when the firmware saw no ball "
+         "flight (waggles). Off by default: the ball tracker still "
+         "misses real balls", None),
+        ("iwr6843_no_ball_practice", "bool",
+         "Show a swing as practice, sent to no simulator, when no ball "
+         "left the tee and the OPS ball speed does not fit the club", None),
+    ]),
+
+    ("IWR6843 tracking (feat/iwr-self-trigger)", [
+        ("iwr6843_ball_snr", "float",
+         "Ball tracker threshold as a multiple of its noise floor, "
+         "1-1e6 (default: the firmware's, 1)", None),
+        ("iwr6843_tee_band_bins", "float",
+         "Width in range bins of the noisy tee band the trackers ignore; "
+         "0 = off, experimental (default: 6)", None),
+        ("iwr6843_flight", "choice",
+         "net clamps tracks at the net; range or course keeps returns "
+         "past it (default: net)",
+         ["net", "range", "course"]),
+        ("no_iwr6843_onboard_track", "bool",
+         "Plan track cells on the Pi (l3sparse) even when the firmware "
+         "can (l3track)", None),
+        ("iwr6843_full_capture", "bool",
+         "Transfer every IWR sample for diagnosis (about 7 s per shot). "
+         "Requires Debug in Server & web", None),
+    ]),
+
+    ("Flight environment (feat/iwr-self-trigger)", [
+        ("temperature_c", "float",
+         "Air temperature for the flight model in C (default: 15)", None),
+        ("pressure_hpa", "float",
+         "Station pressure in hPa (default: standard, or from the "
+         "altitude below)", None),
+        ("altitude_m", "float",
+         "Range altitude in metres, used for pressure when none is set", None),
+        ("humidity", "float",
+         "Relative humidity 0-1 for the flight model (default: 0)", None),
+    ]),
 ]
 
 # ============================================================
