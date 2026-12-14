@@ -6716,9 +6716,33 @@ def ensure_installed_layout():
     # 3. The launcher, with its icon.
     menu = home / ".local/share/applications" / "openflight-manager.desktop"
     desktop_dir = home / "Desktop"
+
+    # The desktop folder can be renamed or localised; ask XDG.
+    try:
+        found = subprocess.run(
+            ["xdg-user-dir", "DESKTOP"],
+            env=child_environment(),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.strip()
+
+        if found and Path(found) != home and Path(found).is_dir():
+            desktop_dir = Path(found)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
     on_desktop = desktop_dir / "openflight-manager.desktop"
 
-    if menu.exists() or on_desktop.exists():
+    # Each location is filled on its own: a menu entry from an
+    # earlier install must not stop the desktop icon from appearing.
+    targets = [
+        path for path in (menu, on_desktop)
+        if not path.exists()
+        and (path is menu or desktop_dir.is_dir())
+    ]
+
+    if not targets:
         return
 
     icon = (
@@ -6732,11 +6756,6 @@ def ensure_installed_layout():
             icon.write_bytes(base64.b64decode(LOGO_PNG_B64))
     except (OSError, ValueError) as error:
         log(f"Install check: could not write the launcher icon: {error}")
-
-    targets = [menu]
-
-    if desktop_dir.is_dir():
-        targets.append(on_desktop)
 
     for path in targets:
         try:
