@@ -6455,6 +6455,21 @@ def _update_available():
 
     return None
 
+def _remove_path(path):
+    """Remove a file or a folder, quietly.
+
+    Onefile installs keep the previous binary as a plain file, which
+    shutil.rmtree(ignore_errors=True) silently leaves behind.
+    """
+
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
 def _download_manager_update(tag):
     """Install the release's package over the current install.
 
@@ -6531,7 +6546,7 @@ def _download_manager_update(tag):
         if tar_exit != 0 or not staged.exists():
             raise OSError(f"Package extraction failed (tar exit {tar_exit})")
 
-        shutil.rmtree(prev, ignore_errors=True)
+        _remove_path(prev)
 
         if app_dir.exists():
             shutil.move(str(app_dir), str(prev))
@@ -6539,7 +6554,7 @@ def _download_manager_update(tag):
         shutil.move(str(staged), str(app_dir))
 
         shutil.rmtree(stage, ignore_errors=True)
-        shutil.rmtree(prev, ignore_errors=True)
+        _remove_path(prev)
 
         ball.unlink(missing_ok=True)
 
@@ -6690,7 +6705,18 @@ def ensure_installed_layout():
 
     home = Path.home()
 
-    # 1. The binary.
+    # 1. The binary, minus leftovers: the launcher's interrupted
+    # download (~/.openflight/part) and a previous binary kept by
+    # an older updater.
+    for stale in (ROOT / "part", ROOT / "openflight-manager.prev"):
+        try:
+            if stale.is_file() \
+                    and datetime.now().timestamp() - stale.stat().st_mtime > 600:
+                stale.unlink()
+                log(f"Removed leftover {stale}.")
+        except OSError:
+            pass
+
     install_binary_copy()
 
     # 2. The autostart unit, if enabled earlier, runs the current
