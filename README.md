@@ -22,16 +22,16 @@ The manager automatically downloads the latest release on first launch. No manua
 | **Dashboard** | Start OpenFlight, view status and installed version |
 | **Sessions** | Browse OpenFlight session logs: shot table, trends, shot details and high-speed camera replays |
 | **Install** | Install and update OpenFlight directly from GitHub |
-| **Hardware** | Check OPS243, IWR6843, camera and battery status |
+| **Hardware** | Under Settings: check OPS243, IWR6843, camera and battery status |
 | **Settings** | Configure radar, triggers, Bluetooth, and OpenFlight options |
-| **Logs** | View live output and troubleshoot errors (hidden by default; turn on **Show Logs tab** under Settings → DEV - REPOSITORIES) |
+| **Logs** | View live output and troubleshoot errors (hidden by default; turn on **Show Logs tab** under Settings → Developer) |
 
 ### Additional Features
 
 - **Settings Transfer:** Export/import settings or transfer them between devices using QR codes.
 - **Autostart:** Automatically launch the manager when the Raspberry Pi starts.
 - **Automatic Updates:** Get notified when a newer manager release is available.
-- **Beta Channel:** Turn on **Get beta updates** under Settings → DEV - REPOSITORIES to receive beta builds; turn it off to go back to the latest stable release.
+- **Beta Channel:** Turn on **Get beta updates** under Settings → Developer to receive beta builds; turn it off to go back to the latest stable release.
 - **Touchscreen Friendly:** Designed for on-device operation.
 - **Hardware Detection:** Automatically detect connected hardware when loading default settings.
 

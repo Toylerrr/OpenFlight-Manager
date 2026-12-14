@@ -7689,11 +7689,6 @@ def build_ui():
                 icon="download",
             )
 
-            hardware_tab = ui.tab(
-                "Hardware",
-                icon="build",
-            )
-
             settings_tab = ui.tab(
                 "Settings",
                 icon="settings",
@@ -8048,121 +8043,6 @@ def build_ui():
             ).classes("text-caption")
 
         # --------------------------------------------------------
-        # Hardware checks
-        # --------------------------------------------------------
-
-        with ui.tab_panel(hardware_tab):
-
-            ui.label("Hardware checks").classes("text-h6")
-
-            ui.label(
-                "Read-only checks running through OpenFlight's own "
-                "drivers. Stop OpenFlight first so it has released "
-                "the serial port and camera."
-            ).classes("text-caption opacity-60")
-
-            ui.separator()
-
-            ui.label("OPS243 radar").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            ui.button(
-                "CHECK FIRMWARE & MODE",
-                icon="memory",
-                on_click=run_ops_check,
-            ).classes(
-                "of-md-btn w-full"
-            )
-
-            ops_result_label = ui.label("").classes(
-                "text-caption of-footer"
-            ).style(
-                "white-space: pre-wrap; width: 100%;"
-            )
-
-
-            ui.separator()
-
-            ui.label("Battery (UPS)").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            ui.button(
-                "CHECK BATTERY",
-                icon="battery_charging_full",
-                on_click=run_battery_check,
-            ).classes(
-                "of-md-btn w-full"
-            )
-
-            battery_result_label = ui.label("").classes(
-                "text-caption of-footer"
-            ).style(
-                "white-space: pre-wrap; width: 100%;"
-            )
-
-            ui.separator()
-
-            ui.label("Camera").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            ui.button(
-                "CHECK CAMERA DRIVER",
-                icon="camera",
-                on_click=run_camera_check,
-            ).classes(
-                "of-md-btn w-full"
-            )
-
-            camera_result_label = ui.label("").classes(
-                "text-caption of-footer"
-            ).style(
-                "white-space: pre-wrap; width: 100%;"
-            )
-
-            ui.button(
-                "RESET CAMERA EXPOSURE",
-                icon="refresh",
-                on_click=reset_camera_exposure,
-            ).classes(
-                "of-md-btn w-full"
-            )
-
-            ui.separator()
-
-            ui.label("IWR6843").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            ui.button(
-                "CHECK CONNECTION",
-                icon="radar",
-                on_click=run_iwr_check,
-            ).classes(
-                "of-md-btn w-full"
-            )
-
-            iwr_result_label = ui.label("").classes(
-                "text-caption of-footer"
-            ).style(
-                "white-space: pre-wrap; width: 100%;"
-            )
-
-            ui.separator()
-
-            ui.label(
-                "Radar: firmware + rolling-buffer (GC) state. "
-                "Battery: Geekworm X1202/X1206 fuel gauge (I2C 0x36) "
-                "and AC-detect. Camera: patched ov9282 kernel module "
-                "and libcamera sensor binding. IWR6843: mmWave CLI "
-                "handshake on ttyUSB*."
-            ).classes("text-caption of-footer")
-
-            ui.timer(0.1, refresh_status, once=True)
-
-        # --------------------------------------------------------
         # Settings
         # --------------------------------------------------------
 
@@ -8201,9 +8081,10 @@ def build_ui():
                     "vertical inline-label switch-indicator"
                 ).classes("of-settings-rail") as settings_rail:
                     st_profiles = ui.tab("Profiles", icon="style")
-                    st_hardware = ui.tab("Hardware", icon="sensors")
+                    st_hardware = ui.tab("OPS243", icon="sensors")
                     st_iwr = ui.tab("IWR6843", icon="radar")
                     st_camera = ui.tab("Camera", icon="videocam")
+                    st_checks = ui.tab("Hardware", icon="build")
                     st_advanced = ui.tab("Advanced", icon="tune")
                     st_backup = ui.tab("Backup & share", icon="swap_horiz")
                     st_startup = ui.tab("Startup", icon="power_settings_new")
@@ -8287,10 +8168,6 @@ def build_ui():
                         )
 
                     with ui.tab_panel(st_hardware):
-                        ui.label("HARDWARE").classes(
-                            "of-section text-subtitle1 font-bold"
-                        )
-
                         ui.label("OPS243").classes(
                             "of-section text-subtitle1 font-bold"
                         )
@@ -8388,6 +8265,118 @@ def build_ui():
                         for name in CAMERA_GROUPS:
                             flag_group(name)
 
+                    with ui.tab_panel(st_checks):
+                        ui.label("HARDWARE CHECKS").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.label(
+                            "Read-only checks running through OpenFlight's own "
+                            "drivers. Stop OpenFlight first so it has released "
+                            "the serial port and camera."
+                        ).classes("text-caption opacity-60")
+
+                        ui.separator()
+
+                        ui.label("OPS243 radar").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.button(
+                            "CHECK FIRMWARE & MODE",
+                            icon="memory",
+                            on_click=run_ops_check,
+                        ).classes(
+                            "of-md-btn w-full"
+                        )
+
+                        ops_result_label = ui.label("").classes(
+                            "text-caption of-footer"
+                        ).style(
+                            "white-space: pre-wrap; width: 100%;"
+                        )
+
+
+                        ui.separator()
+
+                        ui.label("Battery (UPS)").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.button(
+                            "CHECK BATTERY",
+                            icon="battery_charging_full",
+                            on_click=run_battery_check,
+                        ).classes(
+                            "of-md-btn w-full"
+                        )
+
+                        battery_result_label = ui.label("").classes(
+                            "text-caption of-footer"
+                        ).style(
+                            "white-space: pre-wrap; width: 100%;"
+                        )
+
+                        ui.separator()
+
+                        ui.label("Camera").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.button(
+                            "CHECK CAMERA DRIVER",
+                            icon="camera",
+                            on_click=run_camera_check,
+                        ).classes(
+                            "of-md-btn w-full"
+                        )
+
+                        camera_result_label = ui.label("").classes(
+                            "text-caption of-footer"
+                        ).style(
+                            "white-space: pre-wrap; width: 100%;"
+                        )
+
+                        ui.button(
+                            "RESET CAMERA EXPOSURE",
+                            icon="refresh",
+                            on_click=reset_camera_exposure,
+                        ).classes(
+                            "of-md-btn w-full"
+                        )
+
+                        ui.separator()
+
+                        ui.label("IWR6843").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.button(
+                            "CHECK CONNECTION",
+                            icon="radar",
+                            on_click=run_iwr_check,
+                        ).classes(
+                            "of-md-btn w-full"
+                        )
+
+                        iwr_result_label = ui.label("").classes(
+                            "text-caption of-footer"
+                        ).style(
+                            "white-space: pre-wrap; width: 100%;"
+                        )
+
+                        ui.separator()
+
+                        ui.label(
+                            "Radar: firmware + rolling-buffer (GC) state. "
+                            "Battery: Geekworm X1202/X1206 fuel gauge (I2C 0x36) "
+                            "and AC-detect. Camera: patched ov9282 kernel module "
+                            "and libcamera sensor binding. IWR6843: mmWave CLI "
+                            "handshake on ttyUSB*."
+                        ).classes("text-caption of-footer")
+
+                        ui.timer(0.1, refresh_status, once=True)
+
                     with ui.tab_panel(st_advanced):
                         ui.label("ADVANCED").classes(
                             "of-section text-subtitle1 font-bold"
@@ -8430,14 +8419,6 @@ def build_ui():
                         ).classes("text-caption opacity-60")
 
                     with ui.tab_panel(st_backup):
-                        ui.label("BACKUP & SHARE").classes(
-                            "of-section text-subtitle1 font-bold"
-                        )
-
-                        ui.label("Transfer via QR").classes(
-                            "of-section text-subtitle1 font-bold"
-                        )
-
                         ui.label("TRANSFER VIA QR").classes(
                             "of-section text-subtitle1 font-bold"
                         )
@@ -8473,7 +8454,7 @@ def build_ui():
                             "use while it runs)."
                         ).classes("text-caption opacity-60")
 
-                        ui.label("Export / import").classes(
+                        ui.label("EXPORT / IMPORT").classes(
                             "of-section text-subtitle1 font-bold"
                         )
 
@@ -8544,9 +8525,9 @@ def build_ui():
                             "of-section text-subtitle1 font-bold"
                         )
 
-                        with ui.expansion(
-                            "DEV - REPOSITORIES", icon="code", value=True
-                        ).classes("w-full"):
+                        ui.label("Repositories").classes("of-settings-sub")
+
+                        with ui.column().classes("w-full gap-2"):
                             ui.label(
                                 "Repository URLs for the OpenFlight install and the "
                                 "manager's own update source. Blank falls back to "
@@ -8646,10 +8627,9 @@ def build_ui():
                                 "disables the self-update check."
                             ).classes("text-caption opacity-60")
 
-                        with ui.expansion(
-                            "DEV - CLOUD UPLOADS", icon="cloud_upload",
-                            value=True,
-                        ).classes("w-full"):
+                        ui.label("Cloud uploads").classes("of-settings-sub")
+
+                        with ui.column().classes("w-full gap-2"):
                             ui.label(
                                 "The server OpenFlight's cloud uploader sends "
                                 "sessions to, such as a self-hosted openflight-cloud. "
