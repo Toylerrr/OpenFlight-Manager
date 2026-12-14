@@ -2957,6 +2957,15 @@ def create_config_summary():
             dash_widgets[f"{key}_value"] = value
             dash_widgets[f"{key}_sub"] = sub
 
+    with ui.expansion(
+        "Enabled launch flags", icon="terminal",
+    ).classes("w-full of-dash-flags") as flags_expansion:
+        dash_widgets["flags_list"] = ui.label("").classes(
+            "of-dash-flag-list"
+        )
+
+    dash_widgets["flags_expansion"] = flags_expansion
+
     update_config_summary()
 
 def _dash_tile_values():
@@ -3090,11 +3099,46 @@ def _dash_tile_values():
 
     return tiles
 
+def launch_flag_lines():
+    """The launch arguments, one flag (with its value) per line."""
+
+    try:
+        args = build_command()[2:]
+
+    except ValueError as error:
+        return [f"(extra args could not be parsed: {error})"]
+
+    lines = []
+
+    for arg in args:
+        if arg.startswith("-") or not lines:
+            lines.append(arg)
+
+        else:
+            lines[-1] += f" {shlex.quote(arg)}"
+
+    return lines
+
 def update_config_summary():
     """Refresh the Dashboard profile card and settings tiles."""
 
     if not dash_widgets:
         return
+
+    flag_lines = launch_flag_lines()
+
+    _safe_set(dash_widgets.get("flags_list"), "\n".join(flag_lines) or "None")
+
+    expansion = dash_widgets.get("flags_expansion")
+
+    if expansion is not None:
+        try:
+            expansion.props(
+                f'caption="{len(flag_lines)} passed to start-kiosk.sh"'
+            )
+
+        except Exception:
+            pass
 
     for key, (value, sub, on) in _dash_tile_values().items():
         _safe_set(dash_widgets.get(f"{key}_value"), value)
@@ -7896,6 +7940,23 @@ def build_ui():
 
     .of-dash-tile.of-dash-off .of-dash-tile-value {
         color: var(--of-text-faint);
+    }
+
+    .of-dash-flags {
+        margin-top: 8px;
+        background: var(--of-surface);
+        border: 1px solid var(--of-border-soft);
+        border-radius: var(--of-radius);
+    }
+
+    .of-dash-flag-list {
+        white-space: pre-wrap;
+        word-break: break-all;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12.5px;
+        line-height: 1.6;
+        color: var(--of-text-muted);
+        padding: 0 12px 10px;
     }
 
     .of-swap-list {
