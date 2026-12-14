@@ -213,6 +213,10 @@ DEFAULT_SETTINGS = {
     # published defaults at read time.
     "openflight_repo": _OPENFLIGHT_REPO_DEFAULT,
     "manager_repo": _MANAGER_REPO,
+    # Manager self-update channel: "stable" follows full releases
+    # only; "beta" also takes GitHub prereleases (vX.Y.Z-beta.N).
+    # A per-rig choice, so profiles and imports leave it alone.
+    "update_channel": "stable",
     # The OpenFlight kiosk defaults its own UI to 8080; the
     # Control Center sits alongside it on 8081 to avoid the clash.
     "web_port": 8081,
@@ -2843,6 +2847,9 @@ def refresh_status():
         if APP_VERSION else f"manager build {APP_STAMP}"
     )
 
+    if update_channel() == "beta":
+        version_text += " · beta channel"
+
     if info["installed"]:
         line = (
             f"{info['branch']} @ {info['short_commit']}"
@@ -5425,6 +5432,10 @@ async def scan_settings_from_camera():
         ui.notify("Import discarded.", type="info", timeout=3)
         return
 
+    # The update channel belongs to the rig, not the export: an
+    # imported file never moves a rig on or off beta.
+    cleaned["update_channel"] = settings.get("update_channel", "stable")
+
     settings.clear()
     settings.update(cleaned)
 
@@ -5506,6 +5517,7 @@ def settings_diff_lines(incoming):
 
 PROFILE_EXCLUDED_KEYS = (
     "branch", "web_port", "openflight_repo", "manager_repo",
+    "update_channel",
 )
 
 def _profile_path(name):
@@ -6062,6 +6074,10 @@ async def import_settings_file():
         )
         return
 
+    # The update channel belongs to the rig, not the export: an
+    # imported file never moves a rig on or off beta.
+    cleaned["update_channel"] = settings.get("update_channel", "stable")
+
     settings.clear()
     settings.update(cleaned)
 
@@ -6294,28 +6310,129 @@ update_ui = {"row": None, "label": None, "button": None,
 _update_check_failed = False
 
 def _version_tuple(text):
-    """('v0.1.2') -> (0, 1, 2); returns None for non-versions."""
+    """Sortable key for a release tag, or None for non-versions.
 
-    match = re.fullmatch(r"v?(\d+(?:\.\d+)*)", (text or "").strip())
+    'v0.1.2' -> ((0, 1, 2), (1,)); prerelease tags such as
+    'v0.3.0-beta.2' or 'v0.3.0-rc1' sort below their final release
+    and by their dotted suffix. Numeric suffix parts compare as
+    numbers, so beta.10 follows beta.9.
+    """
+
+    match = re.fullmatch(
+        r"v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?",
+        (text or "").strip(),
+    )
 
     if not match:
         return None
 
-    return tuple(int(part) for part in match.group(1).split("."))
+    numbers = tuple(int(part) for part in match.group(1).split("."))
+
+    # Pad so v0.3 and v0.3.0 compare equal.
+    numbers = numbers + (0,) * max(0, 3 - len(numbers))
+
+    if not match.group(2):
+        return (numbers, (1,))
+
+    parts = []
+
+    for piece in re.findall(r"\d+|[A-Za-z]+", match.group(2)):
+        if piece.isdigit():
+            parts.append((0, int(piece), ""))
+        else:
+            parts.append((1, 0, piece.lower()))
+
+    return (numbers, (0, *parts))
+
+def _is_prerelease(tag):
+    """True for tags carrying a prerelease suffix (v1.2.0-beta.1)."""
+
+    key = _version_tuple(tag)
+
+    return bool(key) and key[1][0] == 0
+
+def update_channel():
+    """The manager's self-update channel: "stable" or "beta"."""
+
+    return "beta" if settings.get("update_channel") == "beta" else "stable"
+
+def _update_offer_valid(tag):
+    """Whether tag is worth installing over the running build.
+
+    Anything strictly newer qualifies. A rig that has left beta for
+    stable while running a prerelease may also take the newest
+    stable release even when it is older: that is the way back.
+    """
+
+    mine = _version_tuple(APP_VERSION)
+    theirs = _version_tuple(tag)
+
+    if not (mine and theirs):
+        return False
+
+    if theirs > mine:
+        return True
+
+    return (
+        update_channel() == "stable"
+        and _is_prerelease(APP_VERSION)
+        and not _is_prerelease(tag)
+    )
+
+def _latest_release_tag(api):
+    """Newest release tag on this rig's channel (raises on errors).
+
+    Stable reads /releases/latest, which GitHub never points at a
+    prerelease or draft. Beta lists recent releases and takes the
+    highest version across prereleases and full releases alike, so
+    a beta rig also moves on to a stable that supersedes the beta.
+    """
+
+    import urllib.request
+
+    if update_channel() != "beta":
+        request = urllib.request.Request(
+            f"{api}/releases/latest",
+            headers={"User-Agent": "openflight-manager"},
+        )
+
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return str(json.load(response).get("tag_name") or "")
+
+    request = urllib.request.Request(
+        f"{api}/releases?per_page=30",
+        headers={"User-Agent": "openflight-manager"},
+    )
+
+    with urllib.request.urlopen(request, timeout=10) as response:
+        releases = json.load(response)
+
+    best_tag, best_key = "", None
+
+    for release in releases if isinstance(releases, list) else []:
+        if not isinstance(release, dict) or release.get("draft"):
+            continue
+
+        tag = str(release.get("tag_name") or "")
+        key = _version_tuple(tag)
+
+        if key and (best_key is None or key > best_key):
+            best_tag, best_key = tag, key
+
+    return best_tag
 
 def _update_available():
     """Newest manager release tag, or None when nothing to do.
 
     Frozen builds only: the running version comes from the tag the
-    CI baked in. Returns the new tag when the release is genuinely
-    newer, and None on same/older/unknown (a failed check must not
-    nag or block the operator).
+    CI baked in. Returns the tag when it is genuinely newer on this
+    rig's channel (or the way back to stable, see
+    _update_offer_valid), and None on same/older/unknown (a failed
+    check must not nag or block the operator).
     """
 
     if not APP_VERSION:
         return None
-
-    import urllib.request
 
     try:
         api = _manager_repo_api()
@@ -6325,13 +6442,7 @@ def _update_available():
             # API to poll, so stay quiet rather than fail forever.
             return None
 
-        request = urllib.request.Request(
-            f"{api}/releases/latest",
-            headers={"User-Agent": "openflight-manager"},
-        )
-
-        with urllib.request.urlopen(request, timeout=10) as response:
-            tag = str(json.load(response).get("tag_name") or "")
+        tag = _latest_release_tag(api)
 
     except Exception as error:
         # A permanently offline rig would log one of these every 15
@@ -6347,10 +6458,7 @@ def _update_available():
 
     _update_check_failed = False
 
-    mine = _version_tuple(APP_VERSION)
-    theirs = _version_tuple(tag)
-
-    if mine and theirs and theirs > mine:
+    if _update_offer_valid(tag):
         return tag
 
     return None
@@ -6559,9 +6667,7 @@ async def run_manager_update():
     # page's DOM and offer a version that is already running (seen
     # live after the v0.2.4 swap). Only a strictly newer release
     # may trigger the swap; anything else clears the banner.
-    if not (tag
-            and _version_tuple(str(tag)) is not None
-            and _version_tuple(str(tag)) > _version_tuple(APP_VERSION)):
+    if not (tag and _update_offer_valid(str(tag))):
         update_ui["tag"] = None
 
         row = update_ui["row"]
@@ -6683,10 +6789,16 @@ async def check_update():
         return
 
     if update_ui["tag"]:
-        _safe_set(
-            update_ui["label"],
-            f"Update available: {update_ui['tag']}",
-        )
+        tag = update_ui["tag"]
+
+        if _version_tuple(tag) <= _version_tuple(APP_VERSION):
+            text = f"Stable release available: {tag} (leaves beta)"
+        elif _is_prerelease(tag):
+            text = f"Beta update available: {tag}"
+        else:
+            text = f"Update available: {tag}"
+
+        _safe_set(update_ui["label"], text)
 
         row.set_visibility(True)
 
@@ -8085,6 +8197,46 @@ def build_ui():
                 )
 
             autostart_switch.on_value_change(on_autostart_change)
+
+            beta_switch = ui.switch(
+                "Get beta updates",
+                value=update_channel() == "beta",
+            )
+
+            ui.label(
+                "Beta builds reach only rigs with this on, and may be "
+                "less tested. Turning it off offers the latest stable "
+                "release again, even if that is older than the beta "
+                "you are running."
+            ).classes("text-caption opacity-60")
+
+            async def on_beta_change(event):
+                channel = "beta" if event.value else "stable"
+
+                if settings.get("update_channel") == channel:
+                    return
+
+                settings["update_channel"] = channel
+                save_settings()
+
+                log(f"Manager update channel set to {channel}.")
+
+                # Re-check now so the Dashboard banner follows the
+                # new channel without waiting for the next poll.
+                update_ui["tag"] = None
+                await check_update()
+
+                notify(
+                    "Beta updates on. New beta builds will be offered "
+                    "on the Dashboard."
+                    if event.value
+                    else "Beta updates off. Only stable releases will "
+                    "be offered.",
+                    type="positive",
+                    timeout=4,
+                )
+
+            beta_switch.on_value_change(on_beta_change)
 
             ui.separator()
 

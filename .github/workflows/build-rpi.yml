@@ -16,6 +16,11 @@
 #   to start on Bookworm).
 # - Trigger on a vX.Y.Z tag to also publish the binary as a GitHub
 #   release, or run manually via workflow_dispatch.
+# - Beta builds: a tag with a prerelease suffix (v0.3.0-beta.1,
+#   v0.3.0-rc.1) publishes a GitHub PRERELEASE that is never marked
+#   "latest". Stable managers and the desktop launcher read
+#   /releases/latest, so only managers with "Get beta updates" on
+#   are offered it.
 # - The desktop launcher pulls the binary from wherever
 #   openflight-manager.desktop points (your file server); either
 #   attach the release asset there or copy dist/ output to the
@@ -152,6 +157,10 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          # Any "-suffix" on the tag marks a beta: prerelease, and
+          # never "latest", so stable rigs never see it.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
           files: |
             openflight-manager
             openflight-manager-linux-arm64.tar.gz

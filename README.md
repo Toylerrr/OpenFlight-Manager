@@ -30,6 +30,7 @@ The manager automatically downloads the latest release on first launch. No manua
 - **Settings Transfer:** Export/import settings or transfer them between devices using QR codes.
 - **Autostart:** Automatically launch the manager when the Raspberry Pi starts.
 - **Automatic Updates:** Get notified when a newer manager release is available.
+- **Beta Channel:** Turn on **Get beta updates** in Settings to receive beta builds; turn it off to go back to the latest stable release.
 - **Touchscreen Friendly:** Designed for on-device operation.
 - **Hardware Detection:** Automatically detect connected hardware when loading default settings.
 
@@ -40,6 +41,12 @@ The Control Center manages OpenFlight through its official `start-kiosk.sh` laun
 When OpenFlight starts, the manager minimizes itself and returns when OpenFlight closes. OpenFlight remains responsible for its own processes.
 
 Everything runs locally on the Raspberry Pi. An internet connection is only needed for downloads and updates.
+
+## Releasing
+
+Push a `vX.Y.Z` tag to build and publish a stable release that every manager is offered.
+
+Push a tag with a prerelease suffix, such as `v0.3.0-beta.1`, to publish a **beta**. It is published as a GitHub prerelease and never becomes "latest", so only managers with **Get beta updates** turned on are offered it. Beta rigs also move on to any stable release that is newer than their beta.
 
 ## Requirements
 
