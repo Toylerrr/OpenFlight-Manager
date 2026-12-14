@@ -9112,6 +9112,19 @@ KEYBOARD_JS = """
         document.body.classList.remove('of-kb-open');
     }
 
+    // Number (and email) inputs have no caret API: selectionStart is
+    // null and setRangeText throws, which used to swallow every key.
+    // Those fields are edited at the end of their value instead.
+    function hasCaret(el) {
+        try {
+            return el.selectionStart !== null
+                && el.selectionStart !== undefined
+                && typeof el.setRangeText === 'function';
+        } catch (e) {
+            return false;
+        }
+    }
+
     function insert(text) {
         if (!target) {
             return;
@@ -9119,16 +9132,22 @@ KEYBOARD_JS = """
 
         target.focus();
 
+        if (shifted && /^[a-z]$/.test(text)) {
+            text = text.toUpperCase();
+        }
+
+        if (!hasCaret(target)) {
+            target.value = target.value + text;
+            target.dispatchEvent(new Event('input', { bubbles: true }));
+            return;
+        }
+
         var start = target.selectionStart;
         var end = target.selectionEnd;
 
         if (start === null || start === undefined) {
             start = target.value.length;
             end = start;
-        }
-
-        if (shifted && /^[a-z]$/.test(text)) {
-            text = text.toUpperCase();
         }
 
         if (typeof target.setRangeText === 'function') {
@@ -9164,6 +9183,15 @@ KEYBOARD_JS = """
 
             case 'DEL':
                 target.focus();
+
+                if (!hasCaret(target)) {
+                    target.value = String(target.value).slice(0, -1);
+                    target.dispatchEvent(
+                        new Event('input', { bubbles: true })
+                    );
+                    return;
+                }
+
                 start = target.selectionStart;
                 end = target.selectionEnd;
 
