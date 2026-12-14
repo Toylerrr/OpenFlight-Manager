@@ -6634,6 +6634,131 @@ def _refresh_installed_launcher():
     except OSError as error:
         log(f"Could not refresh the autostart unit: {error}")
 
+INSTALLED_BINARY = ROOT / "openflight-manager"
+
+def install_binary_copy():
+    """Copy the running frozen binary to ~/.openflight if none is there.
+
+    The launcher and the boot autostart unit both start
+    ~/.openflight/openflight-manager. Returns True when that file is
+    in place afterwards.
+    """
+
+    if not getattr(sys, "frozen", False):
+        return INSTALLED_BINARY.is_file()
+
+    try:
+        running = Path(sys.executable).resolve()
+
+        if INSTALLED_BINARY.is_dir():
+            log(f"Install check: {INSTALLED_BINARY} is a folder "
+                "(old layout); leaving it alone.")
+            return False
+
+        if INSTALLED_BINARY.exists():
+            return True
+
+        part = ROOT / "openflight-manager.part"
+
+        shutil.copy2(running, part)
+        part.chmod(0o755)
+        os.replace(part, INSTALLED_BINARY)
+
+        log(f"Installed a copy of {running} at {INSTALLED_BINARY}.")
+
+        return True
+
+    except OSError as error:
+        log(f"Install check: could not copy the binary: {error}")
+        return False
+
+def ensure_installed_layout():
+    """Put the manager where its launcher and updater expect it.
+
+    Frozen builds only. If the running binary was started from
+    somewhere else (Downloads, a USB stick) and nothing is installed
+    yet, it copies itself to ~/.openflight/openflight-manager. If no
+    launcher exists, it writes one to the applications menu and the
+    desktop. An existing install or launcher is never overwritten
+    here: an older binary run from elsewhere must not replace a newer
+    install.
+    """
+
+    if not getattr(sys, "frozen", False) \
+            or not sys.platform.startswith("linux"):
+        return
+
+    home = Path.home()
+
+    # 1. The binary.
+    install_binary_copy()
+
+    # 2. The autostart unit, if enabled earlier, runs the current
+    # unit text (it always starts ~/.openflight/openflight-manager).
+    unit = AUTOSTART_UNIT_DIR / AUTOSTART_SERVICE
+
+    try:
+        if unit.exists() and unit.read_text(encoding="utf-8") != MANAGER_UNIT:
+            unit.write_text(MANAGER_UNIT, encoding="utf-8", newline="\n")
+
+            subprocess.run(
+                ["systemctl", "--user", "daemon-reload"],
+                env=child_environment(),
+                capture_output=True,
+                timeout=10,
+            )
+
+            log("Autostart unit updated to the current layout.")
+
+    except (OSError, subprocess.SubprocessError) as error:
+        log(f"Install check: could not update the autostart unit: {error}")
+
+    # 3. The launcher, with its icon.
+    menu = home / ".local/share/applications" / "openflight-manager.desktop"
+    desktop_dir = home / "Desktop"
+    on_desktop = desktop_dir / "openflight-manager.desktop"
+
+    if menu.exists() or on_desktop.exists():
+        return
+
+    icon = (
+        home / ".local/share/icons/hicolor/256x256/apps"
+        / "openflight-manager.png"
+    )
+
+    try:
+        if not icon.exists():
+            icon.parent.mkdir(parents=True, exist_ok=True)
+            icon.write_bytes(base64.b64decode(LOGO_PNG_B64))
+    except (OSError, ValueError) as error:
+        log(f"Install check: could not write the launcher icon: {error}")
+
+    targets = [menu]
+
+    if desktop_dir.is_dir():
+        targets.append(on_desktop)
+
+    for path in targets:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(LAUNCHER_DESKTOP, encoding="utf-8", newline="\n")
+            path.chmod(0o755)
+
+            # Raspberry Pi OS's desktop asks before running an
+            # untrusted launcher; mark ours trusted where gio exists.
+            if path == on_desktop and shutil.which("gio"):
+                subprocess.run(
+                    ["gio", "set", str(path), "metadata::trusted", "true"],
+                    env=child_environment(),
+                    capture_output=True,
+                    timeout=10,
+                )
+
+            log(f"Created launcher: {path}")
+
+        except (OSError, subprocess.SubprocessError) as error:
+            log(f"Install check: could not create {path}: {error}")
+
 async def run_manager_update():
     """Install the newer release and restart the manager into it."""
 
@@ -6847,6 +6972,12 @@ async def set_manager_autostart(enabled):
 
     try:
         if enabled:
+            # The unit starts ~/.openflight/openflight-manager: make
+            # sure it is there, or boot would start nothing.
+            if not await asyncio.to_thread(install_binary_copy):
+                log(f"Autostart: {INSTALLED_BINARY} is missing; the "
+                    "boot start will fail until it is installed.")
+
             await asyncio.to_thread(
                 AUTOSTART_UNIT_DIR.mkdir, parents=True, exist_ok=True)
 
@@ -9723,6 +9854,10 @@ def main():
 
     # Shed extraction dirs orphaned by earlier self-update swaps.
     cleanup_stale_extracted_bundles()
+
+    # Frozen builds: copy the binary into ~/.openflight and create a
+    # launcher when either is missing.
+    ensure_installed_layout()
 
     exit_code = 0
     gui_window = gui_backend_available()
