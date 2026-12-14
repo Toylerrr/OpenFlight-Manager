@@ -30,7 +30,7 @@ The manager automatically downloads the latest release on first launch. No manua
 - **Settings Transfer:** Export/import settings or transfer them between devices using QR codes.
 - **Autostart:** Automatically launch the manager when the Raspberry Pi starts.
 - **Automatic Updates:** Get notified when a newer manager release is available.
-- **Beta Channel:** Turn on **Get beta updates** in Settings to receive beta builds; turn it off to go back to the latest stable release.
+- **Beta Channel:** Turn on **Get beta updates** under Settings → DEV - REPOSITORIES to receive beta builds; turn it off to go back to the latest stable release.
 - **Touchscreen Friendly:** Designed for on-device operation.
 - **Hardware Detection:** Automatically detect connected hardware when loading default settings.
 

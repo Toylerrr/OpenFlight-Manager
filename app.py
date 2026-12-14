@@ -8198,46 +8198,6 @@ def build_ui():
 
             autostart_switch.on_value_change(on_autostart_change)
 
-            beta_switch = ui.switch(
-                "Get beta updates",
-                value=update_channel() == "beta",
-            )
-
-            ui.label(
-                "Beta builds reach only rigs with this on, and may be "
-                "less tested. Turning it off offers the latest stable "
-                "release again, even if that is older than the beta "
-                "you are running."
-            ).classes("text-caption opacity-60")
-
-            async def on_beta_change(event):
-                channel = "beta" if event.value else "stable"
-
-                if settings.get("update_channel") == channel:
-                    return
-
-                settings["update_channel"] = channel
-                save_settings()
-
-                log(f"Manager update channel set to {channel}.")
-
-                # Re-check now so the Dashboard banner follows the
-                # new channel without waiting for the next poll.
-                update_ui["tag"] = None
-                await check_update()
-
-                notify(
-                    "Beta updates on. New beta builds will be offered "
-                    "on the Dashboard."
-                    if event.value
-                    else "Beta updates off. Only stable releases will "
-                    "be offered.",
-                    type="positive",
-                    timeout=4,
-                )
-
-            beta_switch.on_value_change(on_beta_change)
-
             ui.separator()
 
             with ui.expansion(
@@ -8248,9 +8208,48 @@ def build_ui():
                     "manager's own update source. Blank falls back to "
                     "the published defaults. Updates to an existing "
                     "OpenFlight checkout still fetch from its Git "
-                    "origin; the manager branch limits self-updates to "
-                    "releases cut from that branch (main = all)."
+                    "origin."
                 ).classes("text-caption opacity-60")
+
+                beta_switch = ui.switch(
+                    "Get beta updates",
+                    value=update_channel() == "beta",
+                )
+
+                ui.label(
+                    "Beta builds reach only rigs with this on, and may be "
+                    "less tested. Turning it off offers the latest stable "
+                    "release again, even if that is older than the beta "
+                    "you are running."
+                ).classes("text-caption opacity-60")
+
+                async def on_beta_change(event):
+                    channel = "beta" if event.value else "stable"
+
+                    if settings.get("update_channel") == channel:
+                        return
+
+                    settings["update_channel"] = channel
+                    save_settings()
+
+                    log(f"Manager update channel set to {channel}.")
+
+                    # Re-check now so the Dashboard banner follows the
+                    # new channel without waiting for the next poll.
+                    update_ui["tag"] = None
+                    await check_update()
+
+                    notify(
+                        "Beta updates on. New beta builds will be offered "
+                        "on the Dashboard."
+                        if event.value
+                        else "Beta updates off. Only stable releases will "
+                        "be offered.",
+                        type="positive",
+                        timeout=4,
+                    )
+
+                beta_switch.on_value_change(on_beta_change)
 
                 openflight_repo_input = ui.input(
                     "OpenFlight repository",
