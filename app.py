@@ -2930,6 +2930,122 @@ def _open_settings_section(section):
     tabs.set_value(settings_nav.get("settings_tab"))
     rail.set_value(section)
 
+def _known_session_locations():
+    """Locations seen in past session logs, newest first, plus presets."""
+
+    root = sessions_viewer.sessions_root(
+        (settings.get("flags") or {}).get("log_dir")
+    )
+
+    seen = []
+
+    try:
+        logs = sorted(
+            root.glob("session_*.jsonl"),
+            key=lambda path: path.name,
+            reverse=True,
+        )
+
+        for path in logs[:200]:
+            parts = path.stem.split("_", 3)
+
+            if len(parts) == 4 and parts[3] and parts[3] not in seen:
+                seen.append(parts[3])
+
+    except OSError:
+        pass
+
+    for preset in ("range", "course", "home"):
+        if preset not in seen:
+            seen.append(preset)
+
+    return seen[:8]
+
+def _set_session_location(value):
+    flags = settings.setdefault("flags", {})
+    flags["session_location"] = value
+    save_settings()
+    _apply_settings_to_widgets()
+    update_config_summary()
+    log(f"Session location set to {value or 'default'} from the Dashboard.")
+
+async def open_session_location_dialog():
+    """Change --session-location without leaving the Dashboard."""
+
+    import re
+
+    current = str(
+        (settings.get("flags") or {}).get("session_location") or ""
+    )
+
+    # Pinned to the top so the on-screen keyboard leaves it visible.
+    dialog = ui.dialog().props("position=top")
+
+    with dialog, ui.card().classes("of-loc-card"):
+        ui.label("Session location").classes(
+            "of-section text-subtitle1 font-bold"
+        )
+
+        ui.label(
+            "Used for log and capture names from the next start."
+        ).classes("text-caption opacity-60")
+
+        with ui.row().classes("w-full gap-2"):
+            for name in _known_session_locations():
+                ui.button(
+                    name,
+                    icon="check" if name == current else None,
+                    on_click=lambda _e, n=name: dialog.submit(n),
+                ).props(
+                    "no-caps " + ("" if name == current else "outline")
+                ).classes("of-loc-chip")
+
+        with ui.row().classes("w-full no-wrap items-center"):
+            entry = ui.input(
+                "Or type a new location", value=current,
+            ).classes("flex-grow")
+
+            def submit_typed():
+                dialog.submit(("typed", (entry.value or "").strip()))
+
+            entry.on("keydown.enter", lambda _e: submit_typed())
+
+            ui.button(
+                "SAVE",
+                icon="check",
+                on_click=submit_typed,
+            ).classes("of-md-btn")
+
+            ui.button(
+                icon="close",
+                on_click=lambda: dialog.submit(None),
+            ).props("flat round").tooltip("Cancel")
+
+    result = await dialog
+
+    if result is None:
+        return
+
+    value = result[1] if isinstance(result, tuple) else result
+
+    if value and not re.fullmatch(r"[\w\-]{1,40}", value):
+        notify(
+            "Location: letters, numbers, dashes or underscores only.",
+            type="warning",
+        )
+        return
+
+    if value == current:
+        return
+
+    _set_session_location(value)
+
+    notify(
+        f"Session location: {value or 'default (range)'}",
+        type="positive",
+        timeout=3,
+    )
+
 def create_config_summary():
     """Build the Dashboard settings tiles.
 
@@ -2946,12 +3062,16 @@ def create_config_summary():
                 value = ui.label("").classes("of-dash-tile-value")
                 sub = ui.label("").classes("of-dash-tile-sub")
 
-            tile.on(
-                "click",
-                lambda _e, key=key, section=section: _open_settings_section(
-                    dash_widgets.get(f"{key}_section", section)
-                ),
-            )
+            if key == "session":
+                tile.on("click", open_session_location_dialog)
+
+            else:
+                tile.on(
+                    "click",
+                    lambda _e, key=key, section=section: _open_settings_section(
+                        dash_widgets.get(f"{key}_section", section)
+                    ),
+                )
 
             dash_widgets[f"{key}_tile"] = tile
             dash_widgets[f"{key}_value"] = value
@@ -7957,6 +8077,18 @@ def build_ui():
         line-height: 1.6;
         color: var(--of-text-muted);
         padding: 0 12px 10px;
+    }
+
+    .of-loc-card {
+        width: min(560px, 96vw);
+        background: var(--of-surface);
+        color: var(--of-text);
+        margin-top: 6px;
+        gap: 6px;
+    }
+
+    .of-loc-chip {
+        min-height: 40px;
     }
 
     .of-swap-list {
