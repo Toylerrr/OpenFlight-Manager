@@ -221,6 +221,9 @@ DEFAULT_SETTINGS = {
     # Dev switch: the Logs tab is for troubleshooting, so it stays
     # out of the header unless turned on. Per rig, like the channel.
     "show_logs": False,
+    # Name of the profile last applied or saved, shown on the
+    # Dashboard. Per rig, so profiles and imports never carry it.
+    "active_profile": "",
     # The OpenFlight kiosk defaults its own UI to 8080; the
     # Control Center sits alongside it on 8081 to avoid the clash.
     "web_port": 8081,
@@ -589,7 +592,6 @@ battery_result_label = None
 camera_result_label = None
 iwr_result_label = None
 log_textarea = None
-config_summary_labels = {}
 
 # How long plain toasts stay on the kiosk screen.
 TOAST_SECONDS = 20
@@ -690,6 +692,9 @@ def _safe_set(element, text):
     still firing after the page rebuilt) — that must stay a
     quiet diagnostic, never a page-killing exception.
     """
+
+    if element is None:
+        return
 
     try:
         with element.client:
@@ -2872,88 +2877,284 @@ def refresh_status():
     if core.loop is not None:
         update_config_summary()
 
+# Dashboard widgets: the profile card and the settings tiles.
+dash_widgets = {}
+
+# Filled by build_ui: lets a dashboard tile open its Settings section.
+settings_nav = {}
+
+def _fmt_num(value):
+    """12.0 -> 12, 17.1 -> 17.1 for compact tile text."""
+
+    try:
+        number = float(value)
+
+    except (TypeError, ValueError):
+        return str(value)
+
+    return str(int(number)) if number.is_integer() else f"{number:g}"
+
+def _active_flag_count(flag_values):
+    count = 0
+
+    for _group_name, entries in ADVANCED_FLAG_GROUPS:
+        for key, _kind, _hint, _choices in entries:
+            if flag_values.get(key) not in (None, "", False):
+                count += 1
+
+    return count
+
+# (tile key, title, Settings section it opens)
+DASH_TILES = (
+    ("trigger", "Trigger", "OPS243"),
+    ("ops", "OPS243", "OPS243"),
+    ("iwr", "IWR6843", "IWR6843"),
+    ("camera", "Camera", "Camera"),
+    ("ballistics", "Ballistics", "Advanced"),
+    ("ble", "Bluetooth LE", "OPS243"),
+    ("session", "Session", "Advanced"),
+    ("mock", "Mock mode", "OPS243"),
+    ("flags", "Launch flags", "Advanced"),
+)
+
+def _open_settings_section(section):
+    tabs = settings_nav.get("tabs")
+    rail = settings_nav.get("rail")
+
+    if tabs is None or rail is None:
+        return
+
+    if section == "Trigger-IWR":
+        section = "IWR6843"
+
+    tabs.set_value(settings_nav.get("settings_tab"))
+    rail.set_value(section)
+
 def create_config_summary():
-    """Build the dashboard configuration summary labels.
+    """Build the Dashboard settings tiles.
 
     Plain labels updated via set_text: cross-task safe, unlike
     refreshable views which depend on their creation slot.
     """
 
-    config_summary_labels.clear()
+    with ui.element("div").classes("of-dash-tiles w-full"):
+        for key, title, section in DASH_TILES:
+            tile = ui.element("div").classes("of-dash-tile")
 
-    for name in (
-        "trigger", "ops_port", "iwr6843", "ble",
-        "mock", "extra_args", "flags", "port",
-    ):
-        config_summary_labels[name] = ui.label("")
+            with tile:
+                ui.label(title).classes("of-dash-tile-title")
+                value = ui.label("").classes("of-dash-tile-value")
+                sub = ui.label("").classes("of-dash-tile-sub")
+
+            tile.on(
+                "click",
+                lambda _e, key=key, section=section: _open_settings_section(
+                    dash_widgets.get(f"{key}_section", section)
+                ),
+            )
+
+            dash_widgets[f"{key}_tile"] = tile
+            dash_widgets[f"{key}_value"] = value
+            dash_widgets[f"{key}_sub"] = sub
 
     update_config_summary()
 
+def _dash_tile_values():
+    """{tile key: (value, sub, on)} from the current settings."""
+
+    f = settings.get("flags") or {}
+
+    def flag(key):
+        value = f.get(key)
+        return None if value in (None, "") else value
+
+    tiles = {}
+
+    if f.get("iwr6843_self_trigger"):
+        parts = []
+
+        if flag("iwr6843_ball_detector"):
+            parts.append(str(f["iwr6843_ball_detector"]))
+
+        if flag("iwr6843_setup_poll_s") is not None:
+            parts.append(f"poll {_fmt_num(f['iwr6843_setup_poll_s'])} s")
+
+        tiles["trigger"] = (
+            "IWR self-trigger", " · ".join(parts) or "IWR6843", True
+        )
+        dash_widgets["trigger_section"] = "IWR6843"
+
+    else:
+        parts = []
+
+        if flag("trigger_threshold") is not None:
+            parts.append(f"threshold {_fmt_num(f['trigger_threshold'])}")
+
+        if flag("sound_pre_trigger") is not None:
+            parts.append(f"pre {_fmt_num(f['sound_pre_trigger'])}")
+
+        tiles["trigger"] = (
+            str(settings.get("trigger") or "hardware").capitalize(),
+            " · ".join(parts) or "OPS243",
+            True,
+        )
+        dash_widgets["trigger_section"] = "OPS243"
+
+    ops_parts = []
+
+    if flag("ops_baud") is not None:
+        ops_parts.append(f"{_fmt_num(f['ops_baud'])} baud")
+
+    if flag("sample_rate") is not None:
+        ops_parts.append(f"{_fmt_num(f['sample_rate'])} Hz")
+
+    tiles["ops"] = (
+        settings.get("ops_port") or "Auto detect",
+        " · ".join(ops_parts) or "serial port",
+        True,
+    )
+
+    if settings.get("iwr6843"):
+        iwr_parts = [flag("iwr6843_port") or "auto port"]
+
+        if flag("iwr6843_config"):
+            iwr_parts.append(Path(str(f["iwr6843_config"])).stem)
+
+        tiles["iwr"] = ("Enabled", " · ".join(iwr_parts), True)
+
+    else:
+        tiles["iwr"] = ("Off", "angle radar not used", False)
+
+    if f.get("camera_capture"):
+        size = ""
+
+        if flag("camera_capture_width") and flag("camera_capture_height"):
+            size = (
+                f"{_fmt_num(f['camera_capture_width'])}×"
+                f"{_fmt_num(f['camera_capture_height'])}"
+            )
+
+        fps = flag("camera_capture_fps")
+
+        tiles["camera"] = (
+            f"{_fmt_num(fps)} fps" if fps is not None else "On",
+            size or "capture on",
+            True,
+        )
+
+    else:
+        tiles["camera"] = ("Off", "no shot capture", False)
+
+    model = f.get("ballistics_model")
+
+    if model == "legacy":
+        tiles["ballistics"] = ("Legacy", "carry table", True)
+
+    else:
+        tiles["ballistics"] = (
+            "Physics",
+            "calculated spin" if f.get("calculated_spin") else "carry model",
+            True,
+        )
+
+    tiles["ble"] = (
+        ("On", "mobile app", True)
+        if settings.get("ble")
+        else ("Off", "no app link", False)
+    )
+
+    if f.get("no_logging"):
+        tiles["session"] = ("Not logged", "--no-logging", False)
+
+    else:
+        tiles["session"] = (
+            str(flag("session_location") or "range"),
+            str(flag("log_dir") or "~/openflight_sessions"),
+            True,
+        )
+
+    tiles["mock"] = (
+        ("On", "no radar hardware", True)
+        if settings.get("mock")
+        else ("Off", "real hardware", False)
+    )
+
+    count = _active_flag_count(f)
+    extra = (settings.get("extra_args") or "").strip()
+
+    tiles["flags"] = (
+        f"{count} set",
+        f"+ {extra}" if extra else "no extra args",
+        True,
+    )
+
+    return tiles
+
 def update_config_summary():
-    """Set the dashboard configuration summary text."""
+    """Refresh the Dashboard profile card and settings tiles."""
 
-    flag_values = settings.get("flags") or {}
+    if not dash_widgets:
+        return
 
-    active_flags = []
+    for key, (value, sub, on) in _dash_tile_values().items():
+        _safe_set(dash_widgets.get(f"{key}_value"), value)
+        _safe_set(dash_widgets.get(f"{key}_sub"), sub)
 
-    for _group_name, entries in ADVANCED_FLAG_GROUPS:
-        for key, kind, _hint, _choices in entries:
-            value = flag_values.get(key)
+        tile = dash_widgets.get(f"{key}_tile")
 
-            if value in (None, "", False):
-                continue
+        if tile is not None:
+            try:
+                if on:
+                    tile.classes(remove="of-dash-off")
+                else:
+                    tile.classes(add="of-dash-off")
 
-            if key == "ballistics_model":
-                active_flags.append(
-                    "--ballistics"
-                    if value == "physics"
-                    else "--no-ballistics"
-                )
+            except Exception:
+                pass
 
-            elif kind == "bool":
-                active_flags.append(flag_name(key))
+    name, state = active_profile_state()
 
-            else:
-                # Value-carrying flags show their argument on the
-                # dashboard, exactly as they reach the launcher.
-                active_flags.append(
-                    f"{flag_name(key)} {value}"
-                )
+    _safe_set(dash_widgets.get("profile_name"), name or "No profile")
 
-    values = {
-        "trigger": f"Trigger: {settings['trigger']}",
-        "ops_port": (
-            f"OPS port: {settings['ops_port'] or 'Auto detect'}"
-        ),
-        "iwr6843": (
-            "IWR6843: "
-            + ("Enabled" if settings["iwr6843"] else "Disabled")
-        ),
-        "ble": (
-            "Bluetooth LE: "
-            + ("On" if settings.get("ble") else "Off")
-        ),
-        "mock": (
-            "Mock mode: "
-            + ("On" if settings["mock"] else "Off")
-        ),
-        "extra_args": (
-            f"Extra args: {settings['extra_args'] or 'None'}"
-        ),
-        "flags": (
-            "Extra CLI flags: "
-            + (" ".join(active_flags) if active_flags else "None")
-        ),
-        "port": (
-            f"Control Center port: {settings['web_port']}"
-        ),
-    }
+    badge = dash_widgets.get("profile_badge")
 
-    for name, text in values.items():
-        label = config_summary_labels.get(name)
+    if badge is not None:
+        text, css = {
+            "none": ("Custom", "of-badge-off"),
+            "saved": ("Saved", "of-badge-ok"),
+            "edited": ("Edited", "of-badge-mod"),
+            "missing": ("Deleted", "of-badge-off"),
+        }[state]
 
-        if label is not None:
-            _safe_set(label, text)
+        _safe_set(badge, text)
+
+        try:
+            badge.classes(
+                replace=f"of-badge {css}"
+            )
+
+        except Exception:
+            pass
+
+    running = is_running()
+
+    status = "OpenFlight running" if running else "OpenFlight stopped"
+
+    if settings.get("branch"):
+        status += f" · {settings['branch']}"
+
+    _safe_set(dash_widgets.get("status"), status)
+
+    dot = dash_widgets.get("status_dot")
+
+    if dot is not None:
+        try:
+            dot.classes(
+                replace="of-dot " + ("of-dot-on" if running else "of-dot-off")
+            )
+
+        except Exception:
+            pass
 
 # ============================================================
 # Git branch discovery
@@ -5435,6 +5636,7 @@ async def scan_settings_from_camera():
     # imported file never moves a rig on or off beta.
     cleaned["update_channel"] = settings.get("update_channel", "stable")
     cleaned["show_logs"] = bool(settings.get("show_logs", False))
+    cleaned["active_profile"] = str(settings.get("active_profile") or "")
 
     settings.clear()
     settings.update(cleaned)
@@ -5517,7 +5719,7 @@ def settings_diff_lines(incoming):
 
 PROFILE_EXCLUDED_KEYS = (
     "branch", "web_port", "openflight_repo", "manager_repo",
-    "update_channel", "show_logs",
+    "update_channel", "show_logs", "active_profile",
 )
 
 def _profile_path(name):
@@ -5593,6 +5795,8 @@ async def save_profile():
 
     log(f"Profile {'overwritten' if existed else 'saved'}: {name}")
 
+    _set_active_profile(name)
+
     notify(
         f"Profile {name} "
         + ("overwritten" if existed else "saved")
@@ -5602,6 +5806,54 @@ async def save_profile():
     )
 
     _refresh_profile_ui()
+
+def _set_active_profile(name):
+    """Remember which profile the rig is running and refresh."""
+
+    settings["active_profile"] = name or ""
+    save_settings()
+    update_config_summary()
+
+_profile_state_cache = {}
+
+def active_profile_state():
+    """(name, state) for the Dashboard's profile card.
+
+    state is "none" (no profile applied), "saved" (settings match
+    the profile file), "edited" (changed since it was applied) or
+    "missing" (the profile file was deleted or is unreadable).
+    """
+
+    name = str(settings.get("active_profile") or "")
+
+    if not name:
+        return "", "none"
+
+    path = _profile_path(name)
+
+    try:
+        stat = path.stat()
+        key = (name, stat.st_mtime_ns, stat.st_size)
+
+        profile = _profile_state_cache.get(key)
+
+        if profile is None:
+            profile = json.loads(path.read_text(encoding="utf-8"))
+            _profile_state_cache.clear()
+            _profile_state_cache[key] = profile
+
+    except (OSError, json.JSONDecodeError):
+        return name, "missing"
+
+    if not isinstance(profile, dict):
+        return name, "missing"
+
+    merged = _sanitize_imported_settings({**settings, **profile})
+
+    if merged is None:
+        return name, "missing"
+
+    return name, ("edited" if settings_diff_lines(merged) else "saved")
 
 def _profile_apply_merged(merged):
     """Replace the per-profile keys and refresh the whole UI."""
@@ -5668,6 +5920,8 @@ async def apply_profile_by_name(name):
     changes = settings_diff_lines(merged)
 
     if not changes:
+        _set_active_profile(name)
+
         notify(
             f"{name} matches the current configuration.",
             type="info",
@@ -5709,6 +5963,8 @@ async def apply_profile_by_name(name):
         notify("Profile switch discarded.", type="info", timeout=3)
         return
 
+    settings["active_profile"] = name
+
     _profile_apply_merged(merged)
 
     log(f"Profile applied: {name} ({len(changes)} changes).")
@@ -5737,6 +5993,9 @@ async def delete_profile():
             return
 
         log(f"Profile deleted: {name}")
+
+        if settings.get("active_profile") == name:
+            _set_active_profile("")
 
         notify(f"Profile {name} deleted.", type="positive", timeout=4)
         _refresh_profile_ui()
@@ -6069,6 +6328,7 @@ async def import_settings_file():
     # imported file never moves a rig on or off beta.
     cleaned["update_channel"] = settings.get("update_channel", "stable")
     cleaned["show_logs"] = bool(settings.get("show_logs", False))
+    cleaned["active_profile"] = str(settings.get("active_profile") or "")
 
     settings.clear()
     settings.update(cleaned)
@@ -7078,7 +7338,7 @@ def build_ui():
     global openflight_repo_input, manager_repo_input
     global cloud_endpoint_input, cloud_status_label
     global cloud_link_button, cloud_raw_switch
-    global profile_select, profile_name_input, dash_profile_select
+    global profile_select, profile_name_input
     global log_textarea
     global iwr_result_label
     global ops_result_label, battery_result_label, camera_result_label
@@ -7179,11 +7439,22 @@ def build_ui():
     /* Compact header for the 7-inch kiosk: single row, logo instead
      * of icon+text, inline tabs without a second bar look. */
     .of-logo {
-        height: 30px;
-        width: auto !important;
-        max-width: 220px;
-        object-fit: contain;
         flex-shrink: 0;
+        padding: 0 10px 0 4px;
+        font-size: 20px;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        line-height: 1;
+        white-space: nowrap;
+        user-select: none;
+    }
+
+    .of-logo .of-wm-a {
+        color: var(--of-text);
+    }
+
+    .of-logo .of-wm-b {
+        color: var(--of-accent);
     }
 
     .q-header .q-icon {
@@ -7478,6 +7749,174 @@ def build_ui():
         color: var(--of-accent) !important;
     }
 
+    /* Dashboard: profile card and settings tiles. */
+    .of-dash-card {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        background: var(--of-surface);
+        border: 1px solid var(--of-border-soft);
+        border-left: 3px solid var(--of-accent);
+        border-radius: var(--of-radius);
+        padding: 8px 12px;
+    }
+
+    .of-dash-id {
+        flex: 1 1 auto;
+        min-width: 0;
+    }
+
+    .of-dash-kicker {
+        font-size: 10.5px;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: var(--of-text-faint);
+    }
+
+    .of-dash-name {
+        font-size: 22px;
+        font-weight: 700;
+        line-height: 1.15;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .of-dash-status {
+        font-size: 12.5px;
+        color: var(--of-text-muted);
+    }
+
+    .of-dot {
+        display: inline-block;
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        margin-right: 6px;
+        background: var(--of-text-faint);
+    }
+
+    .of-dot.of-dot-on {
+        background: #4ade80;
+    }
+
+    .of-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border-radius: var(--of-radius);
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        white-space: nowrap;
+    }
+
+    .of-badge.of-badge-ok {
+        background: rgba(74, 222, 128, 0.16);
+        color: #16a34a;
+    }
+
+    body.body--dark .of-badge.of-badge-ok {
+        color: #4ade80;
+    }
+
+    .of-badge.of-badge-mod {
+        background: rgba(212, 175, 55, 0.18);
+        color: #a07f12;
+    }
+
+    body.body--dark .of-badge.of-badge-mod {
+        color: var(--of-accent);
+    }
+
+    .of-badge.of-badge-off {
+        background: rgba(128, 128, 128, 0.18);
+        color: var(--of-text-muted);
+    }
+
+    .of-dash-actions {
+        flex: 0 0 auto;
+        gap: 8px;
+    }
+
+    .of-dash-actions .q-btn {
+        min-height: 44px;
+    }
+
+    .of-dash-start {
+        min-width: 120px;
+    }
+
+    .of-dash-tiles {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+        margin-top: 8px;
+    }
+
+    .of-dash-tile {
+        background: var(--of-surface);
+        border: 1px solid var(--of-border-soft);
+        border-radius: var(--of-radius);
+        padding: 7px 10px;
+        cursor: pointer;
+        min-width: 0;
+        transition: border-color 0.15s;
+    }
+
+    .of-dash-tile:active,
+    .of-dash-tile:hover {
+        border-color: var(--of-accent);
+    }
+
+    .of-dash-tile > * {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .of-dash-tile-title {
+        font-size: 10.5px;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        color: var(--of-text-faint);
+    }
+
+    .of-dash-tile-value {
+        font-size: 16px;
+        font-weight: 600;
+        line-height: 1.25;
+    }
+
+    .of-dash-tile-sub {
+        font-size: 11.5px;
+        color: var(--of-text-muted);
+    }
+
+    .of-dash-tile.of-dash-off .of-dash-tile-value {
+        color: var(--of-text-faint);
+    }
+
+    .of-swap-list {
+        width: min(420px, 80vw);
+        height: min(260px, 50vh);
+    }
+
+    .of-swap-list .q-btn {
+        margin-bottom: 6px;
+    }
+
+    @media (max-width: 600px) {
+        .of-dash-card {
+            flex-wrap: wrap;
+        }
+
+        .of-dash-tiles {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+    }
+
     /* Settings: section rail on the left, one section on the right. */
     .of-settings {
         display: grid;
@@ -7520,7 +7959,8 @@ def build_ui():
 
     /* Small screens: less padding around the whole Settings page. */
     @media (max-height: 720px) {
-        .q-tab-panel.of-settings-page {
+        .q-tab-panel.of-settings-page,
+        .q-tab-panel.of-dash-page {
             padding: 8px 10px !important;
         }
 
@@ -7665,11 +8105,11 @@ def build_ui():
     # ============================================================
 
     with ui.header().classes("items-center gap-2"):
-        ui.image(
-            f"data:image/png;base64,{LOGO_PNG_B64}"
-        ).classes(
-            "of-logo"
-        )
+        ui.html(
+            '<span class="of-wm-a">OPEN</span>'
+            '<span class="of-wm-b">FLIGHT</span>',
+            sanitize=False,
+        ).classes("of-logo")
 
         # Tabs live in the fixed header, so switching is possible from
         # anywhere on the page, even when scrolled to the bottom.
@@ -7797,7 +8237,7 @@ def build_ui():
         # Dashboard
         # --------------------------------------------------------
 
-        with ui.tab_panel(dashboard_tab):
+        with ui.tab_panel(dashboard_tab).classes("of-dash-page"):
 
             # Self-update banner: stays hidden for source runs and
             # when the release is current; frozen builds check a
@@ -7823,40 +8263,88 @@ def build_ui():
                     on_click=run_manager_close,
                 ).classes("of-md-btn").set_visibility(False)
 
-            with ui.row().classes("w-full items-center"):
-                ui.label("Profile:").classes(
-                    "text-caption opacity-60"
-                )
+            async def open_profile_swap():
+                names = list_profiles()
 
-                dash_profile_select = ui.select(
-                    list_profiles(),
-                    label="Quick swap",
-                    value=None,
-                ).classes("flex-grow")
+                if not names:
+                    notify(
+                        "No profiles yet. Save one under "
+                        "Settings → Profiles.",
+                        type="info",
+                        timeout=4,
+                    )
+                    return
 
-                ui.button(
-                    "SWAP",
-                    icon="swap_horiz",
-                    on_click=lambda **_kw: apply_profile_by_name(
-                        dash_profile_select.value
-                    ),
-                ).classes("of-md-btn")
+                picker = ui.dialog()
+                current = settings.get("active_profile") or ""
 
-            ui.button(
-                "START",
-                icon="play_arrow",
-                on_click=start_openflight,
-            ).props(
-                "color=positive"
-            ).classes(
-                "of-big-btn w-full"
-            )
+                with picker, ui.card().classes("of-qr-card"):
+                    ui.label("Switch profile").classes(
+                        "of-section text-subtitle1 font-bold"
+                    )
 
-            ui.separator()
+                    with ui.scroll_area().classes("of-swap-list"):
+                        for profile_name in names:
+                            ui.button(
+                                profile_name,
+                                icon=(
+                                    "check" if profile_name == current
+                                    else "style"
+                                ),
+                                on_click=lambda _e, n=profile_name: picker.submit(n),
+                            ).props(
+                                "outline align=left no-caps"
+                            ).classes("of-md-btn w-full")
 
-            ui.label("Current configuration").classes(
-                "of-section text-h6"
-            )
+                    ui.button(
+                        "CANCEL",
+                        icon="close",
+                        on_click=lambda: picker.submit(None),
+                    ).props("flat").classes("of-md-btn w-full")
+
+                chosen = await picker
+
+                if chosen:
+                    await apply_profile_by_name(chosen)
+
+            with ui.element("div").classes("of-dash-card w-full"):
+                with ui.column().classes("of-dash-id gap-0"):
+                    ui.label("Active profile").classes("of-dash-kicker")
+
+                    with ui.row().classes("items-center no-wrap gap-2"):
+                        dash_widgets["profile_name"] = ui.label(
+                            ""
+                        ).classes("of-dash-name")
+
+                        dash_widgets["profile_badge"] = ui.label(
+                            ""
+                        ).classes("of-badge")
+
+                    with ui.row().classes("items-center no-wrap gap-0"):
+                        dash_widgets["status_dot"] = ui.element(
+                            "span"
+                        ).classes("of-dot")
+
+                        dash_widgets["status"] = ui.label("").classes(
+                            "of-dash-status"
+                        )
+
+                with ui.row().classes("of-dash-actions no-wrap"):
+                    ui.button(
+                        "SWAP",
+                        icon="swap_horiz",
+                        on_click=open_profile_swap,
+                    ).props("outline").classes("of-md-btn of-dash-swap")
+
+                    ui.button(
+                        "START",
+                        icon="play_arrow",
+                        on_click=start_openflight,
+                    ).props(
+                        "color=positive"
+                    ).classes(
+                        "of-md-btn of-dash-start"
+                    )
 
             create_config_summary()
 
@@ -7868,7 +8356,6 @@ def build_ui():
             ui.timer(3.0, refresh_battery_icon, once=True)
             ui.timer(120.0, refresh_battery_icon)
 
-            profile_widget_selects.insert(0, dash_profile_select)
 
             # Faint provenance line at the bottom of the dashboard.
             dashboard_footer["line"] = ui.label("").classes(
@@ -8089,6 +8576,10 @@ def build_ui():
                     st_backup = ui.tab("Backup & share", icon="swap_horiz")
                     st_startup = ui.tab("Startup", icon="power_settings_new")
                     st_dev = ui.tab("Developer", icon="code")
+
+                settings_nav.update(
+                    tabs=tabs, settings_tab=settings_tab, rail=settings_rail,
+                )
 
                 # A new section starts at its top.
                 settings_rail.on_value_change(

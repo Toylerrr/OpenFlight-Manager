@@ -19,7 +19,7 @@ The manager automatically downloads the latest release on first launch. No manua
 
 | Tab | Features |
 |---|---|
-| **Dashboard** | Start OpenFlight, view status and installed version |
+| **Dashboard** | Start OpenFlight, see the active profile (Saved or Edited), swap profiles, and see the key settings at a glance; tap a tile to open its Settings section |
 | **Sessions** | Browse OpenFlight session logs: shot table, trends, shot details and high-speed camera replays |
 | **Install** | Install and update OpenFlight directly from GitHub |
 | **Hardware** | Under Settings: check OPS243, IWR6843, camera and battery status |
