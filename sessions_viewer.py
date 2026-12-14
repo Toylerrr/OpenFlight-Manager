@@ -458,7 +458,6 @@ body.body--light .ofs {
 }
 @media (min-width: 1280px) {
     .ofs-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-    .ofs-grid .ofs-span { grid-column: 1 / -1; }
 }
 
 /* Shot table */
@@ -590,7 +589,6 @@ body.body--light .ofs {
     letter-spacing: 0.12em;
     margin-right: 2px;
 }
-.ofs-row .ofs-gap { flex: 1; }
 .ofs-seek { flex-wrap: nowrap; }
 .ofs-seek input[type=range] {
     flex: 1;

@@ -92,7 +92,6 @@ except OSError:
     APP_VERSION = None
 
 _MANAGER_REPO = "https://github.com/Toylerrr/OpenFlight-Manager"
-_MANAGER_REPO_API = "https://api.github.com/repos/Toylerrr/OpenFlight-Manager"
 _OPENFLIGHT_REPO_DEFAULT = "https://github.com/open-flight/openflight"
 _MANAGER_REPO_DEFAULT = _MANAGER_REPO
 
@@ -568,7 +567,6 @@ ADVANCED_FLAG_GROUPS = [
 # ============================================================
 
 process = None
-process_reader_task = None
 launching = False
 
 # Guard against a double-tap on INSTALL while the clone runs.
@@ -583,7 +581,6 @@ if LOG_FILE.exists():
         pass
 
 # UI references
-dashboard_widgets = {}
 dashboard_footer = {}
 install_version_widgets = {}
 flag_controls = {}
@@ -3851,7 +3848,7 @@ def restore_manager():
 async def read_process_output(proc):
     """Read OpenFlight output in the background."""
 
-    global process, process_reader_task
+    global process
 
     try:
         while True:
@@ -3894,7 +3891,6 @@ async def read_process_output(proc):
     finally:
         if process is proc:
             process = None
-            process_reader_task = None
 
         # OpenFlight is gone; give the screen back to the manager.
         restore_manager()
@@ -3910,7 +3906,7 @@ async def read_process_output(proc):
 async def start_openflight():
     """Launch start-kiosk.sh; OpenFlight stops itself."""
 
-    global process, process_reader_task, launching
+    global process, launching
 
     # Guard against touch double-taps: the script's instance
     # lock rejects a second server, but without this guard the
@@ -3974,7 +3970,7 @@ async def start_openflight():
             # the UI calls it makes (log view, notifications)
             # resolve; a bare asyncio task has no slot and every
             # UI call would fail with "slot stack is empty".
-            process_reader_task = background_tasks.create(
+            background_tasks.create(
                 read_process_output(process),
                 name="openflight-process-reader",
                 context=ui.context.client,
@@ -4672,14 +4668,12 @@ SETTINGS_FILE_TYPES = ("JSON files (*.json)",)
 
 # QR handoff between the manager and a phone: the whole settings
 # payload is compact JSON, zlib-deflated and base64url'd. The
-# current payload (OFQ1) carries ALL settings with compacted key
+# current payload (OFC1) carries ALL settings with compacted key
 # names, so a rig's full configuration transfers exactly as-is
 # even when the receiving rig has different defaults; the legacy
-# formats (OFM1 full, OFD1 delta) remain decode-able.
+# full format (OFM1) remains decode-able.
 QR_PAYLOAD_PREFIX = "OFM1:"
-QR_DELTA_PREFIX = "OFD1:"
 QR_COMPACT_PREFIX = "OFC1:"
-QR_SCREEN_SIZE = "min(70vh, 62vw):min(70vh, 62vw)"
 
 PREVIEW_PATH = Path("/tmp/of_qr_preview.jpg")
 QR_RESULT_PATH = Path("/tmp/of_qr_result.json")
@@ -5609,7 +5603,7 @@ async def save_profile():
 
     _refresh_profile_ui()
 
-def _profile_apply_merged(merged, applied_name):
+def _profile_apply_merged(merged):
     """Replace the per-profile keys and refresh the whole UI."""
 
     for key, value in merged.items():
@@ -5715,13 +5709,13 @@ async def apply_profile_by_name(name):
         notify("Profile switch discarded.", type="info", timeout=3)
         return
 
-    await _profile_apply_merged(merged, name)
+    _profile_apply_merged(merged)
 
     log(f"Profile applied: {name} ({len(changes)} changes).")
 
     notify(f"Profile {name} applied.", type="positive", timeout=4)
 
-def delete_profile():
+async def delete_profile():
     """Remove the selected profile file from the rig."""
 
     name = profile_select.value
@@ -5767,17 +5761,8 @@ def delete_profile():
                 on_click=lambda: confirm.submit(True),
             ).props("color=negative").classes("of-md-btn flex-grow")
 
-    async def run_confirm():
-        return await confirm
-
-    def wrapped():
-        import asyncio as _asyncio
-
-        approved = _asyncio.ensure_future(run_confirm())
-
-        _asyncio.get_event_loop().run_until_complete(approved)
-
-    threading.Thread(target=wrapped, daemon=True).start()
+    if await confirm is True:
+        do_delete()
 
 # Every profile select widget across pages, filled by build_ui.
 profile_widget_selects = []
@@ -6473,13 +6458,13 @@ def _update_available():
 def _download_manager_update(tag):
     """Install the release's package over the current install.
 
-    The release package is a tarball whose top level is always the
-    application folder "openflight-manager"; it is downloaded and
+    The release package is a tarball whose top level is always an
+    entry named "openflight-manager": the onefile binary today, or
+    an application folder in a onedir build. It is downloaded and
     unpacked into a staging folder, then swapped into
     ~/.openflight/ with renames: the running process keeps its old
-    inode/directory through the swap, so a failure never leaves a
-    broken install. Legacy installs keep the manager as a bare
-    file; moving that file aside frees the name for the folder.
+    inode through the swap, so a failure never leaves a broken
+    install.
 
     Returns True on success.
     """
@@ -6583,7 +6568,7 @@ LAUNCHER_DESKTOP = """\
 Type=Application
 Name=OpenFlight Manager
 Comment=Downloads (once) and starts the OpenFlight Control Center
-Exec=/bin/sh -c 'T="$HOME/.openflight"; LOG="$T/logs"; BASE="https://github.com/Toylerrr/OpenFlight-Manager"; URL="$BASE/releases/latest/download/openflight-manager-linux-arm64.tar.gz"; ICON="$BASE/raw/main/photos/manager-logo.png"; BIN="$T/openflight-manager/openflight-manager"; mkdir -p "$T" "$LOG"; if ! [ -x "$BIN" ]; then echo "[$(date +%%T)] downloading $URL" >> "$LOG/desktop.log"; a=0; until curl -fsSL "$URL" -o "$T/part" && [ -s "$T/part" ]; do a=$((a+1)); if [ "$a" -ge 3 ]; then notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%%T)] download from $URL failed after 3 attempts" >> "$LOG/desktop.log"; rm -f "$T/part"; exit 1; fi; echo "[$(date +%%T)] download attempt $a failed; retrying in 5 s" >> "$LOG/desktop.log"; sleep 5; done; chmod +x "$T/part" && mv -f "$T/part" "$BIN" || { echo "[$(date +%%T)] install step failed" >> "$LOG/desktop.log"; exit 1; }; mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps"; curl -fsSL "$ICON" -o "$HOME/.local/share/icons/hicolor/256x256/apps/openflight-manager.png" || true; echo "[$(date +%%T)] installed from $URL" >> "$LOG/desktop.log"; fi; exec "$BIN"'
+Exec=/bin/sh -c 'T="$HOME/.openflight"; LOG="$T/logs"; BASE="https://github.com/Toylerrr/OpenFlight-Manager"; URL="$BASE/releases/latest/download/openflight-manager"; ICON="$BASE/raw/main/photos/manager-logo.png"; BIN="$T/openflight-manager"; mkdir -p "$T" "$LOG"; if ! [ -x "$BIN" ]; then echo "[$(date +%%T)] downloading $URL" >> "$LOG/desktop.log"; a=0; until curl -fsSL "$URL" -o "$T/part" && [ -s "$T/part" ]; do a=$((a+1)); if [ "$a" -ge 3 ]; then notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%%T)] download from $URL failed after 3 attempts" >> "$LOG/desktop.log"; rm -f "$T/part"; exit 1; fi; echo "[$(date +%%T)] download attempt $a failed; retrying in 5 s" >> "$LOG/desktop.log"; sleep 5; done; chmod +x "$T/part" && mv -f "$T/part" "$BIN" || { echo "[$(date +%%T)] install step failed" >> "$LOG/desktop.log"; exit 1; }; mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps"; curl -fsSL "$ICON" -o "$HOME/.local/share/icons/hicolor/256x256/apps/openflight-manager.png" || true; echo "[$(date +%%T)] installed from $URL" >> "$LOG/desktop.log"; fi; exec "$BIN"'
 TryExec=curl
 Terminal=false
 Icon=openflight-manager
@@ -6595,10 +6580,11 @@ X-GNOME-UsesNotifications=true
 def _refresh_installed_launcher():
     """Keep copied launchers in step with the current install layout.
 
-    The tarball package installs the manager as a folder with the
-    binary inside, so launchers that still exec the bare legacy file
-    would break. Copies of the launcher in the applications menu and
-    on the desktop are rewritten with the current Exec shape.
+    The manager installs as the bare onefile binary
+    ~/.openflight/openflight-manager. Copies of the launcher in the
+    applications menu and on the desktop are rewritten with the
+    current Exec shape (LAUNCHER_DESKTOP mirrors the repository's
+    openflight-manager.desktop).
     """
 
     home = Path.home()
@@ -6625,8 +6611,8 @@ def _refresh_installed_launcher():
             log(f"Could not refresh {path}: {error}")
 
     # The autostart unit carries the same Exec path; refresh it and
-    # reload the user manager so the next boot executes the folder
-    # layout.
+    # reload the user manager so the next boot executes the current
+    # install.
     unit = home / ".config/systemd/user" / AUTOSTART_SERVICE
 
     try:
@@ -7236,10 +7222,6 @@ def build_ui():
         transition: opacity 60ms ease;
     }
 
-    .of-pv-hidden {
-        opacity: 0;
-    }
-
     .q-expansion-item .q-item {
         min-height: 46px;
     }
@@ -7292,12 +7274,6 @@ def build_ui():
 
     .q-notification {
         border-radius: var(--of-radius);
-    }
-
-    .of-title {
-        color: var(--of-accent);
-        letter-spacing: 0.18em;
-        font-weight: 700;
     }
 
     .of-section {
