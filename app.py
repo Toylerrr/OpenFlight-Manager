@@ -7452,6 +7452,19 @@ def build_ui():
         border-radius: var(--of-radius);
     }
 
+    /* Toast buttons (DISMISS) take the toast's own text colour, with
+     * an outline: Quasar paints toast actions in the primary colour,
+     * and our gold primary vanished on the yellow warning toast. */
+    .q-notification .q-notification__actions {
+        color: inherit !important;
+    }
+
+    .q-notification .q-notification__actions .q-btn {
+        color: inherit !important;
+        border: 1px solid currentColor;
+        margin-left: 8px;
+    }
+
     .of-section {
         text-transform: uppercase;
         letter-spacing: 0.14em;
