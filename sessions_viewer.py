@@ -616,6 +616,47 @@ body.body--light .ofs {
 }
 .ofs-player-meta span { overflow-wrap: anywhere; }
 
+/* Short screens (the 7-inch kiosk): video left, every control in a
+ * column on the right, so the whole player fits on one screen. */
+@media (min-width: 640px) and (max-height: 720px) {
+    .ofs-replay-panel > .ofs-head { display: none; }
+    .ofs-replay-body { padding: 8px 10px; }
+    .ofs-shotnav { margin-bottom: 8px; }
+    .ofs-shotnav .ofs-btn { min-height: 40px; }
+    .ofs-shotnav .ofs-shotname { font-size: 0.95rem; }
+    .ofs-replaybox.ofs-has-player {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 304px;
+        grid-template-rows: auto 1fr;
+        gap: 0 10px;
+    }
+    .ofs-replaybox .ofs-media { grid-column: 1; grid-row: 1; }
+    .ofs-replaybox .ofs-player-meta { grid-column: 1; grid-row: 2; }
+    .ofs-replaybox .ofs-controls {
+        grid-column: 2;
+        grid-row: 1 / span 2;
+        margin-top: 0;
+        align-content: start;
+        gap: 6px;
+    }
+    .ofs-media { min-height: 0; }
+    .ofs-media video, .ofs-media canvas { max-height: calc(100vh - 230px); }
+    .ofs-controls .ofs-row { flex-wrap: nowrap; gap: 5px; }
+    .ofs-transport .ofs-btn { padding: 0 10px; }
+    .ofs-transport [data-act="toggle"] span { display: none; }
+    .ofs-transport [data-act="toggle"] { flex: 1; }
+    .ofs-speed .ofs-label { display: none; }
+    .ofs-speed .ofs-btn, .ofs-toggles .ofs-btn {
+        flex: 1;
+        padding: 0 4px;
+        min-height: 40px;
+        font-size: 0.7rem;
+        letter-spacing: 0.04em;
+    }
+    .ofs-seek input[type=range] { height: 40px; }
+    .ofs-counter { min-width: 0; font-size: 0.7rem; }
+}
+
 /* Shot details */
 .ofs-detail-body { padding: 12px 14px; }
 .ofs-detail-grid {
@@ -1111,7 +1152,10 @@ async function selectSession(summary, opts = {}) {
     });
     selectShot(withClip || session.shots[session.shots.length - 1]);
   }
-  if (!opts.keepView) window.scrollTo({ top: 0 });
+  if (!opts.keepView) {
+    window.scrollTo({ top: 0 });
+    requestAnimationFrame(revealReplay);
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -1175,7 +1219,7 @@ function renderSession() {
     </section>
 
     <div class="ofs-grid">
-      <section class="ofs-panel">
+      <section class="ofs-panel ofs-replay-panel">
         <div class="ofs-head"><h2>Camera replay</h2><span class="ofs-hint ofs-mono" data-role="replaykind"></span></div>
         <div class="ofs-replay-body">
           <div class="ofs-shotnav">
@@ -1183,7 +1227,7 @@ function renderSession() {
             <div class="ofs-shotname" data-role="shotname"></div>
             <button type="button" class="ofs-btn" data-act="nextshot" title="Next shot">${icon('chevron_right')}</button>
           </div>
-          <div data-role="replaybox"></div>
+          <div class="ofs-replaybox" data-role="replaybox"></div>
         </div>
       </section>
 
@@ -1353,7 +1397,7 @@ function renderRows() {
       <td>${fmt(shot.estimated_carry_yards, 1)}</td>
       <td class="left ofs-wide">${esc(shot.club || '—')}</td>
       <td class="center">${clip}</td>`;
-    tr.addEventListener('click', () => selectShot(shot));
+    tr.addEventListener('click', () => { selectShot(shot); revealReplay(); });
     body.appendChild(tr);
   }
 }
@@ -1401,6 +1445,18 @@ function updateShotNav() {
   if (finite(num(shot.estimated_carry_yards))) bits.push(`${fmt(shot.estimated_carry_yards, 1)} yd`);
   if (shot.club) bits.push(esc(shot.club));
   name.innerHTML = `Shot #${esc(n)}<small>${bits.join(' · ') || '&nbsp;'}</small>`;
+}
+
+// The 7-inch kiosk: the player only fits on screen when its panel
+// sits right under the header, so bring it there when a shot opens.
+const compact = () => window.matchMedia('(min-width: 640px) and (max-height: 720px)').matches;
+
+function revealReplay() {
+  const panel = q('.ofs-replay-panel');
+  if (!panel || !compact()) return;
+  const header = document.querySelector('.q-header');
+  const top = header ? header.getBoundingClientRect().bottom : 0;
+  window.scrollBy({ top: panel.getBoundingClientRect().top - top - 8 });
 }
 
 function selectShot(shot, opts = {}) {
@@ -1596,6 +1652,7 @@ function bindChart() {
     const hit = chartHit(ev.clientX, ev.clientY);
     if (hit) {
       selectShot(hit.shot, { scroll: true });
+      revealReplay();
       showTip(hit, ev.clientX, ev.clientY);
     }
   });
@@ -1623,6 +1680,7 @@ async function renderReplay() {
   if (!box) return;
   const token = ++state.renderToken;
   stopPlayer();
+  box.classList.remove('ofs-has-player');
   const session = state.active;
   const shot = state.shot;
   if (!shot) { showReplayPrompt(); return; }
@@ -1670,7 +1728,7 @@ function speedButtons() {
 
 function controlsHtml(opts) {
   return `
-    <div class="ofs-row">
+    <div class="ofs-row ofs-transport">
       <button type="button" class="ofs-btn primary" data-act="toggle">${icon('play_arrow')}<span>Play</span></button>
       <button type="button" class="ofs-btn" data-act="prev" title="Previous frame">−1</button>
       <button type="button" class="ofs-btn" data-act="next" title="Next frame">+1</button>
@@ -1681,9 +1739,10 @@ function controlsHtml(opts) {
       <input type="range" data-act="seek" min="0" max="${opts.max}" step="1" value="0" aria-label="Replay position">
       <span class="ofs-counter ofs-mono" data-role="counter"></span>
     </div>
-    <div class="ofs-row">
+    <div class="ofs-row ofs-speed">
       <span class="ofs-label">Speed</span>${speedButtons()}
-      <span class="ofs-gap"></span>
+    </div>
+    <div class="ofs-row ofs-toggles">
       <button type="button" class="ofs-btn${state.loop ? ' on' : ''}" data-act="loop">Loop</button>
       <button type="button" class="ofs-btn${opts.mirror ? ' on' : ''}" data-act="mirror">Mirror</button>
       ${opts.stretch ? `<button type="button" class="ofs-btn${state.stretch ? ' on' : ''}" data-act="stretch">Contrast</button>` : ''}
@@ -1728,8 +1787,9 @@ function showVideo(cap, shot, meta) {
   const box = q('[data-role="replaybox"]');
   if (!box) return;
   const info = replayInfo(shot, meta);
-  const mirrored = state.mirror == null ? info.mirror : state.mirror;
+  const mirrored = !!state.mirror;
   box.innerHTML = '';
+  box.classList.add('ofs-has-player');
 
   const wrap = document.createElement('div');
   wrap.className = 'ofs-media';
@@ -1876,8 +1936,9 @@ async function showFrames(cap, shot, meta) {
     const pre = frames.arrays && frames.arrays.pre_trigger_count;
     if (pre && pre.data && pre.data.length) trigger = clamp(Number(pre.data[0]) - 1, 0, count - 1);
   }
-  const mirrored = state.mirror == null ? info.mirror : state.mirror;
+  const mirrored = !!state.mirror;
   box.innerHTML = '';
+  box.classList.add('ofs-has-player');
 
   const wrap = document.createElement('div');
   wrap.className = 'ofs-media';
