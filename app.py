@@ -7667,6 +7667,26 @@ def build_ui():
     def on_tab_change(event):
         shown = event.value in (sessions_tab, "Sessions")
 
+        name = event.value
+
+        if not isinstance(name, str):
+            name = getattr(name, "_props", {}).get("name", "")
+
+        # The page scrolls as a whole, so without this a tab opened
+        # at the scroll position the previous tab was left at. Each
+        # tab now keeps its own position (top the first time); the
+        # position is saved on the tap itself by TAB_SCROLL_JS, before
+        # the browser clamps it to the new, shorter page.
+        ui.run_javascript(
+            "(function (name) {"
+            "  var s = window.OFtabScroll = window.OFtabScroll || {};"
+            "  window.OFcurrentTab = name;"
+            "  var go = function () { window.scrollTo(0, s[name] || 0); };"
+            "  requestAnimationFrame(go);"
+            "  setTimeout(go, 150);"
+            "})(" + json.dumps(str(name)) + ");"
+        )
+
         ui.run_javascript(
             "window.OFSessions && window.OFSessions."
             + ("show()" if shown else "hide()")
@@ -8791,6 +8811,26 @@ THEME_JS = """
 })();
 """
 
+# Saves the page's scroll position for the tab being left, at the
+# moment a header tab is tapped (see on_tab_change in build_ui).
+TAB_SCROLL_JS = """
+(function () {
+    if (window.OFtabScrollInstalled) {
+        return;
+    }
+
+    window.OFtabScrollInstalled = true;
+    window.OFtabScroll = window.OFtabScroll || {};
+    window.OFcurrentTab = window.OFcurrentTab || 'Dashboard';
+
+    document.addEventListener('click', function (event) {
+        if (event.target.closest('.q-header .q-tab')) {
+            window.OFtabScroll[window.OFcurrentTab] = window.scrollY;
+        }
+    }, true);
+})();
+"""
+
 # Touch scrolling: webview touch panning is unreliable across
 # pywebview backends, so on touch devices the scroll is handled
 # directly: drag anywhere that is not a control, with inertia.
@@ -9474,6 +9514,7 @@ async def inject_client_scripts():
     ui.run_javascript(THEME_JS)
     ui.run_javascript(TOUCH_SCROLL_JS)
     ui.run_javascript(KEYBOARD_JS)
+    ui.run_javascript(TAB_SCROLL_JS)
     ui.run_javascript(sessions_viewer.SESSIONS_JS)
 
     # Always-on identity guard: every page carries the build it was
