@@ -7481,8 +7481,8 @@ def build_ui():
     /* Settings: section rail on the left, one section on the right. */
     .of-settings {
         display: grid;
-        grid-template-columns: 172px minmax(0, 1fr);
-        gap: 14px;
+        grid-template-columns: 142px minmax(0, 1fr);
+        gap: 10px;
         align-items: start;
     }
 
@@ -7492,15 +7492,15 @@ def build_ui():
         background: var(--of-surface);
         border: 1px solid var(--of-border-soft);
         border-radius: var(--of-radius);
-        padding: 4px 0;
+        padding: 2px 0;
     }
 
     .of-settings-rail .q-tab {
-        min-height: 44px;
+        min-height: 40px;
         justify-content: flex-start;
-        padding: 0 12px;
+        padding: 0 6px 0 8px;
         font-size: 13px;
-        letter-spacing: 0.04em;
+        letter-spacing: 0.01em;
         text-transform: none;
         color: var(--of-text-muted);
     }
@@ -7510,7 +7510,23 @@ def build_ui():
     }
 
     .of-settings-rail .q-tab__icon {
-        font-size: 20px;
+        font-size: 18px;
+    }
+
+    .of-settings-rail .q-tab__label {
+        padding-left: 6px !important;
+        white-space: nowrap;
+    }
+
+    /* Small screens: less padding around the whole Settings page. */
+    @media (max-height: 720px) {
+        .q-tab-panel.of-settings-page {
+            padding: 8px 10px !important;
+        }
+
+        .of-settings-rail {
+            top: 52px;
+        }
     }
 
     .of-settings-rail .q-tab--active {
@@ -7535,7 +7551,7 @@ def build_ui():
     }
 
     .of-settings-status {
-        padding-left: 186px;
+        padding-left: 152px;
     }
 
     .of-settings-sub {
@@ -8150,7 +8166,7 @@ def build_ui():
         # Settings
         # --------------------------------------------------------
 
-        with ui.tab_panel(settings_tab):
+        with ui.tab_panel(settings_tab).classes("of-settings-page"):
 
             # Sections in a left rail, one shown at a time: on the
             # 7-inch screen the old single page took a long scroll to
