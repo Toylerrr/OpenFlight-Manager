@@ -8575,7 +8575,7 @@ def build_ui():
             ui.label("OpenFlight Installation").classes("text-h6")
 
             ui.label(
-                "Configured repository (Settings, DEV section):"
+                "Configured repository (Settings → Developer):"
             )
 
             ui.link(
