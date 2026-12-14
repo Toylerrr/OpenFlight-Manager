@@ -473,7 +473,7 @@ body.body--light .ofs {
 }
 .ofs-filter:focus { border-color: var(--of-accent); }
 .ofs-head-tools { display: flex; gap: 8px; align-items: center; }
-.ofs-tablewrap { overflow-y: auto; max-height: 360px; }
+.ofs-tablewrap { overflow: auto; max-height: 360px; }
 .ofs table {
     width: 100%;
     border-collapse: collapse;
@@ -618,7 +618,7 @@ body.body--light .ofs {
 
 /* Short screens (the 7-inch kiosk): video left, every control in a
  * column on the right, so the whole player fits on one screen. */
-@media (min-width: 640px) and (max-height: 720px) {
+@media (min-width: 640px) and (max-width: 1279px) and (max-height: 720px) {
     .ofs-replay-panel > .ofs-head { display: none; }
     .ofs-replay-body { padding: 8px 10px; }
     .ofs-shotnav { margin-bottom: 8px; }
@@ -640,7 +640,7 @@ body.body--light .ofs {
         gap: 6px;
     }
     .ofs-media { min-height: 0; }
-    .ofs-media video, .ofs-media canvas { max-height: calc(100vh - 230px); }
+    .ofs-media video, .ofs-media canvas { max-height: calc(100vh - 200px); }
     .ofs-controls .ofs-row { flex-wrap: nowrap; gap: 5px; }
     .ofs-transport .ofs-btn { padding: 0 10px; }
     .ofs-transport [data-act="toggle"] span { display: none; }
@@ -1449,7 +1449,7 @@ function updateShotNav() {
 
 // The 7-inch kiosk: the player only fits on screen when its panel
 // sits right under the header, so bring it there when a shot opens.
-const compact = () => window.matchMedia('(min-width: 640px) and (max-height: 720px)').matches;
+const compact = () => window.matchMedia('(min-width: 640px) and (max-width: 1279px) and (max-height: 720px)').matches;
 
 function revealReplay() {
   const panel = q('.ofs-replay-panel');

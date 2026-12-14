@@ -7017,7 +7017,7 @@ def build_ui():
     /* Compact header for the 7-inch kiosk: single row, logo instead
      * of icon+text, inline tabs without a second bar look. */
     .of-logo {
-        height: 36px;
+        height: 30px;
         width: auto !important;
         max-width: 220px;
         object-fit: contain;
@@ -7036,21 +7036,44 @@ def build_ui():
         flex-grow: 1;
         background: transparent;
         border-bottom: none;
-        min-height: 48px;
+        min-height: 44px;
         max-width: none;
         margin-left: 2px;
         margin-right: 2px;
     }
 
-    .q-header .q-tab {
+    /* Slim header: icon beside its label (inline-label), so the
+     * bar is one 44px row and the 7-inch screen keeps its height
+     * for content. Narrow screens drop the tab icons to fit. */
+    .q-header {
         min-height: 48px;
-        font-size: 0.8rem;
+        padding-top: 2px !important;
+        padding-bottom: 2px !important;
+    }
+
+    .q-header .q-tab {
+        min-height: 44px;
+        font-size: 0.78rem;
         padding: 0 8px;
     }
 
     .q-header .q-tab__icon {
-        font-size: 20px;
-        margin-bottom: 2px;
+        font-size: 18px;
+        margin-bottom: 0;
+    }
+
+    .q-header .q-tab__label {
+        line-height: 1.2;
+    }
+
+    @media (max-width: 1000px) {
+        .q-header .q-tab__icon {
+            display: none;
+        }
+
+        .q-header .q-tab__label {
+            padding-left: 0 !important;
+        }
     }
 
     .q-header .q-btn--round {
@@ -7386,7 +7409,7 @@ def build_ui():
 
         # Tabs live in the fixed header, so switching is possible from
         # anywhere on the page, even when scrolled to the bottom.
-        with ui.tabs().classes("flex-grow") as tabs:
+        with ui.tabs().props("inline-label").classes("flex-grow") as tabs:
             dashboard_tab = ui.tab(
                 "Dashboard",
                 icon="dashboard",
