@@ -66,7 +66,7 @@ jobs:
         # compiles fine and then dead-ends a UI button at runtime,
         # invisible on a headless kiosk. Pyflakes catches undefined
         # names before the app is ever packaged.
-        run: python -m pyflakes app.py
+        run: python -m pyflakes app.py sessions_viewer.py
 
       - name: Build binary
         run: |

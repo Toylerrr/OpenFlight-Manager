@@ -46,6 +46,8 @@ if sys.platform.startswith("linux") and "DISPLAY" in os.environ:
 
 from nicegui import app, background_tasks, core, ui
 
+import sessions_viewer
+
 # ============================================================
 # Paths
 # ============================================================
@@ -217,6 +219,9 @@ DEFAULT_SETTINGS = {
     # only; "beta" also takes GitHub prereleases (vX.Y.Z-beta.N).
     # A per-rig choice, so profiles and imports leave it alone.
     "update_channel": "stable",
+    # Dev switch: the Logs tab is for troubleshooting, so it stays
+    # out of the header unless turned on. Per rig, like the channel.
+    "show_logs": False,
     # The OpenFlight kiosk defaults its own UI to 8080; the
     # Control Center sits alongside it on 8081 to avoid the clash.
     "web_port": 8081,
@@ -5435,6 +5440,7 @@ async def scan_settings_from_camera():
     # The update channel belongs to the rig, not the export: an
     # imported file never moves a rig on or off beta.
     cleaned["update_channel"] = settings.get("update_channel", "stable")
+    cleaned["show_logs"] = bool(settings.get("show_logs", False))
 
     settings.clear()
     settings.update(cleaned)
@@ -5517,7 +5523,7 @@ def settings_diff_lines(incoming):
 
 PROFILE_EXCLUDED_KEYS = (
     "branch", "web_port", "openflight_repo", "manager_repo",
-    "update_channel",
+    "update_channel", "show_logs",
 )
 
 def _profile_path(name):
@@ -6077,6 +6083,7 @@ async def import_settings_file():
     # The update channel belongs to the rig, not the export: an
     # imported file never moves a rig on or off beta.
     cleaned["update_channel"] = settings.get("update_channel", "stable")
+    cleaned["show_logs"] = bool(settings.get("show_logs", False))
 
     settings.clear()
     settings.update(cleaned)
@@ -7311,6 +7318,8 @@ def build_ui():
     </style>
     """)
 
+    ui.add_head_html(sessions_viewer.SESSIONS_CSS)
+
     # ============================================================
     # Exit control
     # ============================================================
@@ -7383,6 +7392,11 @@ def build_ui():
                 icon="dashboard",
             )
 
+            sessions_tab = ui.tab(
+                "Sessions",
+                icon="video_library",
+            )
+
             install_tab = ui.tab(
                 "Install",
                 icon="download",
@@ -7401,6 +7415,10 @@ def build_ui():
             logs_tab = ui.tab(
                 "Logs",
                 icon="terminal",
+            )
+
+            logs_tab.set_visibility(
+                bool(settings.get("show_logs", False))
             )
 
         ui.space()
@@ -7455,6 +7473,18 @@ def build_ui():
         ).tooltip(
             "Close Control Center"
         )
+
+    # The Sessions tab is plain HTML driven by its own script; tell it
+    # when it is shown (load / refresh) and hidden (pause playback).
+    def on_tab_change(event):
+        shown = event.value in (sessions_tab, "Sessions")
+
+        ui.run_javascript(
+            "window.OFSessions && window.OFSessions."
+            + ("show()" if shown else "hide()")
+        )
+
+    tabs.on_value_change(on_tab_change)
 
     with ui.tab_panels(
         tabs,
@@ -7544,6 +7574,15 @@ def build_ui():
             )
 
             refresh_status()
+
+        # --------------------------------------------------------
+        # Sessions: OpenFlight session logs and camera replays
+        # --------------------------------------------------------
+
+        with ui.tab_panel(sessions_tab).classes("q-pa-none"):
+            ui.element("div").props(
+                'id="of-sessions-root"'
+            ).classes("w-full")
 
         # --------------------------------------------------------
         # Installation
@@ -8250,6 +8289,38 @@ def build_ui():
                     )
 
                 beta_switch.on_value_change(on_beta_change)
+
+                logs_switch = ui.switch(
+                    "Show Logs tab",
+                    value=bool(settings.get("show_logs", False)),
+                )
+
+                ui.label(
+                    "Adds the Logs tab to the header for troubleshooting. "
+                    "Logging continues either way, in "
+                    "~/.openflight/logs/manager.log."
+                ).classes("text-caption opacity-60")
+
+                def on_logs_change(event):
+                    show = bool(event.value)
+
+                    if bool(settings.get("show_logs", False)) == show:
+                        return
+
+                    settings["show_logs"] = show
+                    save_settings()
+
+                    logs_tab.set_visibility(show)
+
+                    if not show and tabs.value in (logs_tab, "Logs"):
+                        tabs.set_value(dashboard_tab)
+
+                    log(
+                        "Logs tab "
+                        + ("shown." if show else "hidden.")
+                    )
+
+                logs_switch.on_value_change(on_logs_change)
 
                 openflight_repo_input = ui.input(
                     "OpenFlight repository",
@@ -9187,6 +9258,7 @@ async def inject_client_scripts():
     ui.run_javascript(THEME_JS)
     ui.run_javascript(TOUCH_SCROLL_JS)
     ui.run_javascript(KEYBOARD_JS)
+    ui.run_javascript(sessions_viewer.SESSIONS_JS)
 
     # Always-on identity guard: every page carries the build it was
     # served by and reloads itself the moment a DIFFERENT build
@@ -9247,6 +9319,54 @@ def of_shutdown():
     threading.Thread(target=stop, daemon=True).start()
 
     return {"ok": True}
+
+# ============================================================
+# Session viewer routes (read-only)
+# ============================================================
+
+def _sessions_root():
+    return sessions_viewer.sessions_root(
+        (settings.get("flags") or {}).get("log_dir")
+    )
+
+@app.get("/of-sessions/index")
+def of_sessions_index():
+    """Session logs and camera folders for the Sessions tab."""
+
+    return sessions_viewer.build_index(_sessions_root())
+
+@app.get("/of-sessions/file")
+def of_sessions_file(path: str = ""):
+    """One session log or capture file, never anything else."""
+
+    from fastapi import HTTPException
+    from fastapi.responses import FileResponse
+
+    target = sessions_viewer.resolve_file(_sessions_root(), path)
+
+    if target is None:
+        raise HTTPException(status_code=404)
+
+    return FileResponse(target, headers={"Cache-Control": "no-cache"})
+
+@app.get("/of-sessions/npz")
+def of_sessions_npz(path: str = ""):
+    """An uncompressed copy of a frames.npz for older WebKit."""
+
+    from fastapi import HTTPException
+    from fastapi.responses import Response
+
+    target = sessions_viewer.resolve_file(_sessions_root(), path)
+
+    if target is None or target.suffix.lower() != ".npz":
+        raise HTTPException(status_code=404)
+
+    try:
+        data = sessions_viewer.stored_npz(target)
+    except Exception:
+        raise HTTPException(status_code=422)
+
+    return Response(data, media_type="application/zip")
 
 @app.get("/of-version")
 def of_version():

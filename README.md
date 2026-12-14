@@ -20,10 +20,11 @@ The manager automatically downloads the latest release on first launch. No manua
 | Tab | Features |
 |---|---|
 | **Dashboard** | Start OpenFlight, view status and installed version |
+| **Sessions** | Browse OpenFlight session logs: shot table, trends, shot details and high-speed camera replays |
 | **Install** | Install and update OpenFlight directly from GitHub |
 | **Hardware** | Check OPS243, IWR6843, camera and battery status |
 | **Settings** | Configure radar, triggers, Bluetooth, and OpenFlight options |
-| **Logs** | View live output and troubleshoot errors |
+| **Logs** | View live output and troubleshoot errors (hidden by default; turn on **Show Logs tab** under Settings → DEV - REPOSITORIES) |
 
 ### Additional Features
 
