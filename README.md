@@ -4,7 +4,9 @@
 
 A touch-friendly management interface for the [OpenFlight](https://github.com/open-flight/openflight) golf launch monitor, designed for Raspberry Pi.
 
-![OpenFlight Control Center](photos/Screenshot%202026-11-23%20085824.png)
+![OpenFlight Control Center dashboard](docs/screenshots/dashboard.png)
+
+*All screenshots are from the 7-inch 800×480 rig display.*
 
 ## Getting Started
 
@@ -15,24 +17,100 @@ A touch-friendly management interface for the [OpenFlight](https://github.com/op
 
 The manager automatically downloads the latest release on first launch. No manual installation required.
 
+### Self-install
+
+On first run the manager sets itself up so it starts the same way every time:
+
+- It copies its binary to `~/.openflight/openflight-manager` if it is not already there.
+- It creates a launcher on the Desktop and in the applications menu if either is missing.
+- If **Start the Control Center on boot** is on (Settings → Startup), it points the autostart entry at the installed copy.
+
 ## Features
 
-| Tab | Features |
+| Tab | What it does |
 |---|---|
-| **Dashboard** | Start OpenFlight, view status and installed version |
+| **Dashboard** | Start OpenFlight, see which profile is active, swap profiles and see the key settings at a glance |
+| **Sessions** | Browse session logs with a shot table, trends, shot details and high-speed camera replays |
 | **Install** | Install and update OpenFlight directly from GitHub |
-| **Hardware** | Check OPS243, IWR6843, camera and battery status |
-| **Settings** | Configure radar, triggers, Bluetooth, and OpenFlight options |
-| **Logs** | View live output and troubleshoot errors |
+| **Settings** | Profiles, radar, IWR6843, camera, hardware checks, advanced flags, backup and startup, in one page with a section rail |
+| **Logs** | Live output for troubleshooting. Hidden by default; turn on **Show Logs tab** under Settings → Developer |
 
-### Additional Features
+### Dashboard
 
-- **Settings Transfer:** Export/import settings or transfer them between devices using QR codes.
-- **Autostart:** Automatically launch the manager when the Raspberry Pi starts.
-- **Automatic Updates:** Get notified when a newer manager release is available.
-- **Beta Channel:** Turn on **Get beta updates** under Settings → DEV - REPOSITORIES to receive beta builds; turn it off to go back to the latest stable release.
-- **Touchscreen Friendly:** Designed for on-device operation.
-- **Hardware Detection:** Automatically detect connected hardware when loading default settings.
+The profile card shows the active profile and a badge:
+
+- **Saved:** the settings match the profile.
+- **Edited:** something changed in Settings after the profile was applied.
+- **Custom:** no profile has been applied.
+- **Deleted:** the profile file is gone.
+
+**Swap** switches to another profile after a confirm step that lists every change.
+
+The tiles summarise the trigger, radars, camera, ballistics, Bluetooth, session location and launch flags. Tap a tile to open its Settings section. The **Session** tile opens a quick picker for the session location instead, so you can switch between range, course and home without leaving the Dashboard.
+
+**Enabled launch flags** at the bottom lists every flag passed to `start-kiosk.sh`, one per line.
+
+| Dashboard | Session location | Launch flags |
+|---|---|---|
+| ![Dashboard](docs/screenshots/dashboard.png) | ![Session location picker](docs/screenshots/session-location.png) | ![Enabled launch flags](docs/screenshots/dashboard-flags.png) |
+
+### Sessions
+
+The Sessions tab reads OpenFlight's session logs (`~/openflight_sessions`, or the `--log-dir` you set) and its high-speed camera captures.
+
+- Each session has a shot-by-shot table, speed trends and per-shot details.
+- Shots with a capture can be replayed frame by frame. Controls cover play/pause, ±1 frame, jump to impact, speed (1× to 0.1×), loop, mirror and raw frames.
+- On the 7-inch screen the video sits on the left and every control on the right, so nothing needs scrolling.
+
+| Session list | Shot replay |
+|---|---|
+| ![Session list](docs/screenshots/sessions-list.png) | ![Shot replay](docs/screenshots/sessions-replay.png) |
+
+### Install
+
+Install, update or re-run OpenFlight's setup on any branch of the configured repository (Settings → Developer).
+
+![Install](docs/screenshots/install.png)
+
+### Settings
+
+Settings uses a section rail on the left. Each section opens on its own page, and changes save automatically.
+
+| Section | Contents |
+|---|---|
+| **Profiles** | Save, apply and delete profiles, and reset to defaults |
+| **OPS243** | Radar port, trigger mode, IWR6843 on/off, Bluetooth LE, mock mode, trigger and radar flags |
+| **IWR6843** | Angle radar and self-trigger flags |
+| **Camera** | High-speed camera capture flags |
+| **Hardware** | Read-only checks for the OPS243, battery (UPS), camera driver and IWR6843 |
+| **Advanced** | Every other OpenFlight flag, grouped, plus additional CLI arguments |
+| **Backup & share** | Transfer settings by QR code, or export and import a JSON file |
+| **Startup** | Start the Control Center on boot |
+| **Developer** | Beta updates, Logs tab, repository URLs and cloud uploads |
+
+| Profiles | OPS243 | Hardware checks | Developer |
+|---|---|---|---|
+| ![Profiles](docs/screenshots/settings-profiles.png) | ![OPS243](docs/screenshots/settings-ops243.png) | ![Hardware checks](docs/screenshots/settings-hardware.png) | ![Developer](docs/screenshots/settings-developer.png) |
+
+### Profiles
+
+A profile is a named snapshot of the shooting configuration: trigger, radars, camera and every launch flag. Profiles are stored in `~/.openflight/profiles/`.
+
+Rig-specific settings stay with the rig and are never changed by a profile. These are the branch, ports, repository URLs, update channel and Logs tab.
+
+### Beta channel
+
+Turn on **Get beta updates** under Settings → Developer to be offered beta builds (`vX.Y.Z-beta.N` prereleases). Turn it off to go back to the latest stable release. Beta rigs also move on to any stable release that is newer than their beta.
+
+### More
+
+- **Settings transfer:** export and import settings, or move them between rigs with QR codes.
+- **Automatic updates:** get notified when a newer manager release is available.
+- **Light and dark themes:** toggle from the top bar.
+- **Touchscreen friendly:** built-in on-screen keyboard and touch scrolling, sized for the 7-inch display.
+- **Hardware detection:** loading default settings probes the rig and adapts the hardware flags.
+
+![Dashboard in the light theme](docs/screenshots/dashboard-light.png)
 
 ## How It Works
 

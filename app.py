@@ -46,6 +46,8 @@ if sys.platform.startswith("linux") and "DISPLAY" in os.environ:
 
 from nicegui import app, background_tasks, core, ui
 
+import sessions_viewer
+
 # ============================================================
 # Paths
 # ============================================================
@@ -90,7 +92,6 @@ except OSError:
     APP_VERSION = None
 
 _MANAGER_REPO = "https://github.com/Toylerrr/OpenFlight-Manager"
-_MANAGER_REPO_API = "https://api.github.com/repos/Toylerrr/OpenFlight-Manager"
 _OPENFLIGHT_REPO_DEFAULT = "https://github.com/open-flight/openflight"
 _MANAGER_REPO_DEFAULT = _MANAGER_REPO
 
@@ -217,6 +218,12 @@ DEFAULT_SETTINGS = {
     # only; "beta" also takes GitHub prereleases (vX.Y.Z-beta.N).
     # A per-rig choice, so profiles and imports leave it alone.
     "update_channel": "stable",
+    # Dev switch: the Logs tab is for troubleshooting, so it stays
+    # out of the header unless turned on. Per rig, like the channel.
+    "show_logs": False,
+    # Name of the profile last applied or saved, shown on the
+    # Dashboard. Per rig, so profiles and imports never carry it.
+    "active_profile": "",
     # The OpenFlight kiosk defaults its own UI to 8080; the
     # Control Center sits alongside it on 8081 to avoid the clash.
     "web_port": 8081,
@@ -563,7 +570,6 @@ ADVANCED_FLAG_GROUPS = [
 # ============================================================
 
 process = None
-process_reader_task = None
 launching = False
 
 # Guard against a double-tap on INSTALL while the clone runs.
@@ -578,7 +584,6 @@ if LOG_FILE.exists():
         pass
 
 # UI references
-dashboard_widgets = {}
 dashboard_footer = {}
 install_version_widgets = {}
 flag_controls = {}
@@ -587,7 +592,6 @@ battery_result_label = None
 camera_result_label = None
 iwr_result_label = None
 log_textarea = None
-config_summary_labels = {}
 
 # How long plain toasts stay on the kiosk screen.
 TOAST_SECONDS = 20
@@ -688,6 +692,9 @@ def _safe_set(element, text):
     still firing after the page rebuilt) — that must stay a
     quiet diagnostic, never a page-killing exception.
     """
+
+    if element is None:
+        return
 
     try:
         with element.client:
@@ -2870,88 +2877,448 @@ def refresh_status():
     if core.loop is not None:
         update_config_summary()
 
+# Dashboard widgets: the profile card and the settings tiles.
+dash_widgets = {}
+
+# Filled by build_ui: lets a dashboard tile open its Settings section.
+settings_nav = {}
+
+def _fmt_num(value):
+    """12.0 -> 12, 17.1 -> 17.1 for compact tile text."""
+
+    try:
+        number = float(value)
+
+    except (TypeError, ValueError):
+        return str(value)
+
+    return str(int(number)) if number.is_integer() else f"{number:g}"
+
+def _active_flag_count(flag_values):
+    count = 0
+
+    for _group_name, entries in ADVANCED_FLAG_GROUPS:
+        for key, _kind, _hint, _choices in entries:
+            if flag_values.get(key) not in (None, "", False):
+                count += 1
+
+    return count
+
+# (tile key, title, Settings section it opens)
+DASH_TILES = (
+    ("trigger", "Trigger", "OPS243"),
+    ("ops", "OPS243", "OPS243"),
+    ("iwr", "IWR6843", "IWR6843"),
+    ("camera", "Camera", "Camera"),
+    ("ballistics", "Ballistics", "Advanced"),
+    ("ble", "Bluetooth LE", "OPS243"),
+    ("session", "Session", "Advanced"),
+    ("mock", "Mock mode", "OPS243"),
+    ("flags", "Launch flags", "Advanced"),
+)
+
+def _open_settings_section(section):
+    tabs = settings_nav.get("tabs")
+    rail = settings_nav.get("rail")
+
+    if tabs is None or rail is None:
+        return
+
+    if section == "Trigger-IWR":
+        section = "IWR6843"
+
+    tabs.set_value(settings_nav.get("settings_tab"))
+    rail.set_value(section)
+
+def _known_session_locations():
+    """Locations seen in past session logs, newest first, plus presets."""
+
+    root = sessions_viewer.sessions_root(
+        (settings.get("flags") or {}).get("log_dir")
+    )
+
+    seen = []
+
+    try:
+        logs = sorted(
+            root.glob("session_*.jsonl"),
+            key=lambda path: path.name,
+            reverse=True,
+        )
+
+        for path in logs[:200]:
+            parts = path.stem.split("_", 3)
+
+            if len(parts) == 4 and parts[3] and parts[3] not in seen:
+                seen.append(parts[3])
+
+    except OSError:
+        pass
+
+    for preset in ("range", "course", "home"):
+        if preset not in seen:
+            seen.append(preset)
+
+    return seen[:8]
+
+def _set_session_location(value):
+    flags = settings.setdefault("flags", {})
+    flags["session_location"] = value
+    save_settings()
+    _apply_settings_to_widgets()
+    update_config_summary()
+    log(f"Session location set to {value or 'default'} from the Dashboard.")
+
+async def open_session_location_dialog():
+    """Change --session-location without leaving the Dashboard."""
+
+    import re
+
+    current = str(
+        (settings.get("flags") or {}).get("session_location") or ""
+    )
+
+    # Pinned to the top so the on-screen keyboard leaves it visible.
+    dialog = ui.dialog().props("position=top")
+
+    with dialog, ui.card().classes("of-loc-card"):
+        ui.label("Session location").classes(
+            "of-section text-subtitle1 font-bold"
+        )
+
+        ui.label(
+            "Used for log and capture names from the next start."
+        ).classes("text-caption opacity-60")
+
+        with ui.row().classes("w-full gap-2"):
+            for name in _known_session_locations():
+                ui.button(
+                    name,
+                    icon="check" if name == current else None,
+                    on_click=lambda _e, n=name: dialog.submit(n),
+                ).props(
+                    "no-caps " + ("" if name == current else "outline")
+                ).classes("of-loc-chip")
+
+        with ui.row().classes("w-full no-wrap items-center"):
+            entry = ui.input(
+                "Or type a new location", value=current,
+            ).classes("flex-grow")
+
+            def submit_typed():
+                dialog.submit(("typed", (entry.value or "").strip()))
+
+            entry.on("keydown.enter", lambda _e: submit_typed())
+
+            ui.button(
+                "SAVE",
+                icon="check",
+                on_click=submit_typed,
+            ).classes("of-md-btn")
+
+            ui.button(
+                icon="close",
+                on_click=lambda: dialog.submit(None),
+            ).props("flat round").tooltip("Cancel")
+
+    result = await dialog
+
+    if result is None:
+        return
+
+    value = result[1] if isinstance(result, tuple) else result
+
+    if value and not re.fullmatch(r"[\w\-]{1,40}", value):
+        notify(
+            "Location: letters, numbers, dashes or underscores only.",
+            type="warning",
+        )
+        return
+
+    if value == current:
+        return
+
+    _set_session_location(value)
+
+    notify(
+        f"Session location: {value or 'default (range)'}",
+        type="positive",
+        timeout=3,
+    )
+
 def create_config_summary():
-    """Build the dashboard configuration summary labels.
+    """Build the Dashboard settings tiles.
 
     Plain labels updated via set_text: cross-task safe, unlike
     refreshable views which depend on their creation slot.
     """
 
-    config_summary_labels.clear()
+    with ui.element("div").classes("of-dash-tiles w-full"):
+        for key, title, section in DASH_TILES:
+            tile = ui.element("div").classes("of-dash-tile")
 
-    for name in (
-        "trigger", "ops_port", "iwr6843", "ble",
-        "mock", "extra_args", "flags", "port",
-    ):
-        config_summary_labels[name] = ui.label("")
+            with tile:
+                ui.label(title).classes("of-dash-tile-title")
+                value = ui.label("").classes("of-dash-tile-value")
+                sub = ui.label("").classes("of-dash-tile-sub")
+
+            if key == "session":
+                tile.on("click", open_session_location_dialog)
+
+            else:
+                tile.on(
+                    "click",
+                    lambda _e, key=key, section=section: _open_settings_section(
+                        dash_widgets.get(f"{key}_section", section)
+                    ),
+                )
+
+            dash_widgets[f"{key}_tile"] = tile
+            dash_widgets[f"{key}_value"] = value
+            dash_widgets[f"{key}_sub"] = sub
+
+    with ui.expansion(
+        "Enabled launch flags", icon="terminal",
+    ).classes("w-full of-dash-flags") as flags_expansion:
+        dash_widgets["flags_list"] = ui.label("").classes(
+            "of-dash-flag-list"
+        )
+
+    dash_widgets["flags_expansion"] = flags_expansion
 
     update_config_summary()
 
+def _dash_tile_values():
+    """{tile key: (value, sub, on)} from the current settings."""
+
+    f = settings.get("flags") or {}
+
+    def flag(key):
+        value = f.get(key)
+        return None if value in (None, "") else value
+
+    tiles = {}
+
+    if f.get("iwr6843_self_trigger"):
+        parts = []
+
+        if flag("iwr6843_ball_detector"):
+            parts.append(str(f["iwr6843_ball_detector"]))
+
+        if flag("iwr6843_setup_poll_s") is not None:
+            parts.append(f"poll {_fmt_num(f['iwr6843_setup_poll_s'])} s")
+
+        tiles["trigger"] = (
+            "IWR self-trigger", " · ".join(parts) or "IWR6843", True
+        )
+        dash_widgets["trigger_section"] = "IWR6843"
+
+    else:
+        parts = []
+
+        if flag("trigger_threshold") is not None:
+            parts.append(f"threshold {_fmt_num(f['trigger_threshold'])}")
+
+        if flag("sound_pre_trigger") is not None:
+            parts.append(f"pre {_fmt_num(f['sound_pre_trigger'])}")
+
+        tiles["trigger"] = (
+            str(settings.get("trigger") or "hardware").capitalize(),
+            " · ".join(parts) or "OPS243",
+            True,
+        )
+        dash_widgets["trigger_section"] = "OPS243"
+
+    ops_parts = []
+
+    if flag("ops_baud") is not None:
+        ops_parts.append(f"{_fmt_num(f['ops_baud'])} baud")
+
+    if flag("sample_rate") is not None:
+        ops_parts.append(f"{_fmt_num(f['sample_rate'])} Hz")
+
+    tiles["ops"] = (
+        settings.get("ops_port") or "Auto detect",
+        " · ".join(ops_parts) or "serial port",
+        True,
+    )
+
+    if settings.get("iwr6843"):
+        iwr_parts = [flag("iwr6843_port") or "auto port"]
+
+        if flag("iwr6843_config"):
+            iwr_parts.append(Path(str(f["iwr6843_config"])).stem)
+
+        tiles["iwr"] = ("Enabled", " · ".join(iwr_parts), True)
+
+    else:
+        tiles["iwr"] = ("Off", "angle radar not used", False)
+
+    if f.get("camera_capture"):
+        size = ""
+
+        if flag("camera_capture_width") and flag("camera_capture_height"):
+            size = (
+                f"{_fmt_num(f['camera_capture_width'])}×"
+                f"{_fmt_num(f['camera_capture_height'])}"
+            )
+
+        fps = flag("camera_capture_fps")
+
+        tiles["camera"] = (
+            f"{_fmt_num(fps)} fps" if fps is not None else "On",
+            size or "capture on",
+            True,
+        )
+
+    else:
+        tiles["camera"] = ("Off", "no shot capture", False)
+
+    model = f.get("ballistics_model")
+
+    if model == "legacy":
+        tiles["ballistics"] = ("Legacy", "carry table", True)
+
+    else:
+        tiles["ballistics"] = (
+            "Physics",
+            "calculated spin" if f.get("calculated_spin") else "carry model",
+            True,
+        )
+
+    tiles["ble"] = (
+        ("On", "mobile app", True)
+        if settings.get("ble")
+        else ("Off", "no app link", False)
+    )
+
+    if f.get("no_logging"):
+        tiles["session"] = ("Not logged", "--no-logging", False)
+
+    else:
+        tiles["session"] = (
+            str(flag("session_location") or "range"),
+            str(flag("log_dir") or "~/openflight_sessions"),
+            True,
+        )
+
+    tiles["mock"] = (
+        ("On", "no radar hardware", True)
+        if settings.get("mock")
+        else ("Off", "real hardware", False)
+    )
+
+    count = _active_flag_count(f)
+    extra = (settings.get("extra_args") or "").strip()
+
+    tiles["flags"] = (
+        f"{count} set",
+        f"+ {extra}" if extra else "no extra args",
+        True,
+    )
+
+    return tiles
+
+def launch_flag_lines():
+    """The launch arguments, one flag (with its value) per line."""
+
+    try:
+        args = build_command()[2:]
+
+    except ValueError as error:
+        return [f"(extra args could not be parsed: {error})"]
+
+    lines = []
+
+    for arg in args:
+        if arg.startswith("-") or not lines:
+            lines.append(arg)
+
+        else:
+            lines[-1] += f" {shlex.quote(arg)}"
+
+    return lines
+
 def update_config_summary():
-    """Set the dashboard configuration summary text."""
+    """Refresh the Dashboard profile card and settings tiles."""
 
-    flag_values = settings.get("flags") or {}
+    if not dash_widgets:
+        return
 
-    active_flags = []
+    flag_lines = launch_flag_lines()
 
-    for _group_name, entries in ADVANCED_FLAG_GROUPS:
-        for key, kind, _hint, _choices in entries:
-            value = flag_values.get(key)
+    _safe_set(dash_widgets.get("flags_list"), "\n".join(flag_lines) or "None")
 
-            if value in (None, "", False):
-                continue
+    expansion = dash_widgets.get("flags_expansion")
 
-            if key == "ballistics_model":
-                active_flags.append(
-                    "--ballistics"
-                    if value == "physics"
-                    else "--no-ballistics"
-                )
+    if expansion is not None:
+        try:
+            expansion.props(
+                f'caption="{len(flag_lines)} passed to start-kiosk.sh"'
+            )
 
-            elif kind == "bool":
-                active_flags.append(flag_name(key))
+        except Exception:
+            pass
 
-            else:
-                # Value-carrying flags show their argument on the
-                # dashboard, exactly as they reach the launcher.
-                active_flags.append(
-                    f"{flag_name(key)} {value}"
-                )
+    for key, (value, sub, on) in _dash_tile_values().items():
+        _safe_set(dash_widgets.get(f"{key}_value"), value)
+        _safe_set(dash_widgets.get(f"{key}_sub"), sub)
 
-    values = {
-        "trigger": f"Trigger: {settings['trigger']}",
-        "ops_port": (
-            f"OPS port: {settings['ops_port'] or 'Auto detect'}"
-        ),
-        "iwr6843": (
-            "IWR6843: "
-            + ("Enabled" if settings["iwr6843"] else "Disabled")
-        ),
-        "ble": (
-            "Bluetooth LE: "
-            + ("On" if settings.get("ble") else "Off")
-        ),
-        "mock": (
-            "Mock mode: "
-            + ("On" if settings["mock"] else "Off")
-        ),
-        "extra_args": (
-            f"Extra args: {settings['extra_args'] or 'None'}"
-        ),
-        "flags": (
-            "Extra CLI flags: "
-            + (" ".join(active_flags) if active_flags else "None")
-        ),
-        "port": (
-            f"Control Center port: {settings['web_port']}"
-        ),
-    }
+        tile = dash_widgets.get(f"{key}_tile")
 
-    for name, text in values.items():
-        label = config_summary_labels.get(name)
+        if tile is not None:
+            try:
+                if on:
+                    tile.classes(remove="of-dash-off")
+                else:
+                    tile.classes(add="of-dash-off")
 
-        if label is not None:
-            _safe_set(label, text)
+            except Exception:
+                pass
+
+    name, state = active_profile_state()
+
+    _safe_set(dash_widgets.get("profile_name"), name or "No profile")
+
+    badge = dash_widgets.get("profile_badge")
+
+    if badge is not None:
+        text, css = {
+            "none": ("Custom", "of-badge-off"),
+            "saved": ("Saved", "of-badge-ok"),
+            "edited": ("Edited", "of-badge-mod"),
+            "missing": ("Deleted", "of-badge-off"),
+        }[state]
+
+        _safe_set(badge, text)
+
+        try:
+            badge.classes(
+                replace=f"of-badge {css}"
+            )
+
+        except Exception:
+            pass
+
+    running = is_running()
+
+    status = "OpenFlight running" if running else "OpenFlight stopped"
+
+    if settings.get("branch"):
+        status += f" · {settings['branch']}"
+
+    _safe_set(dash_widgets.get("status"), status)
+
+    dot = dash_widgets.get("status_dot")
+
+    if dot is not None:
+        try:
+            dot.classes(
+                replace="of-dot " + ("of-dot-on" if running else "of-dot-off")
+            )
+
+        except Exception:
+            pass
 
 # ============================================================
 # Git branch discovery
@@ -3846,7 +4213,7 @@ def restore_manager():
 async def read_process_output(proc):
     """Read OpenFlight output in the background."""
 
-    global process, process_reader_task
+    global process
 
     try:
         while True:
@@ -3889,7 +4256,6 @@ async def read_process_output(proc):
     finally:
         if process is proc:
             process = None
-            process_reader_task = None
 
         # OpenFlight is gone; give the screen back to the manager.
         restore_manager()
@@ -3905,7 +4271,7 @@ async def read_process_output(proc):
 async def start_openflight():
     """Launch start-kiosk.sh; OpenFlight stops itself."""
 
-    global process, process_reader_task, launching
+    global process, launching
 
     # Guard against touch double-taps: the script's instance
     # lock rejects a second server, but without this guard the
@@ -3969,7 +4335,7 @@ async def start_openflight():
             # the UI calls it makes (log view, notifications)
             # resolve; a bare asyncio task has no slot and every
             # UI call would fail with "slot stack is empty".
-            process_reader_task = background_tasks.create(
+            background_tasks.create(
                 read_process_output(process),
                 name="openflight-process-reader",
                 context=ui.context.client,
@@ -4667,14 +5033,12 @@ SETTINGS_FILE_TYPES = ("JSON files (*.json)",)
 
 # QR handoff between the manager and a phone: the whole settings
 # payload is compact JSON, zlib-deflated and base64url'd. The
-# current payload (OFQ1) carries ALL settings with compacted key
+# current payload (OFC1) carries ALL settings with compacted key
 # names, so a rig's full configuration transfers exactly as-is
 # even when the receiving rig has different defaults; the legacy
-# formats (OFM1 full, OFD1 delta) remain decode-able.
+# full format (OFM1) remains decode-able.
 QR_PAYLOAD_PREFIX = "OFM1:"
-QR_DELTA_PREFIX = "OFD1:"
 QR_COMPACT_PREFIX = "OFC1:"
-QR_SCREEN_SIZE = "min(70vh, 62vw):min(70vh, 62vw)"
 
 PREVIEW_PATH = Path("/tmp/of_qr_preview.jpg")
 QR_RESULT_PATH = Path("/tmp/of_qr_result.json")
@@ -5435,6 +5799,8 @@ async def scan_settings_from_camera():
     # The update channel belongs to the rig, not the export: an
     # imported file never moves a rig on or off beta.
     cleaned["update_channel"] = settings.get("update_channel", "stable")
+    cleaned["show_logs"] = bool(settings.get("show_logs", False))
+    cleaned["active_profile"] = str(settings.get("active_profile") or "")
 
     settings.clear()
     settings.update(cleaned)
@@ -5517,7 +5883,7 @@ def settings_diff_lines(incoming):
 
 PROFILE_EXCLUDED_KEYS = (
     "branch", "web_port", "openflight_repo", "manager_repo",
-    "update_channel",
+    "update_channel", "show_logs", "active_profile",
 )
 
 def _profile_path(name):
@@ -5593,6 +5959,8 @@ async def save_profile():
 
     log(f"Profile {'overwritten' if existed else 'saved'}: {name}")
 
+    _set_active_profile(name)
+
     notify(
         f"Profile {name} "
         + ("overwritten" if existed else "saved")
@@ -5603,7 +5971,55 @@ async def save_profile():
 
     _refresh_profile_ui()
 
-def _profile_apply_merged(merged, applied_name):
+def _set_active_profile(name):
+    """Remember which profile the rig is running and refresh."""
+
+    settings["active_profile"] = name or ""
+    save_settings()
+    update_config_summary()
+
+_profile_state_cache = {}
+
+def active_profile_state():
+    """(name, state) for the Dashboard's profile card.
+
+    state is "none" (no profile applied), "saved" (settings match
+    the profile file), "edited" (changed since it was applied) or
+    "missing" (the profile file was deleted or is unreadable).
+    """
+
+    name = str(settings.get("active_profile") or "")
+
+    if not name:
+        return "", "none"
+
+    path = _profile_path(name)
+
+    try:
+        stat = path.stat()
+        key = (name, stat.st_mtime_ns, stat.st_size)
+
+        profile = _profile_state_cache.get(key)
+
+        if profile is None:
+            profile = json.loads(path.read_text(encoding="utf-8"))
+            _profile_state_cache.clear()
+            _profile_state_cache[key] = profile
+
+    except (OSError, json.JSONDecodeError):
+        return name, "missing"
+
+    if not isinstance(profile, dict):
+        return name, "missing"
+
+    merged = _sanitize_imported_settings({**settings, **profile})
+
+    if merged is None:
+        return name, "missing"
+
+    return name, ("edited" if settings_diff_lines(merged) else "saved")
+
+def _profile_apply_merged(merged):
     """Replace the per-profile keys and refresh the whole UI."""
 
     for key, value in merged.items():
@@ -5668,6 +6084,8 @@ async def apply_profile_by_name(name):
     changes = settings_diff_lines(merged)
 
     if not changes:
+        _set_active_profile(name)
+
         notify(
             f"{name} matches the current configuration.",
             type="info",
@@ -5709,13 +6127,15 @@ async def apply_profile_by_name(name):
         notify("Profile switch discarded.", type="info", timeout=3)
         return
 
-    await _profile_apply_merged(merged, name)
+    settings["active_profile"] = name
+
+    _profile_apply_merged(merged)
 
     log(f"Profile applied: {name} ({len(changes)} changes).")
 
     notify(f"Profile {name} applied.", type="positive", timeout=4)
 
-def delete_profile():
+async def delete_profile():
     """Remove the selected profile file from the rig."""
 
     name = profile_select.value
@@ -5737,6 +6157,9 @@ def delete_profile():
             return
 
         log(f"Profile deleted: {name}")
+
+        if settings.get("active_profile") == name:
+            _set_active_profile("")
 
         notify(f"Profile {name} deleted.", type="positive", timeout=4)
         _refresh_profile_ui()
@@ -5761,17 +6184,8 @@ def delete_profile():
                 on_click=lambda: confirm.submit(True),
             ).props("color=negative").classes("of-md-btn flex-grow")
 
-    async def run_confirm():
-        return await confirm
-
-    def wrapped():
-        import asyncio as _asyncio
-
-        approved = _asyncio.ensure_future(run_confirm())
-
-        _asyncio.get_event_loop().run_until_complete(approved)
-
-    threading.Thread(target=wrapped, daemon=True).start()
+    if await confirm is True:
+        do_delete()
 
 # Every profile select widget across pages, filled by build_ui.
 profile_widget_selects = []
@@ -6077,6 +6491,8 @@ async def import_settings_file():
     # The update channel belongs to the rig, not the export: an
     # imported file never moves a rig on or off beta.
     cleaned["update_channel"] = settings.get("update_channel", "stable")
+    cleaned["show_logs"] = bool(settings.get("show_logs", False))
+    cleaned["active_profile"] = str(settings.get("active_profile") or "")
 
     settings.clear()
     settings.update(cleaned)
@@ -6463,16 +6879,31 @@ def _update_available():
 
     return None
 
+def _remove_path(path):
+    """Remove a file or a folder, quietly.
+
+    Onefile installs keep the previous binary as a plain file, which
+    shutil.rmtree(ignore_errors=True) silently leaves behind.
+    """
+
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
 def _download_manager_update(tag):
     """Install the release's package over the current install.
 
-    The release package is a tarball whose top level is always the
-    application folder "openflight-manager"; it is downloaded and
+    The release package is a tarball whose top level is always an
+    entry named "openflight-manager": the onefile binary today, or
+    an application folder in a onedir build. It is downloaded and
     unpacked into a staging folder, then swapped into
     ~/.openflight/ with renames: the running process keeps its old
-    inode/directory through the swap, so a failure never leaves a
-    broken install. Legacy installs keep the manager as a bare
-    file; moving that file aside frees the name for the folder.
+    inode through the swap, so a failure never leaves a broken
+    install.
 
     Returns True on success.
     """
@@ -6539,7 +6970,7 @@ def _download_manager_update(tag):
         if tar_exit != 0 or not staged.exists():
             raise OSError(f"Package extraction failed (tar exit {tar_exit})")
 
-        shutil.rmtree(prev, ignore_errors=True)
+        _remove_path(prev)
 
         if app_dir.exists():
             shutil.move(str(app_dir), str(prev))
@@ -6547,7 +6978,7 @@ def _download_manager_update(tag):
         shutil.move(str(staged), str(app_dir))
 
         shutil.rmtree(stage, ignore_errors=True)
-        shutil.rmtree(prev, ignore_errors=True)
+        _remove_path(prev)
 
         ball.unlink(missing_ok=True)
 
@@ -6576,7 +7007,7 @@ LAUNCHER_DESKTOP = """\
 Type=Application
 Name=OpenFlight Manager
 Comment=Downloads (once) and starts the OpenFlight Control Center
-Exec=/bin/sh -c 'T="$HOME/.openflight"; LOG="$T/logs"; BASE="https://github.com/Toylerrr/OpenFlight-Manager"; URL="$BASE/releases/latest/download/openflight-manager-linux-arm64.tar.gz"; ICON="$BASE/raw/main/photos/manager-logo.png"; BIN="$T/openflight-manager/openflight-manager"; mkdir -p "$T" "$LOG"; if ! [ -x "$BIN" ]; then echo "[$(date +%%T)] downloading $URL" >> "$LOG/desktop.log"; a=0; until curl -fsSL "$URL" -o "$T/part" && [ -s "$T/part" ]; do a=$((a+1)); if [ "$a" -ge 3 ]; then notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%%T)] download from $URL failed after 3 attempts" >> "$LOG/desktop.log"; rm -f "$T/part"; exit 1; fi; echo "[$(date +%%T)] download attempt $a failed; retrying in 5 s" >> "$LOG/desktop.log"; sleep 5; done; chmod +x "$T/part" && mv -f "$T/part" "$BIN" || { echo "[$(date +%%T)] install step failed" >> "$LOG/desktop.log"; exit 1; }; mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps"; curl -fsSL "$ICON" -o "$HOME/.local/share/icons/hicolor/256x256/apps/openflight-manager.png" || true; echo "[$(date +%%T)] installed from $URL" >> "$LOG/desktop.log"; fi; exec "$BIN"'
+Exec=/bin/sh -c 'T="$HOME/.openflight"; LOG="$T/logs"; BASE="https://github.com/Toylerrr/OpenFlight-Manager"; URL="$BASE/releases/latest/download/openflight-manager"; ICON="$BASE/raw/main/photos/manager-logo.png"; BIN="$T/openflight-manager"; mkdir -p "$T" "$LOG"; if ! [ -x "$BIN" ]; then echo "[$(date +%%T)] downloading $URL" >> "$LOG/desktop.log"; a=0; until curl -fsSL "$URL" -o "$T/part" && [ -s "$T/part" ]; do a=$((a+1)); if [ "$a" -ge 3 ]; then notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%%T)] download from $URL failed after 3 attempts" >> "$LOG/desktop.log"; rm -f "$T/part"; exit 1; fi; echo "[$(date +%%T)] download attempt $a failed; retrying in 5 s" >> "$LOG/desktop.log"; sleep 5; done; chmod +x "$T/part" && mv -f "$T/part" "$BIN" || { echo "[$(date +%%T)] install step failed" >> "$LOG/desktop.log"; exit 1; }; mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps"; curl -fsSL "$ICON" -o "$HOME/.local/share/icons/hicolor/256x256/apps/openflight-manager.png" || true; echo "[$(date +%%T)] installed from $URL" >> "$LOG/desktop.log"; fi; exec "$BIN"'
 TryExec=curl
 Terminal=false
 Icon=openflight-manager
@@ -6588,10 +7019,11 @@ X-GNOME-UsesNotifications=true
 def _refresh_installed_launcher():
     """Keep copied launchers in step with the current install layout.
 
-    The tarball package installs the manager as a folder with the
-    binary inside, so launchers that still exec the bare legacy file
-    would break. Copies of the launcher in the applications menu and
-    on the desktop are rewritten with the current Exec shape.
+    The manager installs as the bare onefile binary
+    ~/.openflight/openflight-manager. Copies of the launcher in the
+    applications menu and on the desktop are rewritten with the
+    current Exec shape (LAUNCHER_DESKTOP mirrors the repository's
+    openflight-manager.desktop).
     """
 
     home = Path.home()
@@ -6618,8 +7050,8 @@ def _refresh_installed_launcher():
             log(f"Could not refresh {path}: {error}")
 
     # The autostart unit carries the same Exec path; refresh it and
-    # reload the user manager so the next boot executes the folder
-    # layout.
+    # reload the user manager so the next boot executes the current
+    # install.
     unit = home / ".config/systemd/user" / AUTOSTART_SERVICE
 
     try:
@@ -6640,6 +7072,161 @@ def _refresh_installed_launcher():
 
     except OSError as error:
         log(f"Could not refresh the autostart unit: {error}")
+
+INSTALLED_BINARY = ROOT / "openflight-manager"
+
+def install_binary_copy():
+    """Copy the running frozen binary to ~/.openflight if none is there.
+
+    The launcher and the boot autostart unit both start
+    ~/.openflight/openflight-manager. Returns True when that file is
+    in place afterwards.
+    """
+
+    if not getattr(sys, "frozen", False):
+        return INSTALLED_BINARY.is_file()
+
+    try:
+        running = Path(sys.executable).resolve()
+
+        if INSTALLED_BINARY.is_dir():
+            log(f"Install check: {INSTALLED_BINARY} is a folder "
+                "(old layout); leaving it alone.")
+            return False
+
+        if INSTALLED_BINARY.exists():
+            return True
+
+        part = ROOT / "openflight-manager.part"
+
+        shutil.copy2(running, part)
+        part.chmod(0o755)
+        os.replace(part, INSTALLED_BINARY)
+
+        log(f"Installed a copy of {running} at {INSTALLED_BINARY}.")
+
+        return True
+
+    except OSError as error:
+        log(f"Install check: could not copy the binary: {error}")
+        return False
+
+def ensure_installed_layout():
+    """Put the manager where its launcher and updater expect it.
+
+    Frozen builds only. If the running binary was started from
+    somewhere else (Downloads, a USB stick) and nothing is installed
+    yet, it copies itself to ~/.openflight/openflight-manager. If no
+    launcher exists, it writes one to the applications menu and the
+    desktop. An existing install or launcher is never overwritten
+    here: an older binary run from elsewhere must not replace a newer
+    install.
+    """
+
+    if not getattr(sys, "frozen", False) \
+            or not sys.platform.startswith("linux"):
+        return
+
+    home = Path.home()
+
+    # 1. The binary, minus leftovers: the launcher's interrupted
+    # download (~/.openflight/part) and a previous binary kept by
+    # an older updater.
+    for stale in (ROOT / "part", ROOT / "openflight-manager.prev"):
+        try:
+            if stale.is_file() \
+                    and datetime.now().timestamp() - stale.stat().st_mtime > 600:
+                stale.unlink()
+                log(f"Removed leftover {stale}.")
+        except OSError:
+            pass
+
+    install_binary_copy()
+
+    # 2. The autostart unit, if enabled earlier, runs the current
+    # unit text (it always starts ~/.openflight/openflight-manager).
+    unit = AUTOSTART_UNIT_DIR / AUTOSTART_SERVICE
+
+    try:
+        if unit.exists() and unit.read_text(encoding="utf-8") != MANAGER_UNIT:
+            unit.write_text(MANAGER_UNIT, encoding="utf-8", newline="\n")
+
+            subprocess.run(
+                ["systemctl", "--user", "daemon-reload"],
+                env=child_environment(),
+                capture_output=True,
+                timeout=10,
+            )
+
+            log("Autostart unit updated to the current layout.")
+
+    except (OSError, subprocess.SubprocessError) as error:
+        log(f"Install check: could not update the autostart unit: {error}")
+
+    # 3. The launcher, with its icon.
+    menu = home / ".local/share/applications" / "openflight-manager.desktop"
+    desktop_dir = home / "Desktop"
+
+    # The desktop folder can be renamed or localised; ask XDG.
+    try:
+        found = subprocess.run(
+            ["xdg-user-dir", "DESKTOP"],
+            env=child_environment(),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.strip()
+
+        if found and Path(found) != home and Path(found).is_dir():
+            desktop_dir = Path(found)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    on_desktop = desktop_dir / "openflight-manager.desktop"
+
+    # Each location is filled on its own: a menu entry from an
+    # earlier install must not stop the desktop icon from appearing.
+    targets = [
+        path for path in (menu, on_desktop)
+        if not path.exists()
+        and (path is menu or desktop_dir.is_dir())
+    ]
+
+    if not targets:
+        return
+
+    icon = (
+        home / ".local/share/icons/hicolor/256x256/apps"
+        / "openflight-manager.png"
+    )
+
+    try:
+        if not icon.exists():
+            icon.parent.mkdir(parents=True, exist_ok=True)
+            icon.write_bytes(base64.b64decode(LOGO_PNG_B64))
+    except (OSError, ValueError) as error:
+        log(f"Install check: could not write the launcher icon: {error}")
+
+    for path in targets:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(LAUNCHER_DESKTOP, encoding="utf-8", newline="\n")
+            path.chmod(0o755)
+
+            # Raspberry Pi OS's desktop asks before running an
+            # untrusted launcher; mark ours trusted where gio exists.
+            if path == on_desktop and shutil.which("gio"):
+                subprocess.run(
+                    ["gio", "set", str(path), "metadata::trusted", "true"],
+                    env=child_environment(),
+                    capture_output=True,
+                    timeout=10,
+                )
+
+            log(f"Created launcher: {path}")
+
+        except (OSError, subprocess.SubprocessError) as error:
+            log(f"Install check: could not create {path}: {error}")
 
 async def run_manager_update():
     """Install the newer release and restart the manager into it."""
@@ -6854,6 +7441,12 @@ async def set_manager_autostart(enabled):
 
     try:
         if enabled:
+            # The unit starts ~/.openflight/openflight-manager: make
+            # sure it is there, or boot would start nothing.
+            if not await asyncio.to_thread(install_binary_copy):
+                log(f"Autostart: {INSTALLED_BINARY} is missing; the "
+                    "boot start will fail until it is installed.")
+
             await asyncio.to_thread(
                 AUTOSTART_UNIT_DIR.mkdir, parents=True, exist_ok=True)
 
@@ -6909,7 +7502,7 @@ def build_ui():
     global openflight_repo_input, manager_repo_input
     global cloud_endpoint_input, cloud_status_label
     global cloud_link_button, cloud_raw_switch
-    global profile_select, profile_name_input, dash_profile_select
+    global profile_select, profile_name_input
     global log_textarea
     global iwr_result_label
     global ops_result_label, battery_result_label, camera_result_label
@@ -7010,11 +7603,22 @@ def build_ui():
     /* Compact header for the 7-inch kiosk: single row, logo instead
      * of icon+text, inline tabs without a second bar look. */
     .of-logo {
-        height: 36px;
-        width: auto !important;
-        max-width: 220px;
-        object-fit: contain;
         flex-shrink: 0;
+        padding: 0 10px 0 4px;
+        font-size: 20px;
+        font-weight: 700;
+        letter-spacing: 0.02em;
+        line-height: 1;
+        white-space: nowrap;
+        user-select: none;
+    }
+
+    .of-logo .of-wm-a {
+        color: var(--of-text);
+    }
+
+    .of-logo .of-wm-b {
+        color: var(--of-accent);
     }
 
     .q-header .q-icon {
@@ -7029,21 +7633,44 @@ def build_ui():
         flex-grow: 1;
         background: transparent;
         border-bottom: none;
-        min-height: 48px;
+        min-height: 44px;
         max-width: none;
         margin-left: 2px;
         margin-right: 2px;
     }
 
-    .q-header .q-tab {
+    /* Slim header: icon beside its label (inline-label), so the
+     * bar is one 44px row and the 7-inch screen keeps its height
+     * for content. Narrow screens drop the tab icons to fit. */
+    .q-header {
         min-height: 48px;
-        font-size: 0.8rem;
+        padding-top: 2px !important;
+        padding-bottom: 2px !important;
+    }
+
+    .q-header .q-tab {
+        min-height: 44px;
+        font-size: 0.78rem;
         padding: 0 8px;
     }
 
     .q-header .q-tab__icon {
-        font-size: 20px;
-        margin-bottom: 2px;
+        font-size: 18px;
+        margin-bottom: 0;
+    }
+
+    .q-header .q-tab__label {
+        line-height: 1.2;
+    }
+
+    @media (max-width: 1000px) {
+        .q-header .q-tab__icon {
+            display: none;
+        }
+
+        .q-header .q-tab__label {
+            padding-left: 0 !important;
+        }
     }
 
     .q-header .q-btn--round {
@@ -7206,10 +7833,6 @@ def build_ui():
         transition: opacity 60ms ease;
     }
 
-    .of-pv-hidden {
-        opacity: 0;
-    }
-
     .q-expansion-item .q-item {
         min-height: 46px;
     }
@@ -7264,10 +7887,17 @@ def build_ui():
         border-radius: var(--of-radius);
     }
 
-    .of-title {
-        color: var(--of-accent);
-        letter-spacing: 0.18em;
-        font-weight: 700;
+    /* Toast buttons (DISMISS) take the toast's own text colour, with
+     * an outline: Quasar paints toast actions in the primary colour,
+     * and our gold primary vanished on the yellow warning toast. */
+    .q-notification .q-notification__actions {
+        color: inherit !important;
+    }
+
+    .q-notification .q-notification__actions .q-btn {
+        color: inherit !important;
+        border: 1px solid currentColor;
+        margin-left: 8px;
     }
 
     .of-section {
@@ -7281,6 +7911,303 @@ def build_ui():
 
     .q-tab.q-tab--active {
         color: var(--of-accent) !important;
+    }
+
+    /* Dashboard: profile card and settings tiles. */
+    .of-dash-card {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        background: var(--of-surface);
+        border: 1px solid var(--of-border-soft);
+        border-left: 3px solid var(--of-accent);
+        border-radius: var(--of-radius);
+        padding: 8px 12px;
+    }
+
+    .of-dash-id {
+        flex: 1 1 auto;
+        min-width: 0;
+    }
+
+    .of-dash-kicker {
+        font-size: 10.5px;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: var(--of-text-faint);
+    }
+
+    .of-dash-name {
+        font-size: 22px;
+        font-weight: 700;
+        line-height: 1.15;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .of-dash-status {
+        font-size: 12.5px;
+        color: var(--of-text-muted);
+    }
+
+    .of-dot {
+        display: inline-block;
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        margin-right: 6px;
+        background: var(--of-text-faint);
+    }
+
+    .of-dot.of-dot-on {
+        background: #4ade80;
+    }
+
+    .of-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border-radius: var(--of-radius);
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        white-space: nowrap;
+    }
+
+    .of-badge.of-badge-ok {
+        background: rgba(74, 222, 128, 0.16);
+        color: #16a34a;
+    }
+
+    body.body--dark .of-badge.of-badge-ok {
+        color: #4ade80;
+    }
+
+    .of-badge.of-badge-mod {
+        background: rgba(212, 175, 55, 0.18);
+        color: #a07f12;
+    }
+
+    body.body--dark .of-badge.of-badge-mod {
+        color: var(--of-accent);
+    }
+
+    .of-badge.of-badge-off {
+        background: rgba(128, 128, 128, 0.18);
+        color: var(--of-text-muted);
+    }
+
+    .of-dash-actions {
+        flex: 0 0 auto;
+        gap: 8px;
+    }
+
+    .of-dash-actions .q-btn {
+        min-height: 44px;
+    }
+
+    .of-dash-start {
+        min-width: 120px;
+    }
+
+    .of-dash-tiles {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+        margin-top: 8px;
+    }
+
+    .of-dash-tile {
+        background: var(--of-surface);
+        border: 1px solid var(--of-border-soft);
+        border-radius: var(--of-radius);
+        padding: 7px 10px;
+        cursor: pointer;
+        min-width: 0;
+        transition: border-color 0.15s;
+    }
+
+    .of-dash-tile:active,
+    .of-dash-tile:hover {
+        border-color: var(--of-accent);
+    }
+
+    .of-dash-tile > * {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .of-dash-tile-title {
+        font-size: 10.5px;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        color: var(--of-text-faint);
+    }
+
+    .of-dash-tile-value {
+        font-size: 16px;
+        font-weight: 600;
+        line-height: 1.25;
+    }
+
+    .of-dash-tile-sub {
+        font-size: 11.5px;
+        color: var(--of-text-muted);
+    }
+
+    .of-dash-tile.of-dash-off .of-dash-tile-value {
+        color: var(--of-text-faint);
+    }
+
+    .of-dash-flags {
+        margin-top: 8px;
+        background: var(--of-surface);
+        border: 1px solid var(--of-border-soft);
+        border-radius: var(--of-radius);
+    }
+
+    .of-dash-flag-list {
+        white-space: pre-wrap;
+        word-break: break-all;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12.5px;
+        line-height: 1.6;
+        color: var(--of-text-muted);
+        padding: 0 12px 10px;
+    }
+
+    .of-loc-card {
+        width: min(560px, 96vw);
+        background: var(--of-surface);
+        color: var(--of-text);
+        margin-top: 6px;
+        gap: 6px;
+    }
+
+    .of-loc-chip {
+        min-height: 40px;
+    }
+
+    .of-swap-list {
+        width: min(420px, 80vw);
+        height: min(260px, 50vh);
+    }
+
+    .of-swap-list .q-btn {
+        margin-bottom: 6px;
+    }
+
+    @media (max-width: 600px) {
+        .of-dash-card {
+            flex-wrap: wrap;
+        }
+
+        .of-dash-tiles {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+    }
+
+    /* Settings: section rail on the left, one section on the right. */
+    .of-settings {
+        display: grid;
+        grid-template-columns: 142px minmax(0, 1fr);
+        gap: 10px;
+        align-items: start;
+    }
+
+    .of-settings-rail {
+        position: sticky;
+        top: 60px;
+        background: var(--of-surface);
+        border: 1px solid var(--of-border-soft);
+        border-radius: var(--of-radius);
+        padding: 2px 0;
+    }
+
+    .of-settings-rail .q-tab {
+        min-height: 40px;
+        justify-content: flex-start;
+        padding: 0 6px 0 8px;
+        font-size: 13px;
+        letter-spacing: 0.01em;
+        text-transform: none;
+        color: var(--of-text-muted);
+    }
+
+    .of-settings-rail .q-tab__content {
+        justify-content: flex-start;
+    }
+
+    .of-settings-rail .q-tab__icon {
+        font-size: 18px;
+    }
+
+    .of-settings-rail .q-tab__label {
+        padding-left: 6px !important;
+        white-space: nowrap;
+    }
+
+    /* Small screens: less padding around the whole Settings page. */
+    @media (max-height: 720px) {
+        .q-tab-panel.of-settings-page,
+        .q-tab-panel.of-dash-page {
+            padding: 8px 10px !important;
+        }
+
+        .of-settings-rail {
+            top: 52px;
+        }
+    }
+
+    .of-settings-rail .q-tab--active {
+        background: rgba(212, 175, 55, 0.14);
+    }
+
+    .of-settings-rail .q-tab__indicator {
+        width: 3px !important;
+    }
+
+    .of-settings-pane,
+    .of-settings-pane .q-tab-panel {
+        padding: 0 !important;
+        background: transparent;
+    }
+
+    .of-settings-pane .q-tab-panel > .nicegui-tab-panel,
+    .of-settings-pane .q-tab-panel {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+    }
+
+    .of-settings-status {
+        padding-left: 152px;
+    }
+
+    .of-settings-sub {
+        margin-top: 10px;
+        color: var(--of-accent);
+        font-size: 0.72rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.14em;
+    }
+
+    @media (max-width: 600px) {
+        .of-settings {
+            grid-template-columns: minmax(0, 1fr);
+        }
+
+        .of-settings-rail {
+            position: static;
+        }
+
+        .of-settings-status {
+            padding-left: 0;
+        }
     }
 
     :focus-visible {
@@ -7310,6 +8237,8 @@ def build_ui():
     }
     </style>
     """)
+
+    ui.add_head_html(sessions_viewer.SESSIONS_CSS)
 
     # ============================================================
     # Exit control
@@ -7369,28 +8298,28 @@ def build_ui():
     # ============================================================
 
     with ui.header().classes("items-center gap-2"):
-        ui.image(
-            f"data:image/png;base64,{LOGO_PNG_B64}"
-        ).classes(
-            "of-logo"
-        )
+        ui.html(
+            '<span class="of-wm-a">OPEN</span>'
+            '<span class="of-wm-b">FLIGHT</span>',
+            sanitize=False,
+        ).classes("of-logo")
 
         # Tabs live in the fixed header, so switching is possible from
         # anywhere on the page, even when scrolled to the bottom.
-        with ui.tabs().classes("flex-grow") as tabs:
+        with ui.tabs().props("inline-label").classes("flex-grow") as tabs:
             dashboard_tab = ui.tab(
                 "Dashboard",
                 icon="dashboard",
             )
 
+            sessions_tab = ui.tab(
+                "Sessions",
+                icon="video_library",
+            )
+
             install_tab = ui.tab(
                 "Install",
                 icon="download",
-            )
-
-            hardware_tab = ui.tab(
-                "Hardware",
-                icon="build",
             )
 
             settings_tab = ui.tab(
@@ -7401,6 +8330,10 @@ def build_ui():
             logs_tab = ui.tab(
                 "Logs",
                 icon="terminal",
+            )
+
+            logs_tab.set_visibility(
+                bool(settings.get("show_logs", False))
             )
 
         ui.space()
@@ -7456,6 +8389,38 @@ def build_ui():
             "Close Control Center"
         )
 
+    # The Sessions tab is plain HTML driven by its own script; tell it
+    # when it is shown (load / refresh) and hidden (pause playback).
+    def on_tab_change(event):
+        shown = event.value in (sessions_tab, "Sessions")
+
+        name = event.value
+
+        if not isinstance(name, str):
+            name = getattr(name, "_props", {}).get("name", "")
+
+        # The page scrolls as a whole, so without this a tab opened
+        # at the scroll position the previous tab was left at. Each
+        # tab now keeps its own position (top the first time); the
+        # position is saved on the tap itself by TAB_SCROLL_JS, before
+        # the browser clamps it to the new, shorter page.
+        ui.run_javascript(
+            "(function (name) {"
+            "  var s = window.OFtabScroll = window.OFtabScroll || {};"
+            "  window.OFcurrentTab = name;"
+            "  var go = function () { window.scrollTo(0, s[name] || 0); };"
+            "  requestAnimationFrame(go);"
+            "  setTimeout(go, 150);"
+            "})(" + json.dumps(str(name)) + ");"
+        )
+
+        ui.run_javascript(
+            "window.OFSessions && window.OFSessions."
+            + ("show()" if shown else "hide()")
+        )
+
+    tabs.on_value_change(on_tab_change)
+
     with ui.tab_panels(
         tabs,
         value=dashboard_tab,
@@ -7465,7 +8430,7 @@ def build_ui():
         # Dashboard
         # --------------------------------------------------------
 
-        with ui.tab_panel(dashboard_tab):
+        with ui.tab_panel(dashboard_tab).classes("of-dash-page"):
 
             # Self-update banner: stays hidden for source runs and
             # when the release is current; frozen builds check a
@@ -7491,40 +8456,88 @@ def build_ui():
                     on_click=run_manager_close,
                 ).classes("of-md-btn").set_visibility(False)
 
-            with ui.row().classes("w-full items-center"):
-                ui.label("Profile:").classes(
-                    "text-caption opacity-60"
-                )
+            async def open_profile_swap():
+                names = list_profiles()
 
-                dash_profile_select = ui.select(
-                    list_profiles(),
-                    label="Quick swap",
-                    value=None,
-                ).classes("flex-grow")
+                if not names:
+                    notify(
+                        "No profiles yet. Save one under "
+                        "Settings → Profiles.",
+                        type="info",
+                        timeout=4,
+                    )
+                    return
 
-                ui.button(
-                    "SWAP",
-                    icon="swap_horiz",
-                    on_click=lambda **_kw: apply_profile_by_name(
-                        dash_profile_select.value
-                    ),
-                ).classes("of-md-btn")
+                picker = ui.dialog()
+                current = settings.get("active_profile") or ""
 
-            ui.button(
-                "START",
-                icon="play_arrow",
-                on_click=start_openflight,
-            ).props(
-                "color=positive"
-            ).classes(
-                "of-big-btn w-full"
-            )
+                with picker, ui.card().classes("of-qr-card"):
+                    ui.label("Switch profile").classes(
+                        "of-section text-subtitle1 font-bold"
+                    )
 
-            ui.separator()
+                    with ui.scroll_area().classes("of-swap-list"):
+                        for profile_name in names:
+                            ui.button(
+                                profile_name,
+                                icon=(
+                                    "check" if profile_name == current
+                                    else "style"
+                                ),
+                                on_click=lambda _e, n=profile_name: picker.submit(n),
+                            ).props(
+                                "outline align=left no-caps"
+                            ).classes("of-md-btn w-full")
 
-            ui.label("Current configuration").classes(
-                "of-section text-h6"
-            )
+                    ui.button(
+                        "CANCEL",
+                        icon="close",
+                        on_click=lambda: picker.submit(None),
+                    ).props("flat").classes("of-md-btn w-full")
+
+                chosen = await picker
+
+                if chosen:
+                    await apply_profile_by_name(chosen)
+
+            with ui.element("div").classes("of-dash-card w-full"):
+                with ui.column().classes("of-dash-id gap-0"):
+                    ui.label("Active profile").classes("of-dash-kicker")
+
+                    with ui.row().classes("items-center no-wrap gap-2"):
+                        dash_widgets["profile_name"] = ui.label(
+                            ""
+                        ).classes("of-dash-name")
+
+                        dash_widgets["profile_badge"] = ui.label(
+                            ""
+                        ).classes("of-badge")
+
+                    with ui.row().classes("items-center no-wrap gap-0"):
+                        dash_widgets["status_dot"] = ui.element(
+                            "span"
+                        ).classes("of-dot")
+
+                        dash_widgets["status"] = ui.label("").classes(
+                            "of-dash-status"
+                        )
+
+                with ui.row().classes("of-dash-actions no-wrap"):
+                    ui.button(
+                        "SWAP",
+                        icon="swap_horiz",
+                        on_click=open_profile_swap,
+                    ).props("outline").classes("of-md-btn of-dash-swap")
+
+                    ui.button(
+                        "START",
+                        icon="play_arrow",
+                        on_click=start_openflight,
+                    ).props(
+                        "color=positive"
+                    ).classes(
+                        "of-md-btn of-dash-start"
+                    )
 
             create_config_summary()
 
@@ -7536,7 +8549,6 @@ def build_ui():
             ui.timer(3.0, refresh_battery_icon, once=True)
             ui.timer(120.0, refresh_battery_icon)
 
-            profile_widget_selects.insert(0, dash_profile_select)
 
             # Faint provenance line at the bottom of the dashboard.
             dashboard_footer["line"] = ui.label("").classes(
@@ -7544,6 +8556,15 @@ def build_ui():
             )
 
             refresh_status()
+
+        # --------------------------------------------------------
+        # Sessions: OpenFlight session logs and camera replays
+        # --------------------------------------------------------
+
+        with ui.tab_panel(sessions_tab).classes("q-pa-none"):
+            ui.element("div").props(
+                'id="of-sessions-root"'
+            ).classes("w-full")
 
         # --------------------------------------------------------
         # Installation
@@ -7554,7 +8575,7 @@ def build_ui():
             ui.label("OpenFlight Installation").classes("text-h6")
 
             ui.label(
-                "Configured repository (Settings, DEV section):"
+                "Configured repository (Settings → Developer):"
             )
 
             ui.link(
@@ -7702,383 +8723,781 @@ def build_ui():
             ).classes("text-caption")
 
         # --------------------------------------------------------
-        # Hardware checks
-        # --------------------------------------------------------
-
-        with ui.tab_panel(hardware_tab):
-
-            ui.label("Hardware checks").classes("text-h6")
-
-            ui.label(
-                "Read-only checks running through OpenFlight's own "
-                "drivers. Stop OpenFlight first so it has released "
-                "the serial port and camera."
-            ).classes("text-caption opacity-60")
-
-            ui.separator()
-
-            ui.label("OPS243 radar").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            ui.button(
-                "CHECK FIRMWARE & MODE",
-                icon="memory",
-                on_click=run_ops_check,
-            ).classes(
-                "of-md-btn w-full"
-            )
-
-            ops_result_label = ui.label("").classes(
-                "text-caption of-footer"
-            ).style(
-                "white-space: pre-wrap; width: 100%;"
-            )
-
-
-            ui.separator()
-
-            ui.label("Battery (UPS)").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            ui.button(
-                "CHECK BATTERY",
-                icon="battery_charging_full",
-                on_click=run_battery_check,
-            ).classes(
-                "of-md-btn w-full"
-            )
-
-            battery_result_label = ui.label("").classes(
-                "text-caption of-footer"
-            ).style(
-                "white-space: pre-wrap; width: 100%;"
-            )
-
-            ui.separator()
-
-            ui.label("Camera").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            ui.button(
-                "CHECK CAMERA DRIVER",
-                icon="camera",
-                on_click=run_camera_check,
-            ).classes(
-                "of-md-btn w-full"
-            )
-
-            camera_result_label = ui.label("").classes(
-                "text-caption of-footer"
-            ).style(
-                "white-space: pre-wrap; width: 100%;"
-            )
-
-            ui.button(
-                "RESET CAMERA EXPOSURE",
-                icon="refresh",
-                on_click=reset_camera_exposure,
-            ).classes(
-                "of-md-btn w-full"
-            )
-
-            ui.separator()
-
-            ui.label("IWR6843").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            ui.button(
-                "CHECK CONNECTION",
-                icon="radar",
-                on_click=run_iwr_check,
-            ).classes(
-                "of-md-btn w-full"
-            )
-
-            iwr_result_label = ui.label("").classes(
-                "text-caption of-footer"
-            ).style(
-                "white-space: pre-wrap; width: 100%;"
-            )
-
-            ui.separator()
-
-            ui.label(
-                "Radar: firmware + rolling-buffer (GC) state. "
-                "Battery: Geekworm X1202/X1206 fuel gauge (I2C 0x36) "
-                "and AC-detect. Camera: patched ov9282 kernel module "
-                "and libcamera sensor binding. IWR6843: mmWave CLI "
-                "handshake on ttyUSB*."
-            ).classes("text-caption of-footer")
-
-            ui.timer(0.1, refresh_status, once=True)
-
-        # --------------------------------------------------------
         # Settings
         # --------------------------------------------------------
 
-        with ui.tab_panel(settings_tab):
+        with ui.tab_panel(settings_tab).classes("of-settings-page"):
 
-            with ui.expansion(
-                "PROFILES", icon="style"
-            ).classes("w-full"):
+            # Sections in a left rail, one shown at a time: on the
+            # 7-inch screen the old single page took a long scroll to
+            # reach anything, and everyday settings sat among flags
+            # that are set once.
+            def flag_group(name, nested=False):
+                """Inputs of one ADVANCED_FLAG_GROUPS group."""
 
-                ui.label(
-                    "APPLY switches the whole shooting configuration in "
-                    "one confirmed step; DELETE removes the profile from "
-                    "the rig. Save yours with the field below."
-                ).classes("text-caption opacity-60")
+                entries = dict(ADVANCED_FLAG_GROUPS)[name]
 
-                with ui.row().classes("w-full items-center"):
-                    profile_select = ui.select(
-                        list_profiles(),
-                        label="Saved profile",
-                        value=None,
-                    ).classes("flex-grow")
-
-                    profile_widget_selects.append(profile_select)
-
-                    ui.button(
-                        icon="refresh",
-                        on_click=_refresh_profile_ui,
-                    ).props("flat round").tooltip("Reload the profile list")
-
-                with ui.row().classes("w-full items-center"):
-                    profile_name_input = ui.input(
-                        "New profile name",
-                        value="",
-                        placeholder="e.g. indoor net, driving range",
-                    ).classes("flex-grow")
-
-                    ui.button(
-                        "SAVE PROFILE",
-                        icon="save",
-                        on_click=save_profile,
-                    ).classes("of-md-btn")
-
-                with ui.row().classes("w-full"):
-                    ui.button(
-                        "APPLY PROFILE",
-                        icon="download",
-                        on_click=apply_profile,
-                    ).classes("of-md-btn flex-grow")
-
-                    ui.button(
-                        "DELETE PROFILE",
-                        icon="delete",
-                        on_click=delete_profile,
-                    ).props("color=negative").classes("of-md-btn flex-grow")
-
-
-            ui.separator()
-
-            ui.label("DEFAULTS").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            ui.button(
-                "LOAD DEFAULT SETTINGS",
-                icon="restart_alt",
-                on_click=load_default_settings,
-            ).tooltip(
-                "Reset every setting and flag to defaults; "
-                "the current configuration is backed up first"
-            ).classes(
-                "of-md-btn w-full"
-            )
-
-            ui.separator()
-
-            ui.label("TRANSFER VIA QR").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            with ui.row().classes("w-full items-start"):
-                ui.button(
-                    "SHOW SETTINGS QR",
-                    icon="qr_code_2",
-                    on_click=show_settings_qr,
-                ).tooltip(
-                    "Display a QR of every current setting; "
-                    "photograph or scan it with a phone"
-                ).classes(
-                    "of-md-btn flex-grow"
-                )
-
-                ui.button(
-                    "SCAN QR FROM CAMERA",
-                    icon="document_scanner",
-                    on_click=scan_settings_from_camera,
-                ).tooltip(
-                    "Read a settings QR from a phone screen "
-                    "with the radar camera"
-                ).classes(
-                    "of-md-btn flex-grow"
-                )
-
-            ui.label(
-                "Show a QR on any rig's screen, photograph it, then "
-                "display it from the phone and run SCAN QR FROM "
-                "CAMERA on the receiving rig. Requires OpenFlight "
-                "to be stopped (the camera and radar port are in "
-                "use while it runs)."
-            ).classes("text-caption opacity-60")
-
-            ui.separator()
-
-            ui.label("Hardware Configuration").classes(
-                "of-section text-h6"
-            )
-
-            ui.label("OPS243").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            async def scan_serial_ports():
-                """List available serial ports and let the user pick."""
-
-                log("Scanning for serial ports...")
-
-                found = await asyncio.to_thread(list_serial_ports)
-
-                if not found:
-                    log("No serial ports found.")
-
-                    notify(
-                        "No serial ports found.",
-                        type="warning",
-                    )
+                if nested:
+                    with ui.expansion(name, icon="tune").classes("w-full"):
+                        for key, kind, hint, choices in entries:
+                            create_flag_input(key, kind, hint, choices)
                     return
 
-                ops_port_select.options = found
-                ops_port_select.value = None
-                ops_port_select.update()
-                ops_port_select.set_visibility(True)
+                ui.label(name).classes("of-settings-sub")
 
-                log(f"Found ports: {', '.join(found)}")
+                for key, kind, hint, choices in entries:
+                    create_flag_input(key, kind, hint, choices)
 
-                notify(
-                    f"Found {len(found)} serial port(s). "
-                    "Pick one to fill the port field.",
-                    type="info",
+            HARDWARE_GROUPS = ("Trigger & capture", "OPS243 radar")
+            IWR_GROUPS = tuple(
+                name for name, _entries in ADVANCED_FLAG_GROUPS
+                if name.startswith("IWR6843")
+            )
+            CAMERA_GROUPS = ("High-speed camera",)
+            SECTIONED = HARDWARE_GROUPS + IWR_GROUPS + CAMERA_GROUPS
+
+            with ui.element("div").classes("of-settings w-full"):
+                with ui.tabs(value="Profiles").props(
+                    "vertical inline-label switch-indicator"
+                ).classes("of-settings-rail") as settings_rail:
+                    st_profiles = ui.tab("Profiles", icon="style")
+                    st_hardware = ui.tab("OPS243", icon="sensors")
+                    st_iwr = ui.tab("IWR6843", icon="radar")
+                    st_camera = ui.tab("Camera", icon="videocam")
+                    st_checks = ui.tab("Hardware", icon="build")
+                    st_advanced = ui.tab("Advanced", icon="tune")
+                    st_backup = ui.tab("Backup & share", icon="swap_horiz")
+                    st_startup = ui.tab("Startup", icon="power_settings_new")
+                    st_dev = ui.tab("Developer", icon="code")
+
+                settings_nav.update(
+                    tabs=tabs, settings_tab=settings_tab, rail=settings_rail,
                 )
 
-            with ui.row().classes("w-full items-end no-wrap gap-2"):
-                ops_port_input = ui.input(
-                    "OPS243 serial port",
-                    value=settings["ops_port"],
-                    placeholder="Leave blank for auto detection",
-                ).classes("flex-grow")
-
-                ui.button(
-                    icon="search",
-                    on_click=scan_serial_ports,
-                ).props(
-                    "flat round outline"
-                ).tooltip(
-                    "Scan for serial ports"
+                # A new section starts at its top.
+                settings_rail.on_value_change(
+                    lambda _event: ui.run_javascript("window.scrollTo(0, 0)")
                 )
 
-            ops_port_select = ui.select(
-                [],
-                label="Detected ports",
-                on_change=lambda event: (
-                    ops_port_input.set_value(event.value)
-                    if event.value
-                    else None
-                ),
-            ).classes("w-full").set_visibility(False)
+                with ui.tab_panels(
+                    settings_rail, value=st_profiles,
+                ).props("vertical").classes("of-settings-pane"):
 
-            trigger_input = ui.select(
-                ["sound", "speed", "hardware"],
-                label="Trigger mode",
-                value=settings["trigger"],
-            ).classes("w-full")
+                    with ui.tab_panel(st_profiles):
+                        ui.label("PROFILES").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
 
-            ui.separator()
+                        with ui.column().classes("w-full gap-2"):
 
-            ui.label("IWR6843").classes(
-                "of-section text-subtitle1 font-bold"
-            )
+                            ui.label(
+                                "APPLY switches the whole shooting configuration in "
+                                "one confirmed step; DELETE removes the profile from "
+                                "the rig. Save yours with the field below."
+                            ).classes("text-caption opacity-60")
 
-            iwr_checkbox = ui.checkbox(
-                "Enable IWR6843 angle radar",
-                value=settings["iwr6843"],
-            )
+                            with ui.row().classes("w-full items-center"):
+                                profile_select = ui.select(
+                                    list_profiles(),
+                                    label="Saved profile",
+                                    value=None,
+                                ).classes("flex-grow")
 
-            ui.separator()
+                                profile_widget_selects.append(profile_select)
 
-            ui.label("Bluetooth").classes(
-                "of-section text-subtitle1 font-bold"
-            )
+                                ui.button(
+                                    icon="refresh",
+                                    on_click=_refresh_profile_ui,
+                                ).props("flat round").tooltip("Reload the profile list")
 
-            ble_checkbox = ui.checkbox(
-                "Advertise shots over Bluetooth LE (OpenFlight mobile app)",
-                value=settings.get("ble", False),
-            )
+                            with ui.row().classes("w-full items-center"):
+                                profile_name_input = ui.input(
+                                    "New profile name",
+                                    value="",
+                                    placeholder="e.g. indoor net, driving range",
+                                ).classes("flex-grow")
 
-            ui.separator()
+                                ui.button(
+                                    "SAVE PROFILE",
+                                    icon="save",
+                                    on_click=save_profile,
+                                ).classes("of-md-btn")
 
-            ui.label("Server").classes(
-                "of-section text-subtitle1 font-bold"
-            )
+                            with ui.row().classes("w-full"):
+                                ui.button(
+                                    "APPLY PROFILE",
+                                    icon="download",
+                                    on_click=apply_profile,
+                                ).classes("of-md-btn flex-grow")
 
-            web_port_input = ui.number(
-                "Control Center port",
-                value=settings["web_port"],
-                min=1,
-                max=65535,
-            ).classes("w-full")
+                                ui.button(
+                                    "DELETE PROFILE",
+                                    icon="delete",
+                                    on_click=delete_profile,
+                                ).props("color=negative").classes("of-md-btn flex-grow")
 
-            ui.label(
-                "This is the manager window's own port; it applies after a "
-                "restart. The OpenFlight kiosk web port is set in the "
-                "Kiosk wrapper flag group below."
-            ).classes("text-caption opacity-60")
+                        ui.label("DEFAULTS").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
 
-            mock_checkbox = ui.checkbox(
-                "Mock mode (no radar hardware)",
-                value=settings["mock"],
-            )
+                        ui.button(
+                            "LOAD DEFAULT SETTINGS",
+                            icon="restart_alt",
+                            on_click=load_default_settings,
+                        ).tooltip(
+                            "Reset every setting and flag to defaults; "
+                            "the current configuration is backed up first"
+                        ).classes(
+                            "of-md-btn w-full"
+                        )
 
-            ui.separator()
+                    with ui.tab_panel(st_hardware):
+                        ui.label("OPS243").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
 
-            ui.label("Additional CLI arguments").classes(
-                "of-section text-subtitle1 font-bold"
-            )
+                        async def scan_serial_ports():
+                            """List available serial ports and let the user pick."""
 
-            extra_args_input = ui.textarea(
-                value=settings["extra_args"],
-                placeholder="Example: --debug --radar-log",
-            ).classes("w-full")
+                            log("Scanning for serial ports...")
 
-            ui.separator()
+                            found = await asyncio.to_thread(list_serial_ports)
 
-            ui.label("ADVANCED FLAGS (OPENFLIGHT CLI)").classes(
-                "of-section text-h6"
-            )
+                            if not found:
+                                log("No serial ports found.")
 
-            ui.label(
-                "Leave a field blank or unchecked to use the OpenFlight "
-                "default. Only explicitly set flags are passed to the "
-                "start-kiosk.sh launcher."
-            ).classes("text-caption")
+                                notify(
+                                    "No serial ports found.",
+                                    type="warning",
+                                )
+                                return
 
-            for group_name, entries in ADVANCED_FLAG_GROUPS:
-                with ui.expansion(group_name, icon="tune").classes("w-full"):
-                    for key, kind, hint, choices in entries:
-                        create_flag_input(key, kind, hint, choices)
+                            ops_port_select.options = found
+                            ops_port_select.value = None
+                            ops_port_select.update()
+                            ops_port_select.set_visibility(True)
 
-            ui.label("Changes are saved automatically").classes(
-                "text-caption opacity-60"
-            )
+                            log(f"Found ports: {', '.join(found)}")
 
-            autosave_label = ui.label("").classes(
-                "text-caption text-warning"
-            )
+                            notify(
+                                f"Found {len(found)} serial port(s). "
+                                "Pick one to fill the port field.",
+                                type="info",
+                            )
+
+                        with ui.row().classes("w-full items-end no-wrap gap-2"):
+                            ops_port_input = ui.input(
+                                "OPS243 serial port",
+                                value=settings["ops_port"],
+                                placeholder="Leave blank for auto detection",
+                            ).classes("flex-grow")
+
+                            ui.button(
+                                icon="search",
+                                on_click=scan_serial_ports,
+                            ).props(
+                                "flat round outline"
+                            ).tooltip(
+                                "Scan for serial ports"
+                            )
+
+                        ops_port_select = ui.select(
+                            [],
+                            label="Detected ports",
+                            on_change=lambda event: (
+                                ops_port_input.set_value(event.value)
+                                if event.value
+                                else None
+                            ),
+                        ).classes("w-full").set_visibility(False)
+
+                        trigger_input = ui.select(
+                            ["sound", "speed", "hardware"],
+                            label="Trigger mode",
+                            value=settings["trigger"],
+                        ).classes("w-full")
+
+                        iwr_checkbox = ui.checkbox(
+                            "Enable IWR6843 angle radar",
+                            value=settings["iwr6843"],
+                        )
+                        ble_checkbox = ui.checkbox(
+                            "Advertise shots over Bluetooth LE (OpenFlight mobile app)",
+                            value=settings.get("ble", False),
+                        )
+                        mock_checkbox = ui.checkbox(
+                            "Mock mode (no radar hardware)",
+                            value=settings["mock"],
+                        )
+
+                        for name in HARDWARE_GROUPS:
+                            flag_group(name)
+
+                    with ui.tab_panel(st_iwr):
+                        ui.label("IWR6843").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        for name in IWR_GROUPS:
+                            flag_group(name)
+
+                    with ui.tab_panel(st_camera):
+                        ui.label("CAMERA").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        for name in CAMERA_GROUPS:
+                            flag_group(name)
+
+                    with ui.tab_panel(st_checks):
+                        ui.label("HARDWARE CHECKS").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.label(
+                            "Read-only checks running through OpenFlight's own "
+                            "drivers. Stop OpenFlight first so it has released "
+                            "the serial port and camera."
+                        ).classes("text-caption opacity-60")
+
+                        ui.separator()
+
+                        ui.label("OPS243 radar").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.button(
+                            "CHECK FIRMWARE & MODE",
+                            icon="memory",
+                            on_click=run_ops_check,
+                        ).classes(
+                            "of-md-btn w-full"
+                        )
+
+                        ops_result_label = ui.label("").classes(
+                            "text-caption of-footer"
+                        ).style(
+                            "white-space: pre-wrap; width: 100%;"
+                        )
+
+
+                        ui.separator()
+
+                        ui.label("Battery (UPS)").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.button(
+                            "CHECK BATTERY",
+                            icon="battery_charging_full",
+                            on_click=run_battery_check,
+                        ).classes(
+                            "of-md-btn w-full"
+                        )
+
+                        battery_result_label = ui.label("").classes(
+                            "text-caption of-footer"
+                        ).style(
+                            "white-space: pre-wrap; width: 100%;"
+                        )
+
+                        ui.separator()
+
+                        ui.label("Camera").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.button(
+                            "CHECK CAMERA DRIVER",
+                            icon="camera",
+                            on_click=run_camera_check,
+                        ).classes(
+                            "of-md-btn w-full"
+                        )
+
+                        camera_result_label = ui.label("").classes(
+                            "text-caption of-footer"
+                        ).style(
+                            "white-space: pre-wrap; width: 100%;"
+                        )
+
+                        ui.button(
+                            "RESET CAMERA EXPOSURE",
+                            icon="refresh",
+                            on_click=reset_camera_exposure,
+                        ).classes(
+                            "of-md-btn w-full"
+                        )
+
+                        ui.separator()
+
+                        ui.label("IWR6843").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.button(
+                            "CHECK CONNECTION",
+                            icon="radar",
+                            on_click=run_iwr_check,
+                        ).classes(
+                            "of-md-btn w-full"
+                        )
+
+                        iwr_result_label = ui.label("").classes(
+                            "text-caption of-footer"
+                        ).style(
+                            "white-space: pre-wrap; width: 100%;"
+                        )
+
+                        ui.separator()
+
+                        ui.label(
+                            "Radar: firmware + rolling-buffer (GC) state. "
+                            "Battery: Geekworm X1202/X1206 fuel gauge (I2C 0x36) "
+                            "and AC-detect. Camera: patched ov9282 kernel module "
+                            "and libcamera sensor binding. IWR6843: mmWave CLI "
+                            "handshake on ttyUSB*."
+                        ).classes("text-caption of-footer")
+
+                        ui.timer(0.1, refresh_status, once=True)
+
+                    with ui.tab_panel(st_advanced):
+                        ui.label("ADVANCED").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.label(
+                            "Leave a field blank or unchecked to use the OpenFlight "
+                            "default. Only explicitly set flags are passed to the "
+                            "start-kiosk.sh launcher."
+                        ).classes("text-caption opacity-60")
+
+                        for name, _entries in ADVANCED_FLAG_GROUPS:
+                            if name not in SECTIONED:
+                                flag_group(name, nested=True)
+
+                        ui.label("Additional CLI arguments").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        extra_args_input = ui.textarea(
+                            value=settings["extra_args"],
+                            placeholder="Example: --debug --radar-log",
+                        ).classes("w-full")
+
+                        ui.label("Control Center port").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        web_port_input = ui.number(
+                            "Control Center port",
+                            value=settings["web_port"],
+                            min=1,
+                            max=65535,
+                        ).classes("w-full")
+
+                        ui.label(
+                            "This is the manager window's own port; it applies after a "
+                            "restart. The OpenFlight kiosk web port is set in the "
+                            "Advanced section (Kiosk wrapper)."
+                        ).classes("text-caption opacity-60")
+
+                    with ui.tab_panel(st_backup):
+                        ui.label("TRANSFER VIA QR").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        with ui.row().classes("w-full items-start"):
+                            ui.button(
+                                "SHOW SETTINGS QR",
+                                icon="qr_code_2",
+                                on_click=show_settings_qr,
+                            ).tooltip(
+                                "Display a QR of every current setting; "
+                                "photograph or scan it with a phone"
+                            ).classes(
+                                "of-md-btn flex-grow"
+                            )
+
+                            ui.button(
+                                "SCAN QR FROM CAMERA",
+                                icon="document_scanner",
+                                on_click=scan_settings_from_camera,
+                            ).tooltip(
+                                "Read a settings QR from a phone screen "
+                                "with the radar camera"
+                            ).classes(
+                                "of-md-btn flex-grow"
+                            )
+
+                        ui.label(
+                            "Show a QR on any rig's screen, photograph it, then "
+                            "display it from the phone and run SCAN QR FROM "
+                            "CAMERA on the receiving rig. Requires OpenFlight "
+                            "to be stopped (the camera and radar port are in "
+                            "use while it runs)."
+                        ).classes("text-caption opacity-60")
+
+                        ui.label("EXPORT / IMPORT").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        with ui.row().classes("w-full items-start"):
+                            ui.button(
+                                "EXPORT SETTINGS",
+                                icon="file_download",
+                                on_click=export_settings_file,
+                            ).tooltip(
+                                "Save every setting and flag to a JSON file"
+                            ).classes(
+                                "of-md-btn flex-grow"
+                            )
+
+                            ui.button(
+                                "IMPORT SETTINGS",
+                                icon="file_upload",
+                                on_click=import_settings_file,
+                            ).tooltip(
+                                "Load settings from an exported JSON file"
+                            ).classes(
+                                "of-md-btn flex-grow"
+                            )
+
+                    with ui.tab_panel(st_startup):
+                        ui.label("STARTUP").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        autostart_switch = ui.switch(
+                            "Start the Control Center on boot",
+                            value=manager_autostart_enabled(),
+                        ).classes("w-full")
+
+                        ui.label(
+                            "Installs a systemd user unit that starts the "
+                            "installed manager (~/.openflight/openflight-manager) "
+                            "when the rig boots to its desktop. Turning this off "
+                            "removes it again."
+                        ).classes("text-caption opacity-60")
+
+                        async def on_autostart_change(event):
+                            ok = await set_manager_autostart(bool(event.value))
+
+                            if not ok:
+                                notify(
+                                    "Could not change the startup setting. Check logs.",
+                                    type="negative",
+                                    timeout=0,
+                                    close_button="Dismiss",
+                                )
+
+                                autostart_switch.value = manager_autostart_enabled()
+                                return
+
+                            notify(
+                                "The manager will start with the desktop."
+                                if event.value
+                                else "The manager will not start with the desktop.",
+                                type="positive",
+                                timeout=3,
+                            )
+
+                        autostart_switch.on_value_change(on_autostart_change)
+
+                    with ui.tab_panel(st_dev):
+                        ui.label("DEVELOPER").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.label("Repositories").classes("of-settings-sub")
+
+                        with ui.column().classes("w-full gap-2"):
+                            ui.label(
+                                "Repository URLs for the OpenFlight install and the "
+                                "manager's own update source. Blank falls back to "
+                                "the published defaults. Updates to an existing "
+                                "OpenFlight checkout still fetch from its Git "
+                                "origin."
+                            ).classes("text-caption opacity-60")
+
+                            beta_switch = ui.switch(
+                                "Get beta updates",
+                                value=update_channel() == "beta",
+                            )
+
+                            ui.label(
+                                "Beta builds reach only rigs with this on, and may be "
+                                "less tested. Turning it off offers the latest stable "
+                                "release again, even if that is older than the beta "
+                                "you are running."
+                            ).classes("text-caption opacity-60")
+
+                            async def on_beta_change(event):
+                                channel = "beta" if event.value else "stable"
+
+                                if settings.get("update_channel") == channel:
+                                    return
+
+                                settings["update_channel"] = channel
+                                save_settings()
+
+                                log(f"Manager update channel set to {channel}.")
+
+                                # Re-check now so the Dashboard banner follows the
+                                # new channel without waiting for the next poll.
+                                update_ui["tag"] = None
+                                await check_update()
+
+                                notify(
+                                    "Beta updates on. New beta builds will be offered "
+                                    "on the Dashboard."
+                                    if event.value
+                                    else "Beta updates off. Only stable releases will "
+                                    "be offered.",
+                                    type="positive",
+                                    timeout=4,
+                                )
+
+                            beta_switch.on_value_change(on_beta_change)
+
+                            logs_switch = ui.switch(
+                                "Show Logs tab",
+                                value=bool(settings.get("show_logs", False)),
+                            )
+
+                            ui.label(
+                                "Adds the Logs tab to the header for troubleshooting. "
+                                "Logging continues either way, in "
+                                "~/.openflight/logs/manager.log."
+                            ).classes("text-caption opacity-60")
+
+                            def on_logs_change(event):
+                                show = bool(event.value)
+
+                                if bool(settings.get("show_logs", False)) == show:
+                                    return
+
+                                settings["show_logs"] = show
+                                save_settings()
+
+                                logs_tab.set_visibility(show)
+
+                                if not show and tabs.value in (logs_tab, "Logs"):
+                                    tabs.set_value(dashboard_tab)
+
+                                log(
+                                    "Logs tab "
+                                    + ("shown." if show else "hidden.")
+                                )
+
+                            logs_switch.on_value_change(on_logs_change)
+
+                            openflight_repo_input = ui.input(
+                                "OpenFlight repository",
+                                value=settings.get("openflight_repo") or "",
+                                placeholder=_OPENFLIGHT_REPO_DEFAULT,
+                            ).classes("w-full")
+
+                            manager_repo_input = ui.input(
+                                "Manager repository",
+                                value=settings.get("manager_repo") or "",
+                                placeholder=_MANAGER_REPO_DEFAULT,
+                            ).classes("w-full")
+
+                            ui.label(
+                                "Changes auto-save like every other setting. Blank "
+                                "fields fall back to the published defaults; a "
+                                "manager repository that is not github.com-based "
+                                "disables the self-update check."
+                            ).classes("text-caption opacity-60")
+
+                        ui.label("Cloud uploads").classes("of-settings-sub")
+
+                        with ui.column().classes("w-full gap-2"):
+                            ui.label(
+                                "The server OpenFlight's cloud uploader sends "
+                                "sessions to, such as a self-hosted openflight-cloud. "
+                                "Blank uses OpenFlight's default. A new server is "
+                                "saved only when you link to it, since a rig's link "
+                                "belongs to one server."
+                            ).classes("text-caption opacity-60")
+
+                            cloud_endpoint_input = ui.input(
+                                "Cloud upload server",
+                                value=cloud_endpoint_override(),
+                                placeholder=cloud_default_endpoint(),
+                            ).classes("w-full")
+
+                            cloud_status_label = ui.label(
+                                cloud_status_text()
+                            ).classes("text-caption font-mono")
+
+                            async def on_link_cloud():
+                                try:
+                                    endpoint = normalize_cloud_endpoint(
+                                        cloud_endpoint_input.value)
+                                except ValueError as error:
+                                    notify(str(error), type="negative")
+                                    return
+
+                                target = endpoint or cloud_default_endpoint()
+                                changing = endpoint != cloud_endpoint_override()
+
+                                if cloud_is_linked():
+                                    if changing:
+                                        question = (
+                                            f"Send uploads to {target}? This rig "
+                                            f"is unlinked from {cloud_endpoint()} "
+                                            "and must be linked to the new server.")
+                                    else:
+                                        question = (
+                                            f"Link this rig to {target} again? "
+                                            "The server will list it as a new "
+                                            "device.")
+
+                                    if not await confirm_action(question, "LINK"):
+                                        return
+
+                                if changing:
+                                    # A typo must not cost the current link.
+                                    _safe_set(cloud_status_label,
+                                              f"Checking {target}...")
+
+                                    healthy = await asyncio.to_thread(
+                                        cloud_server_healthy, target)
+
+                                    if not healthy:
+                                        refresh_cloud_status()
+                                        notify(
+                                            f"{target} did not answer. Check the "
+                                            "address; nothing was changed.",
+                                            type="negative",
+                                            timeout=0,
+                                            close_button="Dismiss",
+                                        )
+                                        return
+
+                                    try:
+                                        set_cloud_endpoint(endpoint)
+                                    except ValueError as error:
+                                        refresh_cloud_status()
+                                        notify(str(error), type="negative")
+                                        return
+
+                                    refresh_cloud_status()
+
+                                await link_cloud(on_finish=refresh_cloud_status)
+
+                            cloud_link_button = ui.button(
+                                "RELINK CLOUD" if cloud_is_linked() else "LINK CLOUD",
+                                icon="link",
+                                on_click=on_link_cloud,
+                            ).tooltip(
+                                "Pair this rig with the upload server"
+                            ).classes("of-md-btn w-full")
+
+                            ui.label("UPLOADS").classes(
+                                "of-section text-subtitle2 font-bold")
+
+                            cloud_raw_switch = ui.switch(
+                                "Upload raw radar data and IWR6843 dumps (testing)",
+                                value=load_cloud_config().get("upload_raw") is True,
+                            ).classes("w-full")
+
+                            async def on_raw_change(event):
+                                wanted = bool(event.value)
+
+                                # refresh_cloud_status() also sets this switch;
+                                # only a real change runs the uploader.
+                                if (load_cloud_config().get("upload_raw") is True) \
+                                        == wanted:
+                                    return
+
+                                ok, lines = await run_cloud_cli(
+                                    "raw", "on" if wanted else "off", timeout=60)
+
+                                if not ok:
+                                    notify("Could not change raw uploads: "
+                                           + (lines[-1] if lines else "see Logs"),
+                                           type="negative")
+
+                                else:
+                                    notify(
+                                        "Raw uploads on. Restart OpenFlight to "
+                                        "start saving IWR6843 dumps."
+                                        if wanted else "Raw uploads off.",
+                                        type="positive",
+                                        timeout=5,
+                                    )
+
+                                refresh_cloud_status()
+
+                            cloud_raw_switch.on_value_change(on_raw_change)
+
+                            cloud_report = ui.label("").classes(
+                                "text-caption font-mono of-cloud-report w-full")
+                            cloud_report.set_visibility(False)
+
+                            def show_cloud_report(lines):
+                                cloud_report.set_text(
+                                    "\n".join(lines) or "(no output)")
+                                cloud_report.set_visibility(True)
+
+                            async def on_cloud_status():
+                                _safe_set(cloud_report, "Checking...")
+                                cloud_report.set_visibility(True)
+
+                                _ok, lines = await run_cloud_cli("status", timeout=60)
+
+                                show_cloud_report(lines)
+                                refresh_cloud_status()
+
+                            async def on_cloud_push():
+                                if not cloud_is_linked():
+                                    notify("Link this rig first.", type="warning")
+                                    return
+
+                                _safe_set(cloud_report, "Uploading...")
+                                cloud_report.set_visibility(True)
+
+                                ok, lines = await run_cloud_cli("push", timeout=900)
+
+                                show_cloud_report(lines)
+                                refresh_cloud_status()
+
+                                if not ok:
+                                    notify("Upload stopped: "
+                                           + (lines[-1] if lines else "see Logs"),
+                                           type="negative",
+                                           timeout=0,
+                                           close_button="Dismiss")
+
+                            with ui.row().classes("w-full"):
+                                ui.button(
+                                    "UPLOAD STATUS",
+                                    icon="fact_check",
+                                    on_click=on_cloud_status,
+                                ).tooltip(
+                                    "Sessions pending, parked or failed"
+                                ).classes("of-md-btn flex-grow")
+
+                                ui.button(
+                                    "UPLOAD NOW",
+                                    icon="cloud_upload",
+                                    on_click=on_cloud_push,
+                                ).tooltip(
+                                    "Send unpushed sessions without waiting for "
+                                    "the timer"
+                                ).classes("of-md-btn flex-grow")
+
+            with ui.row().classes("of-settings-status items-center gap-3"):
+                ui.label("Changes are saved automatically").classes(
+                    "text-caption opacity-60"
+                )
+
+                autosave_label = ui.label("").classes(
+                    "text-caption text-warning"
+                )
 
             autosave = {
                 "values": None,     # last intermediate widget state
@@ -8128,326 +9547,6 @@ def build_ui():
                     log(f"Autosave error: {error}")
 
             ui.timer(AUTOSAVE_TICK, autosave_tick)
-
-            ui.separator()
-
-            ui.label("EXPORT / IMPORT").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            with ui.row().classes("w-full items-start"):
-                ui.button(
-                    "EXPORT SETTINGS",
-                    icon="file_download",
-                    on_click=export_settings_file,
-                ).tooltip(
-                    "Save every setting and flag to a JSON file"
-                ).classes(
-                    "of-md-btn flex-grow"
-                )
-
-                ui.button(
-                    "IMPORT SETTINGS",
-                    icon="file_upload",
-                    on_click=import_settings_file,
-                ).tooltip(
-                    "Load settings from an exported JSON file"
-                ).classes(
-                    "of-md-btn flex-grow"
-                )
-
-            ui.separator()
-
-            ui.label("STARTUP").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            autostart_switch = ui.switch(
-                "Start the Control Center on boot",
-                value=manager_autostart_enabled(),
-            ).classes("w-full")
-
-            ui.label(
-                "Installs a systemd user unit that starts the "
-                "installed manager (~/.openflight/openflight-manager) "
-                "when the rig boots to its desktop. Turning this off "
-                "removes it again."
-            ).classes("text-caption opacity-60")
-
-            async def on_autostart_change(event):
-                ok = await set_manager_autostart(bool(event.value))
-
-                if not ok:
-                    notify(
-                        "Could not change the startup setting. Check logs.",
-                        type="negative",
-                        timeout=0,
-                        close_button="Dismiss",
-                    )
-
-                    autostart_switch.value = manager_autostart_enabled()
-                    return
-
-                notify(
-                    "The manager will start with the desktop."
-                    if event.value
-                    else "The manager will not start with the desktop.",
-                    type="positive",
-                    timeout=3,
-                )
-
-            autostart_switch.on_value_change(on_autostart_change)
-
-            ui.separator()
-
-            with ui.expansion(
-                "DEV - REPOSITORIES", icon="code"
-            ).classes("w-full"):
-                ui.label(
-                    "Repository URLs for the OpenFlight install and the "
-                    "manager's own update source. Blank falls back to "
-                    "the published defaults. Updates to an existing "
-                    "OpenFlight checkout still fetch from its Git "
-                    "origin."
-                ).classes("text-caption opacity-60")
-
-                beta_switch = ui.switch(
-                    "Get beta updates",
-                    value=update_channel() == "beta",
-                )
-
-                ui.label(
-                    "Beta builds reach only rigs with this on, and may be "
-                    "less tested. Turning it off offers the latest stable "
-                    "release again, even if that is older than the beta "
-                    "you are running."
-                ).classes("text-caption opacity-60")
-
-                async def on_beta_change(event):
-                    channel = "beta" if event.value else "stable"
-
-                    if settings.get("update_channel") == channel:
-                        return
-
-                    settings["update_channel"] = channel
-                    save_settings()
-
-                    log(f"Manager update channel set to {channel}.")
-
-                    # Re-check now so the Dashboard banner follows the
-                    # new channel without waiting for the next poll.
-                    update_ui["tag"] = None
-                    await check_update()
-
-                    notify(
-                        "Beta updates on. New beta builds will be offered "
-                        "on the Dashboard."
-                        if event.value
-                        else "Beta updates off. Only stable releases will "
-                        "be offered.",
-                        type="positive",
-                        timeout=4,
-                    )
-
-                beta_switch.on_value_change(on_beta_change)
-
-                openflight_repo_input = ui.input(
-                    "OpenFlight repository",
-                    value=settings.get("openflight_repo") or "",
-                    placeholder=_OPENFLIGHT_REPO_DEFAULT,
-                ).classes("w-full")
-
-                manager_repo_input = ui.input(
-                    "Manager repository",
-                    value=settings.get("manager_repo") or "",
-                    placeholder=_MANAGER_REPO_DEFAULT,
-                ).classes("w-full")
-
-                ui.label(
-                    "Changes auto-save like every other setting. Blank "
-                    "fields fall back to the published defaults; a "
-                    "manager repository that is not github.com-based "
-                    "disables the self-update check."
-                ).classes("text-caption opacity-60")
-
-            with ui.expansion(
-                "DEV - CLOUD UPLOADS", icon="cloud_upload"
-            ).classes("w-full"):
-                ui.label(
-                    "The server OpenFlight's cloud uploader sends "
-                    "sessions to, such as a self-hosted openflight-cloud. "
-                    "Blank uses OpenFlight's default. A new server is "
-                    "saved only when you link to it, since a rig's link "
-                    "belongs to one server."
-                ).classes("text-caption opacity-60")
-
-                cloud_endpoint_input = ui.input(
-                    "Cloud upload server",
-                    value=cloud_endpoint_override(),
-                    placeholder=cloud_default_endpoint(),
-                ).classes("w-full")
-
-                cloud_status_label = ui.label(
-                    cloud_status_text()
-                ).classes("text-caption font-mono")
-
-                async def on_link_cloud():
-                    try:
-                        endpoint = normalize_cloud_endpoint(
-                            cloud_endpoint_input.value)
-                    except ValueError as error:
-                        notify(str(error), type="negative")
-                        return
-
-                    target = endpoint or cloud_default_endpoint()
-                    changing = endpoint != cloud_endpoint_override()
-
-                    if cloud_is_linked():
-                        if changing:
-                            question = (
-                                f"Send uploads to {target}? This rig "
-                                f"is unlinked from {cloud_endpoint()} "
-                                "and must be linked to the new server.")
-                        else:
-                            question = (
-                                f"Link this rig to {target} again? "
-                                "The server will list it as a new "
-                                "device.")
-
-                        if not await confirm_action(question, "LINK"):
-                            return
-
-                    if changing:
-                        # A typo must not cost the current link.
-                        _safe_set(cloud_status_label,
-                                  f"Checking {target}...")
-
-                        healthy = await asyncio.to_thread(
-                            cloud_server_healthy, target)
-
-                        if not healthy:
-                            refresh_cloud_status()
-                            notify(
-                                f"{target} did not answer. Check the "
-                                "address; nothing was changed.",
-                                type="negative",
-                                timeout=0,
-                                close_button="Dismiss",
-                            )
-                            return
-
-                        try:
-                            set_cloud_endpoint(endpoint)
-                        except ValueError as error:
-                            refresh_cloud_status()
-                            notify(str(error), type="negative")
-                            return
-
-                        refresh_cloud_status()
-
-                    await link_cloud(on_finish=refresh_cloud_status)
-
-                cloud_link_button = ui.button(
-                    "RELINK CLOUD" if cloud_is_linked() else "LINK CLOUD",
-                    icon="link",
-                    on_click=on_link_cloud,
-                ).tooltip(
-                    "Pair this rig with the upload server"
-                ).classes("of-md-btn w-full")
-
-                ui.label("UPLOADS").classes(
-                    "of-section text-subtitle2 font-bold")
-
-                cloud_raw_switch = ui.switch(
-                    "Upload raw radar data and IWR6843 dumps (testing)",
-                    value=load_cloud_config().get("upload_raw") is True,
-                ).classes("w-full")
-
-                async def on_raw_change(event):
-                    wanted = bool(event.value)
-
-                    # refresh_cloud_status() also sets this switch;
-                    # only a real change runs the uploader.
-                    if (load_cloud_config().get("upload_raw") is True) \
-                            == wanted:
-                        return
-
-                    ok, lines = await run_cloud_cli(
-                        "raw", "on" if wanted else "off", timeout=60)
-
-                    if not ok:
-                        notify("Could not change raw uploads: "
-                               + (lines[-1] if lines else "see Logs"),
-                               type="negative")
-
-                    else:
-                        notify(
-                            "Raw uploads on. Restart OpenFlight to "
-                            "start saving IWR6843 dumps."
-                            if wanted else "Raw uploads off.",
-                            type="positive",
-                            timeout=5,
-                        )
-
-                    refresh_cloud_status()
-
-                cloud_raw_switch.on_value_change(on_raw_change)
-
-                cloud_report = ui.label("").classes(
-                    "text-caption font-mono of-cloud-report w-full")
-                cloud_report.set_visibility(False)
-
-                def show_cloud_report(lines):
-                    cloud_report.set_text(
-                        "\n".join(lines) or "(no output)")
-                    cloud_report.set_visibility(True)
-
-                async def on_cloud_status():
-                    _safe_set(cloud_report, "Checking...")
-                    cloud_report.set_visibility(True)
-
-                    _ok, lines = await run_cloud_cli("status", timeout=60)
-
-                    show_cloud_report(lines)
-                    refresh_cloud_status()
-
-                async def on_cloud_push():
-                    if not cloud_is_linked():
-                        notify("Link this rig first.", type="warning")
-                        return
-
-                    _safe_set(cloud_report, "Uploading...")
-                    cloud_report.set_visibility(True)
-
-                    ok, lines = await run_cloud_cli("push", timeout=900)
-
-                    show_cloud_report(lines)
-                    refresh_cloud_status()
-
-                    if not ok:
-                        notify("Upload stopped: "
-                               + (lines[-1] if lines else "see Logs"),
-                               type="negative",
-                               timeout=0,
-                               close_button="Dismiss")
-
-                with ui.row().classes("w-full"):
-                    ui.button(
-                        "UPLOAD STATUS",
-                        icon="fact_check",
-                        on_click=on_cloud_status,
-                    ).tooltip(
-                        "Sessions pending, parked or failed"
-                    ).classes("of-md-btn flex-grow")
-
-                    ui.button(
-                        "UPLOAD NOW",
-                        icon="cloud_upload",
-                        on_click=on_cloud_push,
-                    ).tooltip(
-                        "Send unpushed sessions without waiting for "
-                        "the timer"
-                    ).classes("of-md-btn flex-grow")
 
             # Autosave baseline: must run AFTER every Settings
             # control exists (moved here from the advanced flags
@@ -8529,6 +9628,26 @@ THEME_JS = """
     };
 
     window.OFapplyTheme();
+})();
+"""
+
+# Saves the page's scroll position for the tab being left, at the
+# moment a header tab is tapped (see on_tab_change in build_ui).
+TAB_SCROLL_JS = """
+(function () {
+    if (window.OFtabScrollInstalled) {
+        return;
+    }
+
+    window.OFtabScrollInstalled = true;
+    window.OFtabScroll = window.OFtabScroll || {};
+    window.OFcurrentTab = window.OFcurrentTab || 'Dashboard';
+
+    document.addEventListener('click', function (event) {
+        if (event.target.closest('.q-header .q-tab')) {
+            window.OFtabScroll[window.OFcurrentTab] = window.scrollY;
+        }
+    }, true);
 })();
 """
 
@@ -9018,6 +10137,19 @@ KEYBOARD_JS = """
         document.body.classList.remove('of-kb-open');
     }
 
+    // Number (and email) inputs have no caret API: selectionStart is
+    // null and setRangeText throws, which used to swallow every key.
+    // Those fields are edited at the end of their value instead.
+    function hasCaret(el) {
+        try {
+            return el.selectionStart !== null
+                && el.selectionStart !== undefined
+                && typeof el.setRangeText === 'function';
+        } catch (e) {
+            return false;
+        }
+    }
+
     function insert(text) {
         if (!target) {
             return;
@@ -9025,16 +10157,22 @@ KEYBOARD_JS = """
 
         target.focus();
 
+        if (shifted && /^[a-z]$/.test(text)) {
+            text = text.toUpperCase();
+        }
+
+        if (!hasCaret(target)) {
+            target.value = target.value + text;
+            target.dispatchEvent(new Event('input', { bubbles: true }));
+            return;
+        }
+
         var start = target.selectionStart;
         var end = target.selectionEnd;
 
         if (start === null || start === undefined) {
             start = target.value.length;
             end = start;
-        }
-
-        if (shifted && /^[a-z]$/.test(text)) {
-            text = text.toUpperCase();
         }
 
         if (typeof target.setRangeText === 'function') {
@@ -9070,6 +10208,15 @@ KEYBOARD_JS = """
 
             case 'DEL':
                 target.focus();
+
+                if (!hasCaret(target)) {
+                    target.value = String(target.value).slice(0, -1);
+                    target.dispatchEvent(
+                        new Event('input', { bubbles: true })
+                    );
+                    return;
+                }
+
                 start = target.selectionStart;
                 end = target.selectionEnd;
 
@@ -9187,6 +10334,8 @@ async def inject_client_scripts():
     ui.run_javascript(THEME_JS)
     ui.run_javascript(TOUCH_SCROLL_JS)
     ui.run_javascript(KEYBOARD_JS)
+    ui.run_javascript(TAB_SCROLL_JS)
+    ui.run_javascript(sessions_viewer.SESSIONS_JS)
 
     # Always-on identity guard: every page carries the build it was
     # served by and reloads itself the moment a DIFFERENT build
@@ -9247,6 +10396,54 @@ def of_shutdown():
     threading.Thread(target=stop, daemon=True).start()
 
     return {"ok": True}
+
+# ============================================================
+# Session viewer routes (read-only)
+# ============================================================
+
+def _sessions_root():
+    return sessions_viewer.sessions_root(
+        (settings.get("flags") or {}).get("log_dir")
+    )
+
+@app.get("/of-sessions/index")
+def of_sessions_index():
+    """Session logs and camera folders for the Sessions tab."""
+
+    return sessions_viewer.build_index(_sessions_root())
+
+@app.get("/of-sessions/file")
+def of_sessions_file(path: str = ""):
+    """One session log or capture file, never anything else."""
+
+    from fastapi import HTTPException
+    from fastapi.responses import FileResponse
+
+    target = sessions_viewer.resolve_file(_sessions_root(), path)
+
+    if target is None:
+        raise HTTPException(status_code=404)
+
+    return FileResponse(target, headers={"Cache-Control": "no-cache"})
+
+@app.get("/of-sessions/npz")
+def of_sessions_npz(path: str = ""):
+    """An uncompressed copy of a frames.npz for older WebKit."""
+
+    from fastapi import HTTPException
+    from fastapi.responses import Response
+
+    target = sessions_viewer.resolve_file(_sessions_root(), path)
+
+    if target is None or target.suffix.lower() != ".npz":
+        raise HTTPException(status_code=404)
+
+    try:
+        data = sessions_viewer.stored_npz(target)
+    except Exception:
+        raise HTTPException(status_code=422)
+
+    return Response(data, media_type="application/zip")
 
 @app.get("/of-version")
 def of_version():
@@ -9576,6 +10773,10 @@ def main():
 
     # Shed extraction dirs orphaned by earlier self-update swaps.
     cleanup_stale_extracted_bundles()
+
+    # Frozen builds: copy the binary into ~/.openflight and create a
+    # launcher when either is missing.
+    ensure_installed_layout()
 
     exit_code = 0
     gui_window = gui_backend_available()
