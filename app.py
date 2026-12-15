@@ -131,77 +131,24 @@ for directory in (ROOT, CONFIG, LOGS, BACKUPS, PROFILES_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
 # ============================================================
-# Logo (embedded base64 PNG; also decoded for the window icon)
+# Logo (photos/manager-logo.png; bundled next to the frozen build)
 # ============================================================
 
-LOGO_PNG_B64 = (
-    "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"
-    "ASUVORK5CYII="
-)
+def _find_logo():
+    """The logo PNG: bundled with PyInstaller, or in the checkout."""
 
-LOGO_FILE = ROOT / "manager-logo.png"
+    here = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 
-try:
-    if not LOGO_FILE.exists():
-        LOGO_FILE.write_bytes(base64.b64decode(LOGO_PNG_B64))
-except Exception:
-    pass
+    for candidate in (
+        here / "manager-logo.png",
+        Path(__file__).resolve().parent / "photos" / "manager-logo.png",
+    ):
+        if candidate.is_file():
+            return candidate
+
+    return None
+
+LOGO_FILE = _find_logo()
 
 # ============================================================
 # Configuration
@@ -7378,10 +7325,10 @@ def ensure_installed_layout():
     )
 
     try:
-        if not icon.exists():
+        if not icon.exists() and LOGO_FILE is not None:
             icon.parent.mkdir(parents=True, exist_ok=True)
-            icon.write_bytes(base64.b64decode(LOGO_PNG_B64))
-    except (OSError, ValueError) as error:
+            shutil.copyfile(LOGO_FILE, icon)
+    except OSError as error:
         log(f"Install check: could not write the launcher icon: {error}")
 
     for path in targets:
@@ -11025,7 +10972,7 @@ def main():
             title="OpenFlight Control Center",
             native=gui_window,
             fullscreen=gui_window,
-            favicon=str(LOGO_FILE),
+            favicon=str(LOGO_FILE) if LOGO_FILE else None,
             root=build_ui,
             host=host,
             port=port,
