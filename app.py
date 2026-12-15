@@ -12,6 +12,7 @@ Installation:
 """
 
 import asyncio
+import time
 import base64
 import io
 import json
@@ -45,6 +46,7 @@ if sys.platform.startswith("linux") and "DISPLAY" in os.environ:
     os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
 from nicegui import app, background_tasks, core, ui
+from fastapi import Request
 
 import sessions_viewer
 
@@ -10601,6 +10603,52 @@ def of_sessions_file(path: str = ""):
         raise HTTPException(status_code=404)
 
     return FileResponse(target, headers={"Cache-Control": "no-cache"})
+
+@app.post("/of-sessions/delete")
+async def of_sessions_delete(request: Request):
+    """Delete one session log and its camera captures (Sessions tab)."""
+
+    from fastapi import HTTPException
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Bad request")
+
+    log_path = str(body.get("path") or "")
+    captures = [str(item) for item in (body.get("captures") or [])][:500]
+    root = _sessions_root()
+
+    target = (root / log_path) if log_path else None
+
+    # The newest log may still be open for writing while OpenFlight runs.
+    if is_running() and target is not None:
+        try:
+            if time.time() - target.stat().st_mtime < 600:
+                raise HTTPException(
+                    status_code=409,
+                    detail="OpenFlight is running and may still be writing "
+                    "this session. Stop it first.",
+                )
+        except OSError:
+            pass
+
+    try:
+        _deleted, removed, skipped = await asyncio.to_thread(
+            sessions_viewer.delete_session, root, log_path, captures,
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Session not found")
+    except OSError as error:
+        log(f"Session delete failed ({log_path}): {error}")
+        raise HTTPException(status_code=500, detail="Delete failed. Check logs.")
+
+    log(
+        f"Session deleted: {log_path} ({removed} captures"
+        + (f", skipped {len(skipped)}" if skipped else "") + ")"
+    )
+
+    return {"deleted": True, "captures": removed, "skipped": skipped}
 
 @app.get("/of-sessions/npz")
 def of_sessions_npz(path: str = ""):
