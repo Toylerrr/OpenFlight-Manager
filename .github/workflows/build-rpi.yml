@@ -85,6 +85,7 @@ jobs:
             --collect-all nicegui \
             --add-data "$(python -c 'import nicegui, os; print(os.path.dirname(nicegui.__file__) + os.pathsep + "nicegui")')" \
             --add-data "build_version.txt:." \
+            --add-data "photos/manager-logo.png:." \
             app.py
 
       - name: Smoke test

@@ -131,77 +131,24 @@ for directory in (ROOT, CONFIG, LOGS, BACKUPS, PROFILES_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
 # ============================================================
-# Logo (embedded base64 PNG; also decoded for the window icon)
+# Logo (photos/manager-logo.png; bundled next to the frozen build)
 # ============================================================
 
-LOGO_PNG_B64 = (
-    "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"
-    "ASUVORK5CYII="
-)
+def _find_logo():
+    """The logo PNG: bundled with PyInstaller, or in the checkout."""
 
-LOGO_FILE = ROOT / "manager-logo.png"
+    here = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 
-try:
-    if not LOGO_FILE.exists():
-        LOGO_FILE.write_bytes(base64.b64decode(LOGO_PNG_B64))
-except Exception:
-    pass
+    for candidate in (
+        here / "manager-logo.png",
+        Path(__file__).resolve().parent / "photos" / "manager-logo.png",
+    ):
+        if candidate.is_file():
+            return candidate
+
+    return None
+
+LOGO_FILE = _find_logo()
 
 # ============================================================
 # Configuration
@@ -6422,68 +6369,204 @@ async def export_settings_file():
         close_button="Dismiss",
     )
 
+def _import_candidate_dirs():
+    """(label, folder, depth) places a settings file is likely to be."""
+
+    home = Path.home()
+
+    places = [
+        ("Backups", BACKUPS, 1),
+        ("Profiles", PROFILES_DIR, 1),
+        ("Downloads", home / "Downloads", 1),
+        ("Desktop", home / "Desktop", 1),
+        ("Documents", home / "Documents", 1),
+        ("Home", home, 1),
+    ]
+
+    # USB drives: Raspberry Pi OS mounts them under /media/<user>/.
+    for media_root in (Path("/media") / home.name, Path("/media"), Path("/mnt")):
+        try:
+            for mount in sorted(media_root.iterdir()):
+                if mount.is_dir() and not mount.name.startswith("."):
+                    places.append((f"USB · {mount.name}", mount, 2))
+
+        except OSError:
+            continue
+
+    return places
+
+def list_importable_settings_files(limit=60):
+    """JSON files a settings import can use, newest first.
+
+    Returns [(path, place label, modified datetime)].
+    """
+
+    found = {}
+
+    for label, folder, depth in _import_candidate_dirs():
+        patterns = ["*.json"] + (["*/*.json"] if depth > 1 else [])
+
+        for pattern in patterns:
+            try:
+                for path in folder.glob(pattern):
+                    if path.name == SETTINGS_FILE.name:
+                        continue
+
+                    try:
+                        if not path.is_file() or path.stat().st_size > 512_000:
+                            continue
+
+                        resolved = path.resolve()
+
+                        if resolved in found:
+                            continue
+
+                        found[resolved] = (
+                            path,
+                            label,
+                            datetime.fromtimestamp(path.stat().st_mtime),
+                        )
+
+                    except OSError:
+                        continue
+
+            except OSError:
+                continue
+
+    return sorted(
+        found.values(), key=lambda item: item[2], reverse=True,
+    )[:limit]
+
 async def import_settings_file():
-    """Import settings and flags from an exported JSON file."""
+    """Import settings and flags from an exported JSON file.
 
-    chosen = []
+    The kiosk has no native file dialog, so a touch list shows the
+    JSON files in the backups folder, the usual home folders and
+    any USB drive; UPLOAD takes a file from the browser instead
+    (useful when the Control Center is opened from a laptop).
+    """
 
-    try:
-        import webview
+    picker = ui.dialog()
 
-        window = app.native.main_window
+    with picker, ui.card().classes("of-import-card"):
+        ui.label("Import settings").classes(
+            "of-section text-subtitle1 font-bold"
+        )
 
-        if window is not None:
-            selected = await window.create_file_dialog(
-                webview.FileDialog.OPEN,
-                directory=str(Path.home()),
-                allow_multiple=False,
-                file_types=SETTINGS_FILE_TYPES,
+        ui.label(
+            "Pick an export or backup. Files are listed from "
+            "~/.openflight/backups, Downloads, Desktop, Documents, "
+            "your home folder and USB drives."
+        ).classes("text-caption opacity-60")
+
+        list_box = ui.scroll_area().classes("of-import-list")
+        list_box.props('content-style="width: 100%"')
+
+        def fill_list():
+            list_box.clear()
+
+            files = list_importable_settings_files()
+
+            with list_box:
+                if not files:
+                    ui.label(
+                        "No JSON files found. Plug in a USB drive or use "
+                        "EXPORT SETTINGS first."
+                    ).classes("text-caption opacity-60")
+
+                for path, label, modified in files:
+                    with ui.element("div").classes(
+                        "of-import-row"
+                    ).on(
+                        "click",
+                        lambda _e, path=path: picker.submit(("path", path)),
+                    ):
+                        ui.icon("description").classes("of-import-icon")
+
+                        with ui.column().classes("gap-0 of-import-text"):
+                            ui.label(path.name).classes("of-import-name")
+                            ui.label(
+                                f"{label} · "
+                                f"{modified.strftime('%b %d, %Y %H:%M')}"
+                            ).classes("of-import-meta")
+
+        fill_list()
+
+        async def on_upload(event):
+            try:
+                content = await event.file.read()
+
+            except Exception as read_error:
+                log(f"Upload read failed: {read_error}")
+                content = b""
+
+            name = getattr(event.file, "name", "") or "upload.json"
+
+            picker.submit(("upload", name, content))
+
+        with ui.row().classes("w-full no-wrap items-center"):
+            ui.button(
+                "RESCAN",
+                icon="refresh",
+                on_click=fill_list,
+            ).props("outline").classes("of-md-btn")
+
+            uploader = ui.upload(
+                auto_upload=True,
+                max_files=1,
+                on_upload=on_upload,
+            ).props('accept=".json,application/json"').classes("hidden")
+
+            ui.button(
+                "UPLOAD FROM THIS DEVICE",
+                icon="upload_file",
+                on_click=lambda: uploader.run_method("pickFiles"),
+            ).props("outline").classes("of-md-btn flex-grow")
+
+            ui.button(
+                icon="close",
+                on_click=lambda: picker.submit(None),
+            ).props("flat round").tooltip("Cancel")
+
+    choice = await picker
+
+    if not choice:
+        return
+
+    if choice[0] == "path":
+        source = choice[1]
+        source_name = source.name
+
+        try:
+            data = json.loads(source.read_text(encoding="utf-8"))
+
+        except (OSError, json.JSONDecodeError) as io_error:
+            log(f"Import failed reading {source}: {io_error}")
+
+            notify(f"Could not read {source.name}.", type="negative")
+            return
+
+    else:
+        _kind, source_name, content = choice
+        source = source_name
+
+        try:
+            data = json.loads(
+                content.decode("utf-8") if isinstance(content, bytes)
+                else str(content)
             )
 
-            chosen = [Path(item) for item in (selected or [])]
+        except (UnicodeDecodeError, json.JSONDecodeError) as parse_error:
+            log(f"Import failed parsing upload {source_name}: {parse_error}")
 
-    except Exception:
-        chosen = []
-
-    if not chosen:
-        exports = sorted(
-            list(BACKUPS.glob("settings-export-*.json"))
-            + list(BACKUPS.glob("settings-backup-*.json")),
-            key=lambda path: path.name,
-        )
-
-        if exports:
-            chosen = [exports[-1]]
-
-            log(f"No file picked; using newest export {chosen[0]}")
-
-    if not chosen:
-        notify(
-            "No file selected. Use EXPORT first (files land in "
-            f"{BACKUPS}) or pick a file in the dialog.",
-            type="warning",
-        )
-        return
-
-    source = chosen[0]
-
-    try:
-        data = json.loads(source.read_text(encoding="utf-8"))
-
-    except (OSError, json.JSONDecodeError) as io_error:
-        log(f"Import failed reading {source}: {io_error}")
-
-        notify(
-            f"Could not read {source.name}.",
-            type="negative",
-        )
-        return
+            notify(f"Could not read {source_name}.", type="negative")
+            return
 
     cleaned = _sanitize_imported_settings(data)
 
     if cleaned is None:
         notify(
-            "That file is not a settings export.",
+            f"{source_name} is not a settings export.",
             type="negative",
         )
         return
@@ -6493,6 +6576,47 @@ async def import_settings_file():
     cleaned["update_channel"] = settings.get("update_channel", "stable")
     cleaned["show_logs"] = bool(settings.get("show_logs", False))
     cleaned["active_profile"] = str(settings.get("active_profile") or "")
+
+    changes = settings_diff_lines(cleaned)
+
+    if not changes:
+        notify(
+            f"{source_name} matches the current configuration.",
+            type="info",
+            timeout=4,
+        )
+        return
+
+    confirm = ui.dialog().props("persistent")
+
+    with confirm, ui.card().classes("of-qr-card"):
+        ui.label(
+            f"Importing {source_name} changes {len(changes)} setting"
+            + ("" if len(changes) == 1 else "s") + ":"
+        ).classes("of-section text-caption")
+
+        with ui.scroll_area().classes("of-diff-scroll"):
+            for line in changes:
+                ui.label(line).classes(
+                    "text-caption font-mono of-diff-line"
+                )
+
+        with ui.row().classes("w-full"):
+            ui.button(
+                "DISCARD",
+                icon="block",
+                on_click=lambda: confirm.submit(False),
+            ).classes("of-md-btn flex-grow").props("color=negative")
+
+            ui.button(
+                "IMPORT",
+                icon="file_upload",
+                on_click=lambda: confirm.submit(True),
+            ).classes("of-md-btn flex-grow").props("color=positive")
+
+    if await confirm is not True:
+        notify("Import discarded.", type="info", timeout=3)
+        return
 
     settings.clear()
     settings.update(cleaned)
@@ -6506,7 +6630,7 @@ async def import_settings_file():
     log(f"Settings imported: {source}")
 
     notify(
-        f"Imported {source.name}",
+        f"Imported {source_name}",
         type="positive",
         timeout=4,
     )
@@ -7201,10 +7325,10 @@ def ensure_installed_layout():
     )
 
     try:
-        if not icon.exists():
+        if not icon.exists() and LOGO_FILE is not None:
             icon.parent.mkdir(parents=True, exist_ok=True)
-            icon.write_bytes(base64.b64decode(LOGO_PNG_B64))
-    except (OSError, ValueError) as error:
+            shutil.copyfile(LOGO_FILE, icon)
+    except OSError as error:
         log(f"Install check: could not write the launcher icon: {error}")
 
     for path in targets:
@@ -8077,6 +8201,58 @@ def build_ui():
         line-height: 1.6;
         color: var(--of-text-muted);
         padding: 0 12px 10px;
+    }
+
+    .of-import-card {
+        width: min(640px, 96vw);
+        background: var(--of-surface);
+        color: var(--of-text);
+        gap: 8px;
+    }
+
+    .of-import-list {
+        width: 100%;
+        height: min(300px, 52vh);
+        border: 1px solid var(--of-border-soft);
+        border-radius: var(--of-radius);
+    }
+
+    .of-import-row {
+        display: flex;
+        width: 100%;
+        align-items: center;
+        gap: 10px;
+        min-height: 48px;
+        padding: 4px 10px;
+        border-bottom: 1px solid var(--of-border-soft);
+        cursor: pointer;
+    }
+
+    .of-import-row:hover,
+    .of-import-row:active {
+        background: rgba(212, 175, 55, 0.14);
+    }
+
+    .of-import-icon {
+        color: var(--of-accent);
+        font-size: 22px;
+    }
+
+    .of-import-text {
+        min-width: 0;
+    }
+
+    .of-import-name {
+        font-size: 14px;
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .of-import-meta {
+        font-size: 11.5px;
+        color: var(--of-text-muted);
     }
 
     .of-loc-card {
@@ -10796,7 +10972,7 @@ def main():
             title="OpenFlight Control Center",
             native=gui_window,
             fullscreen=gui_window,
-            favicon=str(LOGO_FILE),
+            favicon=str(LOGO_FILE) if LOGO_FILE else None,
             root=build_ui,
             host=host,
             port=port,
