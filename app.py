@@ -6422,68 +6422,204 @@ async def export_settings_file():
         close_button="Dismiss",
     )
 
+def _import_candidate_dirs():
+    """(label, folder, depth) places a settings file is likely to be."""
+
+    home = Path.home()
+
+    places = [
+        ("Backups", BACKUPS, 1),
+        ("Profiles", PROFILES_DIR, 1),
+        ("Downloads", home / "Downloads", 1),
+        ("Desktop", home / "Desktop", 1),
+        ("Documents", home / "Documents", 1),
+        ("Home", home, 1),
+    ]
+
+    # USB drives: Raspberry Pi OS mounts them under /media/<user>/.
+    for media_root in (Path("/media") / home.name, Path("/media"), Path("/mnt")):
+        try:
+            for mount in sorted(media_root.iterdir()):
+                if mount.is_dir() and not mount.name.startswith("."):
+                    places.append((f"USB · {mount.name}", mount, 2))
+
+        except OSError:
+            continue
+
+    return places
+
+def list_importable_settings_files(limit=60):
+    """JSON files a settings import can use, newest first.
+
+    Returns [(path, place label, modified datetime)].
+    """
+
+    found = {}
+
+    for label, folder, depth in _import_candidate_dirs():
+        patterns = ["*.json"] + (["*/*.json"] if depth > 1 else [])
+
+        for pattern in patterns:
+            try:
+                for path in folder.glob(pattern):
+                    if path.name == SETTINGS_FILE.name:
+                        continue
+
+                    try:
+                        if not path.is_file() or path.stat().st_size > 512_000:
+                            continue
+
+                        resolved = path.resolve()
+
+                        if resolved in found:
+                            continue
+
+                        found[resolved] = (
+                            path,
+                            label,
+                            datetime.fromtimestamp(path.stat().st_mtime),
+                        )
+
+                    except OSError:
+                        continue
+
+            except OSError:
+                continue
+
+    return sorted(
+        found.values(), key=lambda item: item[2], reverse=True,
+    )[:limit]
+
 async def import_settings_file():
-    """Import settings and flags from an exported JSON file."""
+    """Import settings and flags from an exported JSON file.
 
-    chosen = []
+    The kiosk has no native file dialog, so a touch list shows the
+    JSON files in the backups folder, the usual home folders and
+    any USB drive; UPLOAD takes a file from the browser instead
+    (useful when the Control Center is opened from a laptop).
+    """
 
-    try:
-        import webview
+    picker = ui.dialog()
 
-        window = app.native.main_window
+    with picker, ui.card().classes("of-import-card"):
+        ui.label("Import settings").classes(
+            "of-section text-subtitle1 font-bold"
+        )
 
-        if window is not None:
-            selected = await window.create_file_dialog(
-                webview.FileDialog.OPEN,
-                directory=str(Path.home()),
-                allow_multiple=False,
-                file_types=SETTINGS_FILE_TYPES,
+        ui.label(
+            "Pick an export or backup. Files are listed from "
+            "~/.openflight/backups, Downloads, Desktop, Documents, "
+            "your home folder and USB drives."
+        ).classes("text-caption opacity-60")
+
+        list_box = ui.scroll_area().classes("of-import-list")
+        list_box.props('content-style="width: 100%"')
+
+        def fill_list():
+            list_box.clear()
+
+            files = list_importable_settings_files()
+
+            with list_box:
+                if not files:
+                    ui.label(
+                        "No JSON files found. Plug in a USB drive or use "
+                        "EXPORT SETTINGS first."
+                    ).classes("text-caption opacity-60")
+
+                for path, label, modified in files:
+                    with ui.element("div").classes(
+                        "of-import-row"
+                    ).on(
+                        "click",
+                        lambda _e, path=path: picker.submit(("path", path)),
+                    ):
+                        ui.icon("description").classes("of-import-icon")
+
+                        with ui.column().classes("gap-0 of-import-text"):
+                            ui.label(path.name).classes("of-import-name")
+                            ui.label(
+                                f"{label} · "
+                                f"{modified.strftime('%b %d, %Y %H:%M')}"
+                            ).classes("of-import-meta")
+
+        fill_list()
+
+        async def on_upload(event):
+            try:
+                content = await event.file.read()
+
+            except Exception as read_error:
+                log(f"Upload read failed: {read_error}")
+                content = b""
+
+            name = getattr(event.file, "name", "") or "upload.json"
+
+            picker.submit(("upload", name, content))
+
+        with ui.row().classes("w-full no-wrap items-center"):
+            ui.button(
+                "RESCAN",
+                icon="refresh",
+                on_click=fill_list,
+            ).props("outline").classes("of-md-btn")
+
+            uploader = ui.upload(
+                auto_upload=True,
+                max_files=1,
+                on_upload=on_upload,
+            ).props('accept=".json,application/json"').classes("hidden")
+
+            ui.button(
+                "UPLOAD FROM THIS DEVICE",
+                icon="upload_file",
+                on_click=lambda: uploader.run_method("pickFiles"),
+            ).props("outline").classes("of-md-btn flex-grow")
+
+            ui.button(
+                icon="close",
+                on_click=lambda: picker.submit(None),
+            ).props("flat round").tooltip("Cancel")
+
+    choice = await picker
+
+    if not choice:
+        return
+
+    if choice[0] == "path":
+        source = choice[1]
+        source_name = source.name
+
+        try:
+            data = json.loads(source.read_text(encoding="utf-8"))
+
+        except (OSError, json.JSONDecodeError) as io_error:
+            log(f"Import failed reading {source}: {io_error}")
+
+            notify(f"Could not read {source.name}.", type="negative")
+            return
+
+    else:
+        _kind, source_name, content = choice
+        source = source_name
+
+        try:
+            data = json.loads(
+                content.decode("utf-8") if isinstance(content, bytes)
+                else str(content)
             )
 
-            chosen = [Path(item) for item in (selected or [])]
+        except (UnicodeDecodeError, json.JSONDecodeError) as parse_error:
+            log(f"Import failed parsing upload {source_name}: {parse_error}")
 
-    except Exception:
-        chosen = []
-
-    if not chosen:
-        exports = sorted(
-            list(BACKUPS.glob("settings-export-*.json"))
-            + list(BACKUPS.glob("settings-backup-*.json")),
-            key=lambda path: path.name,
-        )
-
-        if exports:
-            chosen = [exports[-1]]
-
-            log(f"No file picked; using newest export {chosen[0]}")
-
-    if not chosen:
-        notify(
-            "No file selected. Use EXPORT first (files land in "
-            f"{BACKUPS}) or pick a file in the dialog.",
-            type="warning",
-        )
-        return
-
-    source = chosen[0]
-
-    try:
-        data = json.loads(source.read_text(encoding="utf-8"))
-
-    except (OSError, json.JSONDecodeError) as io_error:
-        log(f"Import failed reading {source}: {io_error}")
-
-        notify(
-            f"Could not read {source.name}.",
-            type="negative",
-        )
-        return
+            notify(f"Could not read {source_name}.", type="negative")
+            return
 
     cleaned = _sanitize_imported_settings(data)
 
     if cleaned is None:
         notify(
-            "That file is not a settings export.",
+            f"{source_name} is not a settings export.",
             type="negative",
         )
         return
@@ -6493,6 +6629,47 @@ async def import_settings_file():
     cleaned["update_channel"] = settings.get("update_channel", "stable")
     cleaned["show_logs"] = bool(settings.get("show_logs", False))
     cleaned["active_profile"] = str(settings.get("active_profile") or "")
+
+    changes = settings_diff_lines(cleaned)
+
+    if not changes:
+        notify(
+            f"{source_name} matches the current configuration.",
+            type="info",
+            timeout=4,
+        )
+        return
+
+    confirm = ui.dialog().props("persistent")
+
+    with confirm, ui.card().classes("of-qr-card"):
+        ui.label(
+            f"Importing {source_name} changes {len(changes)} setting"
+            + ("" if len(changes) == 1 else "s") + ":"
+        ).classes("of-section text-caption")
+
+        with ui.scroll_area().classes("of-diff-scroll"):
+            for line in changes:
+                ui.label(line).classes(
+                    "text-caption font-mono of-diff-line"
+                )
+
+        with ui.row().classes("w-full"):
+            ui.button(
+                "DISCARD",
+                icon="block",
+                on_click=lambda: confirm.submit(False),
+            ).classes("of-md-btn flex-grow").props("color=negative")
+
+            ui.button(
+                "IMPORT",
+                icon="file_upload",
+                on_click=lambda: confirm.submit(True),
+            ).classes("of-md-btn flex-grow").props("color=positive")
+
+    if await confirm is not True:
+        notify("Import discarded.", type="info", timeout=3)
+        return
 
     settings.clear()
     settings.update(cleaned)
@@ -6506,7 +6683,7 @@ async def import_settings_file():
     log(f"Settings imported: {source}")
 
     notify(
-        f"Imported {source.name}",
+        f"Imported {source_name}",
         type="positive",
         timeout=4,
     )
@@ -8077,6 +8254,58 @@ def build_ui():
         line-height: 1.6;
         color: var(--of-text-muted);
         padding: 0 12px 10px;
+    }
+
+    .of-import-card {
+        width: min(640px, 96vw);
+        background: var(--of-surface);
+        color: var(--of-text);
+        gap: 8px;
+    }
+
+    .of-import-list {
+        width: 100%;
+        height: min(300px, 52vh);
+        border: 1px solid var(--of-border-soft);
+        border-radius: var(--of-radius);
+    }
+
+    .of-import-row {
+        display: flex;
+        width: 100%;
+        align-items: center;
+        gap: 10px;
+        min-height: 48px;
+        padding: 4px 10px;
+        border-bottom: 1px solid var(--of-border-soft);
+        cursor: pointer;
+    }
+
+    .of-import-row:hover,
+    .of-import-row:active {
+        background: rgba(212, 175, 55, 0.14);
+    }
+
+    .of-import-icon {
+        color: var(--of-accent);
+        font-size: 22px;
+    }
+
+    .of-import-text {
+        min-width: 0;
+    }
+
+    .of-import-name {
+        font-size: 14px;
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .of-import-meta {
+        font-size: 11.5px;
+        color: var(--of-text-muted);
     }
 
     .of-loc-card {
