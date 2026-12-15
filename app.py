@@ -3270,6 +3270,293 @@ def update_config_summary():
             pass
 
 # ============================================================
+# Camera driver install (elevated)
+# ============================================================
+#
+# OpenFlight's install_ov9281_high_speed_driver.sh runs as the normal
+# user and calls `sudo` for each privileged step. It must not run as
+# root (it builds under $HOME and adds $USER to the video group), so
+# the manager asks for the user's password once, checks it, and hands
+# it to those sudo calls through SUDO_ASKPASS. The password lives in a
+# 0600 file inside a private temp folder for the length of the install
+# only, and is never logged or saved.
+
+def camera_driver_script():
+    return SOURCE / "scripts" / "setup" / "install_ov9281_high_speed_driver.sh"
+
+def _sudo_path():
+    return shutil.which("sudo") or "/usr/bin/sudo"
+
+def _sudo_passwordless():
+    try:
+        result = subprocess.run(
+            [_sudo_path(), "-n", "true"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        return result.returncode == 0
+
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+def _sudo_password_valid(password):
+    try:
+        result = subprocess.run(
+            [_sudo_path(), "-S", "-k", "-p", "", "true"],
+            input=password + "\n",
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+        )
+        return result.returncode == 0
+
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+def _make_askpass_env(password):
+    """(env, temp dir) that answer every `sudo` with the password."""
+
+    import tempfile
+
+    folder = Path(tempfile.mkdtemp(prefix="of-sudo-"))
+    os.chmod(folder, 0o700)
+
+    secret = folder / "secret"
+    descriptor = os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(password + "\n")
+
+    askpass = folder / "askpass"
+    askpass.write_text(f"#!/bin/sh\nexec cat {shlex.quote(str(secret))}\n")
+    os.chmod(askpass, 0o700)
+
+    # The script calls plain `sudo`; this shim adds -A so sudo asks
+    # the helper instead of a terminal that does not exist here.
+    shim = folder / "sudo"
+    shim.write_text(f"#!/bin/sh\nexec {shlex.quote(_sudo_path())} -A \"$@\"\n")
+    os.chmod(shim, 0o700)
+
+    env = child_environment()
+    env["SUDO_ASKPASS"] = str(askpass)
+    env["PATH"] = f"{folder}{os.pathsep}{env.get('PATH', os.defpath)}"
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+
+    return env, folder
+
+async def _ask_sudo_password():
+    """Ask for the password until sudo accepts it; None if cancelled."""
+
+    error = {"text": ""}
+
+    while True:
+        dialog = ui.dialog().props("persistent position=top")
+
+        with dialog, ui.card().classes("of-loc-card"):
+            ui.label("Administrator password").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.label(
+                "Installing the camera driver needs sudo. Your password is "
+                "used only for this install and is never saved."
+            ).classes("text-caption opacity-60")
+
+            with ui.row().classes("w-full no-wrap items-center"):
+                field = ui.input(
+                    "Password for " + (os.environ.get("USER") or "this user"),
+                    password=True,
+                    password_toggle_button=True,
+                ).classes("flex-grow")
+
+                ui.button(
+                    "INSTALL",
+                    icon="lock_open",
+                    on_click=lambda: dialog.submit(field.value or ""),
+                ).classes("of-md-btn")
+
+                ui.button(
+                    icon="close",
+                    on_click=lambda: dialog.submit(None),
+                ).props("flat round").tooltip("Cancel")
+
+            field.on("keydown.enter", lambda _e: dialog.submit(field.value or ""))
+
+            if error["text"]:
+                ui.label(error["text"]).classes("text-caption text-negative")
+
+        password = await dialog
+
+        if password is None:
+            return None
+
+        if password and await asyncio.to_thread(_sudo_password_valid, password):
+            return password
+
+        error["text"] = "That password was not accepted. Try again."
+
+async def install_camera_driver():
+    """Build and install the high-speed OV9281 driver with sudo."""
+
+    if os.name == "nt" or not sys.platform.startswith("linux"):
+        notify("The camera driver installs on the Raspberry Pi only.",
+               type="warning")
+        return
+
+    if not is_installed():
+        notify("Install OpenFlight first.", type="negative")
+        return
+
+    script = camera_driver_script()
+
+    if not script.exists():
+        notify(
+            "Driver installer not found. Update OpenFlight first.",
+            type="negative",
+        )
+        return
+
+    if not shutil.which("sudo"):
+        notify("sudo is not available on this system.", type="negative")
+        return
+
+    password = None
+
+    if not await asyncio.to_thread(_sudo_passwordless):
+        password = await _ask_sudo_password()
+
+        if password is None:
+            return
+
+    env, secret_dir = (
+        _make_askpass_env(password) if password is not None
+        else (child_environment(), None)
+    )
+    password = None
+
+    progress = ui.dialog().props("persistent")
+
+    with progress, ui.card().classes("of-loc-card"):
+        with ui.row().classes("w-full items-center no-wrap"):
+            ui.spinner("dots", size="lg")
+
+            ui.label("Installing the camera driver").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+        progress_line = ui.label("Starting...").classes(
+            "text-caption of-footer"
+        ).style("white-space: pre-wrap; width: 100%;")
+
+        ui.label(
+            "Downloads the kernel source and builds the driver. This "
+            "can take 5-15 minutes. Leave the rig on."
+        ).classes("text-caption opacity-60")
+
+    progress.open()
+
+    log(f"Installing camera driver: {script}")
+
+    last = {"line": ""}
+
+    def run_script():
+        proc = subprocess.Popen(
+            [bash_executable(), str(script)],
+            cwd=SOURCE,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            bufsize=1,
+        )
+
+        for line in proc.stdout:
+            line = line.rstrip()
+
+            if line:
+                log(line)
+                last["line"] = line
+
+        return proc.wait()
+
+    shown = {"line": None}
+
+    def show_progress():
+        if last["line"] != shown["line"]:
+            shown["line"] = last["line"]
+            _safe_set(progress_line, last["line"][:200])
+
+    ticker = ui.timer(0.5, show_progress)
+
+    try:
+        code = await asyncio.to_thread(run_script)
+
+    except Exception as error:
+        log(f"Camera driver install error: {error}")
+        code = -1
+
+    finally:
+        if secret_dir is not None:
+            shutil.rmtree(secret_dir, ignore_errors=True)
+
+        ticker.active = False
+        progress.close()
+
+    if code != 0:
+        log(f"Camera driver install failed: exit code {code}")
+
+        notify(
+            "Camera driver install failed: "
+            + (last["line"][:120] or f"exit code {code}")
+            + ". Check logs.",
+            type="negative",
+            timeout=0,
+            close_button="Dismiss",
+        )
+        return
+
+    log("Camera driver installed. A reboot is needed.")
+
+    done = ui.dialog()
+
+    with done, ui.card().classes("of-loc-card"):
+        ui.label("Camera driver installed").classes(
+            "of-section text-subtitle1 font-bold"
+        )
+
+        ui.label(
+            "Reboot the Pi to load the new driver, then run "
+            "CHECK CAMERA DRIVER."
+        ).classes("text-caption opacity-60")
+
+        with ui.row().classes("w-full no-wrap"):
+            ui.button(
+                "LATER",
+                on_click=lambda: done.submit(False),
+            ).props("flat").classes("of-md-btn flex-grow")
+
+            ui.button(
+                "REBOOT NOW",
+                icon="restart_alt",
+                on_click=lambda: done.submit(True),
+            ).classes("of-md-btn flex-grow")
+
+    if await done is True:
+        log("Rebooting after the camera driver install.")
+
+        ok, _ = await run_command(["systemctl", "reboot"], timeout=30)
+
+        if not ok:
+            notify(
+                "Could not reboot from here. Reboot the Pi manually.",
+                type="warning",
+            )
+
+# ============================================================
 # Git branch discovery
 # ============================================================
 
@@ -8858,7 +9145,7 @@ def build_ui():
 
             ui.label(
                 "1) INSTALL the repo and 2) RUN SETUP (DEPS) above, "
-                "then finish with the two steps below."
+                "then finish with the three steps below."
             ).classes("text-caption opacity-60")
 
             ui.button(
@@ -8876,7 +9163,19 @@ def build_ui():
             ).classes("text-caption opacity-60")
 
             ui.button(
-                "4. CHECK CAMERA DRIVER",
+                "4. INSTALL CAMERA DRIVER",
+                icon="memory",
+                on_click=install_camera_driver,
+            ).classes("of-md-btn w-full")
+
+            ui.label(
+                "Builds and installs OpenFlight's high-speed OV9281 "
+                "driver for the running kernel. Asks for your password "
+                "(sudo) and needs a reboot afterwards."
+            ).classes("text-caption opacity-60")
+
+            ui.button(
+                "5. CHECK CAMERA DRIVER",
                 icon="camera",
                 on_click=run_camera_check,
             ).classes("of-md-btn w-full")
@@ -9203,6 +9502,14 @@ def build_ui():
                             "RESET CAMERA EXPOSURE",
                             icon="refresh",
                             on_click=reset_camera_exposure,
+                        ).classes(
+                            "of-md-btn w-full"
+                        )
+
+                        ui.button(
+                            "INSTALL CAMERA DRIVER",
+                            icon="memory",
+                            on_click=install_camera_driver,
                         ).classes(
                             "of-md-btn w-full"
                         )
