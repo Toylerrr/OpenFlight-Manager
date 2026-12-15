@@ -3284,6 +3284,36 @@ def update_config_summary():
 def camera_driver_script():
     return SOURCE / "scripts" / "setup" / "install_ov9281_high_speed_driver.sh"
 
+def camera_driver_installed():
+    """True when the high-speed driver is installed for this kernel.
+
+    The installer keeps the stock module beside the installed one as
+    <module>.openflight-stock-<kernel>; that backup is its marker.
+    """
+
+    modinfo = shutil.which("modinfo") or "/sbin/modinfo"
+
+    try:
+        release = os.uname().release
+        result = subprocess.run(
+            [modinfo, "-n", "ov9282"],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        )
+
+    except (OSError, AttributeError, subprocess.TimeoutExpired):
+        return False
+
+    module = (result.stdout or "").strip()
+
+    if result.returncode != 0 or not module:
+        return False
+
+    return Path(f"{module}.openflight-stock-{release}").exists()
+
 def _sudo_path():
     return shutil.which("sudo") or "/usr/bin/sudo"
 
@@ -3422,6 +3452,36 @@ async def install_camera_driver():
     if not shutil.which("sudo"):
         notify("sudo is not available on this system.", type="negative")
         return
+
+    if await asyncio.to_thread(camera_driver_installed):
+        again = ui.dialog()
+
+        with again, ui.card().classes("of-loc-card"):
+            ui.label("Camera driver already installed").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.label(
+                "The high-speed driver is already installed for the "
+                f"running kernel ({os.uname().release}). Reinstalling "
+                "rebuilds it from the current OpenFlight checkout and "
+                "takes 5-15 minutes."
+            ).classes("text-caption opacity-60")
+
+            with ui.row().classes("w-full no-wrap"):
+                ui.button(
+                    "CANCEL",
+                    on_click=lambda: again.submit(False),
+                ).props("flat").classes("of-md-btn flex-grow")
+
+                ui.button(
+                    "REINSTALL",
+                    icon="refresh",
+                    on_click=lambda: again.submit(True),
+                ).classes("of-md-btn flex-grow")
+
+        if await again is not True:
+            return
 
     password = None
 
