@@ -3769,7 +3769,7 @@ async def setup_geekworm_battery():
             "Battery setup done",
             "Reboot the Pi to apply the boot and EEPROM settings. The "
             "Manager checks the setup automatically after the reboot "
-            "(or tap VERIFY BATTERY SETUP).",
+            "(or tap VERIFY next to the battery setup on the Install tab).",
         )
         return
 
@@ -9386,7 +9386,7 @@ def build_ui():
 
             ui.label(
                 "1) INSTALL the repo and 2) RUN SETUP (DEPS) above, "
-                "then finish with the three steps below."
+                "then finish with the steps below."
             ).classes("text-caption opacity-60")
 
             ui.button(
@@ -9424,6 +9424,26 @@ def build_ui():
             ui.label(
                 "Confirms the high-speed camera driver and sensor are "
                 "ready for capture."
+            ).classes("text-caption opacity-60")
+
+            with ui.row().classes("w-full no-wrap"):
+                ui.button(
+                    "6. SET UP GEEKWORM BATTERY",
+                    icon="battery_charging_full",
+                    on_click=setup_geekworm_battery,
+                ).classes("of-md-btn flex-grow")
+
+                ui.button(
+                    "VERIFY",
+                    icon="fact_check",
+                    on_click=verify_geekworm_battery,
+                ).props("outline").classes("of-md-btn")
+
+            ui.label(
+                "Only for a Geekworm X1202/X1206 UPS. Configures I2C, the "
+                "battery overlay and the Pi 5 power settings (asks for "
+                "your password if sudo needs one), then checks the setup "
+                "automatically after the reboot."
             ).classes("text-caption opacity-60")
 
             install_version_widgets.update(
@@ -9720,25 +9740,6 @@ def build_ui():
                             "white-space: pre-wrap; width: 100%;"
                         )
 
-                        with ui.row().classes("w-full no-wrap"):
-                            ui.button(
-                                "SET UP GEEKWORM BATTERY",
-                                icon="battery_charging_full",
-                                on_click=setup_geekworm_battery,
-                            ).classes("of-md-btn flex-grow")
-
-                            ui.button(
-                                "VERIFY",
-                                icon="fact_check",
-                                on_click=verify_geekworm_battery,
-                            ).props("outline").classes("of-md-btn")
-
-                        ui.label(
-                            "Runs OpenFlight's Geekworm X1202/X1206 setup "
-                            "(asks for your password if sudo needs one), "
-                            "then checks it after the reboot."
-                        ).classes("text-caption opacity-60")
-
                         ui.separator()
 
                         ui.label("Camera").classes(
@@ -9763,14 +9764,6 @@ def build_ui():
                             "RESET CAMERA EXPOSURE",
                             icon="refresh",
                             on_click=reset_camera_exposure,
-                        ).classes(
-                            "of-md-btn w-full"
-                        )
-
-                        ui.button(
-                            "INSTALL CAMERA DRIVER",
-                            icon="memory",
-                            on_click=install_camera_driver,
                         ).classes(
                             "of-md-btn w-full"
                         )
