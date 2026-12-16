@@ -8999,10 +8999,21 @@ def build_ui():
     # ============================================================
     #
     # The window launches fullscreen with no title bar, so it needs an
-    # on-screen close. It opens a choice (close / reboot / shut down /
-    # cancel), which also guards against an accidental tap.
+    # on-screen close. Two taps within three seconds open a choice
+    # (close / reboot / shut down / cancel), so a stray tap on the
+    # touch screen does nothing.
 
+    exit_state = {"armed": False}
     exit_button = None
+
+    def _exit_button_reset():
+        exit_state["armed"] = False
+
+        exit_button.props(
+            "icon=close text-color=primary"
+        ).tooltip(
+            "Close, reboot or shut down"
+        )
 
     def close_control_center():
         window = app.native.main_window
@@ -9021,7 +9032,22 @@ def build_ui():
             )
 
     async def exit_kiosk():
-        """Ask what to do: close the Manager, reboot or shut down."""
+        """After a confirming tap, ask: close, reboot or shut down."""
+
+        if not exit_state["armed"]:
+            exit_state["armed"] = True
+
+            exit_button.props(
+                "icon=warning text-color=negative"
+            ).tooltip(
+                "Tap again for options"
+            )
+
+            ui.timer(3.0, _exit_button_reset, once=True)
+
+            return
+
+        _exit_button_reset()
 
         choice_dialog = ui.dialog()
 
