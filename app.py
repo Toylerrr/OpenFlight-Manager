@@ -3404,13 +3404,62 @@ async def offer_reboot(title, text):
 
     log(f"Rebooting: {title}.")
 
-    ok, _ = await run_command(["systemctl", "reboot"], timeout=30)
+    return await power_action("reboot")
+
+async def power_action(kind):
+    """Reboot or power off the Pi ("reboot" / "poweroff").
+
+    systemctl works for the desktop user through polkit on Raspberry
+    Pi OS; otherwise sudo, asking for the password when it needs one.
+    """
+
+    verb = "reboot" if kind == "reboot" else "shut down"
+
+    if is_running():
+        log(f"OpenFlight is running; it stops with the {verb}.")
+
+    log(f"Power: {kind} requested from the Manager.")
+
+    ok, _ = await run_command(["systemctl", kind], timeout=30)
+
+    if ok:
+        return True
+
+    if not shutil.which("sudo"):
+        notify(f"Could not {verb} from here. Do it manually.", type="warning")
+        return False
+
+    if await asyncio.to_thread(_sudo_passwordless):
+        ok, _ = await run_command(
+            [_sudo_path(), "-n", "systemctl", kind], timeout=30,
+        )
+
+    else:
+        password = await _ask_sudo_password(f"To {verb} the Pi needs sudo.")
+
+        if password is None:
+            return False
+
+        def run_with_password():
+            result = subprocess.run(
+                [_sudo_path(), "-S", "-p", "", "systemctl", kind],
+                input=password + "\n",
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=30,
+            )
+            return result.returncode == 0
+
+        try:
+            ok = await asyncio.to_thread(run_with_password)
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+
+        password = None
 
     if not ok:
-        notify(
-            "Could not reboot from here. Reboot the Pi manually.",
-            type="warning",
-        )
+        notify(f"Could not {verb} from here. Do it manually.", type="warning")
 
     return ok
 
@@ -3528,7 +3577,7 @@ async def _ask_sudo_password(why="This step needs sudo."):
                 ).classes("flex-grow")
 
                 ui.button(
-                    "INSTALL",
+                    "CONTINUE",
                     icon="lock_open",
                     on_click=lambda: dialog.submit(field.value or ""),
                 ).classes("of-md-btn")
@@ -8950,40 +8999,15 @@ def build_ui():
     # ============================================================
     #
     # The window launches fullscreen with no title bar, so it needs an
-    # on-screen close. Two taps within three seconds prevent an
-    # accidental close on the touch screen.
+    # on-screen close. It opens a choice (close / reboot / shut down /
+    # cancel), which also guards against an accidental tap.
 
-    exit_state = {"armed": False}
     exit_button = None
 
-    def _exit_button_reset():
-        exit_state["armed"] = False
-
-        exit_button.props(
-            "icon=close text-color=primary"
-        ).tooltip(
-            "Close Control Center"
-        )
-
-    async def exit_kiosk():
-        """Close the Control Center window after a confirming tap."""
-
-        if not exit_state["armed"]:
-            exit_state["armed"] = True
-
-            exit_button.props(
-                "icon=warning text-color=negative"
-            ).tooltip(
-                "Tap again to close"
-            )
-
-            ui.timer(3.0, _exit_button_reset, once=True)
-
-            return
-
-        exit_state["armed"] = False
-
+    def close_control_center():
         window = app.native.main_window
+
+        log("Control Center closed.")
 
         if window is not None:
             window.destroy()
@@ -8996,7 +9020,49 @@ def build_ui():
                 "window.close();"
             )
 
-        log("Control Center closed.")
+    async def exit_kiosk():
+        """Ask what to do: close the Manager, reboot or shut down."""
+
+        choice_dialog = ui.dialog()
+
+        with choice_dialog, ui.card().classes("of-loc-card of-exit-card"):
+            ui.label("What would you like to do?").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.button(
+                "CLOSE MANAGER",
+                icon="close",
+                on_click=lambda: choice_dialog.submit("close"),
+            ).classes("of-md-btn w-full")
+
+            with ui.row().classes("w-full no-wrap"):
+                ui.button(
+                    "REBOOT",
+                    icon="restart_alt",
+                    on_click=lambda: choice_dialog.submit("reboot"),
+                ).props("outline").classes("of-md-btn flex-grow")
+
+                ui.button(
+                    "SHUT DOWN",
+                    icon="power_settings_new",
+                    on_click=lambda: choice_dialog.submit("poweroff"),
+                ).props("outline color=negative").classes(
+                    "of-md-btn flex-grow"
+                )
+
+            ui.button(
+                "CANCEL",
+                on_click=lambda: choice_dialog.submit(None),
+            ).props("flat").classes("of-md-btn w-full")
+
+        choice = await choice_dialog
+
+        if choice == "close":
+            close_control_center()
+
+        elif choice in ("reboot", "poweroff"):
+            await power_action(choice)
 
     # ============================================================
     # Header
@@ -9091,7 +9157,7 @@ def build_ui():
         ).props(
             "flat round"
         ).tooltip(
-            "Close Control Center"
+            "Close, reboot or shut down"
         )
 
     # The Sessions tab is plain HTML driven by its own script; tell it
