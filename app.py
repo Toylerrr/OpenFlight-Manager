@@ -11435,8 +11435,6 @@ def build_ui():
                     "FULL SETUP (INTERACTIVE)",
                     icon="construction",
                     on_click=run_full_setup,
-                ).props(
-                    "color=warning"
                 ).classes(
                     "of-md-btn w-full"
                 )
