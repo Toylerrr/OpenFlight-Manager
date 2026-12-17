@@ -4712,6 +4712,75 @@ def _config_txt_value(key):
 
     return value
 
+# The GPIO header UARTs the OPS243 can sit on. A Pi 5's debug
+# connector (ttyAMA10) is not one of them, so a console there is fine.
+GPIO_UART_TTYS = ("ttyAMA0", "ttyS0")
+
+def _serial_console_state(cmdline_path):
+    """(ok, detail): is the radar UART free of a login console?
+
+    The running kernel decides first: /proc/cmdline names the real
+    tty behind "serial0" (on a Pi 5 that is usually the separate
+    debug connector, not the GPIO pins), and a serial getty on a
+    GPIO UART is a login shell there. cmdline.txt then says what
+    the next boot does.
+    """
+
+    def gpio_consoles(text):
+        return [
+            name for name in re.findall(r"console=([^,\s]+)", text)
+            if name in GPIO_UART_TTYS
+        ]
+
+    try:
+        configured = re.findall(
+            r"console=(serial0|ttyAMA0|ttyS0)\b",
+            cmdline_path.read_text(errors="replace"),
+        )
+    except OSError:
+        configured = None
+
+    try:
+        running = gpio_consoles(Path("/proc/cmdline").read_text())
+    except OSError:
+        running = None
+
+    for tty in GPIO_UART_TTYS:
+        if _unit_active(f"serial-getty@{tty}.service") and tty not in (running or []):
+            running = (running or []) + [tty]
+
+    if running is None:
+        if configured is None:
+            return None, "could not read cmdline.txt"
+
+        if configured:
+            return False, f"console={configured[0]} in cmdline.txt"
+
+        return True, "radar UART is free"
+
+    if not running:
+        return True, "radar UART is free"
+
+    if not configured:
+        return True, "free after reboot"
+
+    return False, f"login console on /dev/{running[0]}"
+
+def _unit_active(unit):
+    if not shutil.which("systemctl"):
+        return False
+
+    try:
+        return subprocess.run(
+            ["systemctl", "is-active", "--quiet", unit],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        ).returncode == 0
+    except Exception:
+        return False
+
 def _config_dtparams():
     """Every dtparam name=value in config.txt, later lines winning."""
 
@@ -5023,21 +5092,8 @@ def system_checks():
         add("serial_cons", "Serial login console off", None,
             "not a Raspberry Pi (no cmdline.txt)")
     else:
-        try:
-            console_on = bool(re.search(
-                r"console=(serial0|ttyAMA0|ttyS0)",
-                cmdline.read_text(errors="replace"),
-            ))
-        except OSError:
-            console_on = None
-
-        add(
-            "serial_cons", "Serial login console off",
-            None if console_on is None else not console_on,
-            {True: "console is using the radar UART",
-             False: "radar UART is free",
-             None: "could not read cmdline.txt"}[console_on],
-        )
+        console_ok, console_how = _serial_console_state(cmdline)
+        add("serial_cons", "Serial login console off", console_ok, console_how)
 
     if _boot_file("config.txt") is None:
         add("serial_hw", "Serial port hardware on", None,
