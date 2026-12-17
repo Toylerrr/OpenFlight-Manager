@@ -5282,6 +5282,7 @@ SETUP_WIZARD_STEPS = (
     "Camera",
     "Battery",
     "IWR6843",
+    "Inclinometer",
     "Finish",
 )
 
@@ -5291,6 +5292,7 @@ SETUP_WIZARD_HARDWARE_STEPS = {
     "Camera": "camera",
     "Battery": "battery",
     "IWR6843": "iwr",
+    "Inclinometer": "inclinometer",
 }
 
 def rig_hardware_from_settings():
@@ -5300,6 +5302,7 @@ def rig_hardware_from_settings():
         "camera": bool(flags.get("camera_capture")),
         "battery": flags.get("battery") == "geekworm",
         "iwr": bool(settings.get("iwr6843")),
+        "inclinometer": bool(flags.get("inclinometer")),
     }
 
 def apply_rig_hardware(hardware):
@@ -5320,6 +5323,12 @@ def apply_rig_hardware(hardware):
 
     settings["iwr6843"] = bool(hardware.get("iwr"))
 
+    # --inclinometer only works together with --iwr6843.
+    if hardware.get("inclinometer") and hardware.get("iwr"):
+        flags["inclinometer"] = True
+    else:
+        flags.pop("inclinometer", None)
+
     save_settings()
 
     # The widgets feed the autosave, so they must agree or the next
@@ -5336,10 +5345,127 @@ def apply_rig_hardware(hardware):
             f"{name} {'yes' if hardware.get(key) else 'no'}"
             for name, key in (
                 ("camera", "camera"), ("battery", "battery"),
-                ("IWR6843", "iwr"),
+                ("IWR6843", "iwr"), ("inclinometer", "inclinometer"),
             )
         )
     )
+
+def set_rig_flag(key, value):
+    """Set one launch flag and its Settings widget (autosave reads it)."""
+
+    flags = settings.setdefault("flags", {})
+
+    if value is None:
+        flags.pop(key, None)
+    else:
+        flags[key] = value
+
+    save_settings()
+
+    widget = flag_controls.get(key)
+
+    if widget is not None:
+        try:
+            widget.set_value(value)
+        except Exception as error:
+            log(f"Could not update the {key} field: {error}")
+
+LIS3DH_SCRIPTS = SOURCE / "scripts" / "hardware-test"
+
+async def run_lis3dh_script(name, *arguments, timeout=60):
+    """Run one of OpenFlight's LIS3DH tools: (exit code, output lines).
+
+    Exit code None when the tool or the venv is missing.
+    """
+
+    script = LIS3DH_SCRIPTS / name
+    python = await asyncio.to_thread(server_python)
+
+    if python is None or not script.exists():
+        return None, [
+            "OpenFlight's LIS3DH tools were not found. Update OpenFlight "
+            "and run RUN SETUP (DEPS) first."
+        ]
+
+    log("$ " + shlex.join([str(python), str(script), *arguments]))
+
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [str(python), str(script), *arguments],
+            cwd=SOURCE,
+            env=child_environment(),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return 1, ["The sensor tool timed out."]
+
+    lines = [line for line in (result.stdout or "").splitlines() if line.strip()]
+
+    for line in lines:
+        log(line)
+
+    return result.returncode, lines
+
+async def inclinometer_read():
+    """Read 10 LIS3DH samples: (ok, report, needs_i2c_permission)."""
+
+    code, lines = await run_lis3dh_script(
+        "read_lis3dh.py", "--count", "10", timeout=30,
+    )
+    text = "\n".join(lines[-8:])
+
+    if code == 0:
+        return True, "Sensor read OK.\n" + text, False
+
+    return False, text or "No reply.", "permission denied" in text.lower()
+
+async def inclinometer_calibrate(reference):
+    """Run the zero-offset calibration and save the offset it gives.
+
+    Returns (offset or None, report).
+    """
+
+    code, lines = await run_lis3dh_script(
+        "calibrate_lis3dh.py", "--reference-pitch", f"{reference:g}",
+        timeout=90,
+    )
+    text = "\n".join(lines)
+
+    match = re.search(
+        r"--inclinometer-zero-offset[=\s]+([-+]?\d+(?:\.\d+)?)", text,
+    ) or re.search(
+        r"zero[\s_-]*offset[^\d+-]*([-+]?\d+(?:\.\d+)?)",
+        text, re.IGNORECASE,
+    )
+
+    if code != 0 or not match:
+        return None, ("Calibration did not give a zero offset.\n"
+                      + "\n".join(lines[-8:]))
+
+    offset = float(match.group(1))
+    set_rig_flag("inclinometer_zero_offset", offset)
+    log(f"Inclinometer zero offset set to {offset:+g}.")
+
+    return offset, (f"Zero offset {offset:+g} saved to the launch "
+                    "settings.\n" + "\n".join(lines[-4:]))
+
+async def inclinometer_allow_i2c():
+    """Add the user to the i2c group (applies after a reboot)."""
+
+    code, _last, _lines = await run_privileged_script(
+        "Adding you to the i2c group",
+        [bash_executable(), "-c", 'sudo usermod -aG i2c "$USER"'],
+        "Lets OpenFlight read the I2C bus without sudo.",
+        "Changing group membership needs sudo.",
+        cwd=Path.home(),
+    )
+
+    return code == 0
 
 def load_setup_wizard_state():
     try:
@@ -6046,9 +6172,25 @@ async def open_setup_wizard(start_step=0):
         status_row(True, "OPS243 radar", "required")
 
         def toggle(key, value):
-            state["hardware"][key] = bool(value)
-            save_setup_wizard_state(hardware=state["hardware"])
-            apply_rig_hardware(state["hardware"])
+            hardware = state["hardware"]
+            hardware[key] = bool(value)
+
+            # The inclinometer corrects the IWR6843's tilt, so one
+            # can't be on without the other.
+            relinked = False
+
+            if key == "inclinometer" and value and not hardware.get("iwr"):
+                hardware["iwr"] = True
+                relinked = True
+            elif key == "iwr" and not value and hardware.get("inclinometer"):
+                hardware["inclinometer"] = False
+                relinked = True
+
+            save_setup_wizard_state(hardware=hardware)
+            apply_rig_hardware(hardware)
+
+            if relinked:
+                render()
 
         for key, label, hint in (
             ("camera", "High-speed camera",
@@ -6057,6 +6199,8 @@ async def open_setup_wizard(start_step=0):
              "X1202 / X1206 battery board"),
             ("iwr", "IWR6843 radar",
              "TI mmWave radar for launch angle"),
+            ("inclinometer", "Inclinometer (LIS3DH)",
+             "levels the IWR6843 tilt; needs the IWR6843"),
         ):
             with ui.row().classes("w-full items-center no-wrap gap-2"):
                 ui.switch(
@@ -6082,6 +6226,89 @@ async def open_setup_wizard(start_step=0):
                 lambda: run_check(run_iwr_check, iwr_result_label)
             ),
         ).props("color=primary").classes("of-md-btn w-full")
+
+        result_text(state["results"].get(state["step"]))
+
+    def step_inclinometer():
+        caption(
+            "Adafruit LIS3DH on the Pi header: red 3.3V pin 17, black "
+            "GND pin 20, blue SDA pin 3, yellow SCL pin 5 (never 5 V). "
+            "Mount it flat with the Y arrow pointing at the ball. It "
+            "answers on I2C 0x18."
+        )
+
+        async def read_sensor():
+            ok, report, permission = await inclinometer_read()
+            state["results"][state["step"]] = report
+            state["i2c_permission"] = permission
+
+        async def fix_i2c_permission():
+            if await inclinometer_allow_i2c():
+                state["i2c_permission"] = False
+                state["results"][state["step"]] = (
+                    "Added to the i2c group. It applies after a reboot."
+                )
+                require_reboot()
+
+        async def calibrate():
+            try:
+                reference = float(reference_field.value or 0)
+            except (TypeError, ValueError):
+                notify("Enter the phone level reading in degrees.",
+                       type="warning")
+                return
+
+            _offset, report = await inclinometer_calibrate(reference)
+            state["results"][state["step"]] = report
+
+        ui.button(
+            "READ SENSOR", icon="screen_rotation",
+            on_click=lambda: run_action(read_sensor),
+        ).props("color=primary").classes("of-md-btn w-full")
+
+        if state.get("i2c_permission"):
+            ui.button(
+                "ALLOW I2C ACCESS", icon="lock_open",
+                on_click=lambda: run_action(fix_i2c_permission),
+            ).props("color=warning").classes("of-md-btn w-full")
+
+        flags = settings.get("flags") or {}
+
+        with ui.row().classes("w-full items-end no-wrap gap-2"):
+            reference_field = ui.number(
+                "Surface pitch from a phone level (°)",
+                value=0.0, step=0.1, format="%.1f",
+            ).classes("flex-grow")
+
+            ui.button(
+                "CALIBRATE", icon="straighten",
+                on_click=lambda: run_action(calibrate),
+            ).props("outline").classes("of-md-btn")
+
+        with ui.row().classes("w-full items-end no-wrap gap-2"):
+            tilt_field = ui.number(
+                "IWR6843 antenna tilt vs enclosure base (°)",
+                value=flags.get("iwr6843_tilt_deg"), step=0.1,
+                format="%.1f",
+            ).classes("flex-grow")
+
+            def save_tilt():
+                value = tilt_field.value
+                set_rig_flag(
+                    "iwr6843_tilt_deg",
+                    None if value in (None, "") else float(value),
+                )
+                notify("IWR6843 tilt saved.", type="positive", timeout=3)
+
+            ui.button(
+                "SAVE", icon="save", on_click=save_tilt,
+            ).props("outline").classes("of-md-btn")
+
+        caption(
+            "Calibrate with the enclosure still on a firm surface. The "
+            "tilt is the TI antenna face against the enclosure base, "
+            "not the floor; the inclinometer handles floor slope."
+        )
 
         result_text(state["results"].get(state["step"]))
 
@@ -6232,7 +6459,7 @@ async def open_setup_wizard(start_step=0):
             ", ".join(["OPS243"] + [
                 name for name, key in (
                     ("camera", "camera"), ("battery", "battery"),
-                    ("IWR6843", "iwr"),
+                    ("IWR6843", "iwr"), ("inclinometer", "inclinometer"),
                 ) if hardware.get(key)
             ]),
         )
@@ -6280,7 +6507,7 @@ async def open_setup_wizard(start_step=0):
     STEP_BUILDERS = (
         step_system, step_install, step_deps, step_hardware,
         step_rolling_buffer, step_camera, step_battery, step_iwr,
-        step_finish,
+        step_inclinometer, step_finish,
     )
 
     def render():
@@ -6310,7 +6537,9 @@ async def open_setup_wizard(start_step=0):
         else:
             next_button.props("color=primary icon-right=chevron_right")
 
-            if SETUP_WIZARD_STEPS[step] in ("Battery", "IWR6843"):
+            if SETUP_WIZARD_STEPS[step] in (
+                "Battery", "IWR6843", "Inclinometer",
+            ):
                 next_button.set_text(
                     "NEXT" if state["results"].get(step) else "SKIP"
                 )
@@ -11326,7 +11555,11 @@ def build_ui():
                 if name.startswith("IWR6843")
             )
             CAMERA_GROUPS = ("High-speed camera",)
-            SECTIONED = HARDWARE_GROUPS + IWR_GROUPS + CAMERA_GROUPS
+            INCLINOMETER_GROUPS = ("Inclinometer",)
+            SECTIONED = (
+                HARDWARE_GROUPS + IWR_GROUPS + CAMERA_GROUPS
+                + INCLINOMETER_GROUPS
+            )
 
             with ui.element("div").classes("of-settings w-full"):
                 with ui.tabs(value="Profiles").props(
@@ -11336,6 +11569,7 @@ def build_ui():
                     st_hardware = ui.tab("OPS243", icon="sensors")
                     st_iwr = ui.tab("IWR6843", icon="radar")
                     st_camera = ui.tab("Camera", icon="videocam")
+                    st_incl = ui.tab("Inclinometer", icon="screen_rotation")
                     st_checks = ui.tab("Hardware", icon="build")
                     st_advanced = ui.tab("Advanced", icon="tune")
                     st_backup = ui.tab("Backup & share", icon="swap_horiz")
@@ -11520,6 +11754,95 @@ def build_ui():
 
                         for name in CAMERA_GROUPS:
                             flag_group(name)
+
+                    with ui.tab_panel(st_incl):
+                        ui.label("INCLINOMETER").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.label(
+                            "Adafruit LIS3DH on the Pi header (I2C 0x18) that "
+                            "measures the enclosure's pitch so the IWR6843 "
+                            "tilt follows the floor. Needs the IWR6843 on. "
+                            "Wiring: red 3.3V pin 17, black GND pin 20, blue "
+                            "SDA pin 3, yellow SCL pin 5; Y arrow toward the ball."
+                        ).classes("text-caption opacity-60")
+
+                        for name in INCLINOMETER_GROUPS:
+                            flag_group(name)
+
+                        ui.label("Check and calibrate").classes(
+                            "of-settings-sub"
+                        )
+
+                        incl_result = ui.label("").classes(
+                            "text-caption of-footer"
+                        ).style("white-space: pre-wrap; width: 100%;")
+
+                        async def on_incl_read():
+                            ok, report, permission = await inclinometer_read()
+                            incl_result.set_text(report)
+                            incl_i2c_button.set_visibility(permission)
+                            notify(
+                                "Inclinometer read OK." if ok
+                                else "Inclinometer did not answer. See details.",
+                                type="positive" if ok else "warning",
+                                timeout=4,
+                            )
+
+                        async def on_incl_calibrate():
+                            try:
+                                reference = float(incl_reference.value or 0)
+                            except (TypeError, ValueError):
+                                notify("Enter the phone level reading in degrees.",
+                                       type="warning")
+                                return
+
+                            offset, report = await inclinometer_calibrate(reference)
+                            incl_result.set_text(report)
+                            notify(
+                                f"Zero offset {offset:+g} saved." if offset is not None
+                                else "Calibration failed. See details.",
+                                type="positive" if offset is not None else "warning",
+                                timeout=4,
+                            )
+
+                        async def on_incl_i2c():
+                            if await inclinometer_allow_i2c():
+                                incl_i2c_button.set_visibility(False)
+                                incl_result.set_text(
+                                    "Added to the i2c group. Reboot to apply it."
+                                )
+
+                        ui.button(
+                            "READ SENSOR", icon="screen_rotation",
+                            on_click=on_incl_read,
+                        ).classes("of-md-btn w-full")
+
+                        incl_i2c_button = ui.button(
+                            "ALLOW I2C ACCESS", icon="lock_open",
+                            on_click=on_incl_i2c,
+                        ).props("color=warning").classes("of-md-btn w-full")
+                        incl_i2c_button.set_visibility(False)
+
+                        with ui.row().classes("w-full items-end no-wrap gap-2"):
+                            incl_reference = ui.number(
+                                "Surface pitch from a phone level (°)",
+                                value=0.0, step=0.1, format="%.1f",
+                            ).classes("flex-grow")
+
+                            ui.button(
+                                "CALIBRATE", icon="straighten",
+                                on_click=on_incl_calibrate,
+                            ).props("outline").classes("of-md-btn")
+
+                        ui.label(
+                            "Put the enclosure on a firm surface, measure that "
+                            "surface with a phone level in the radar's tilt "
+                            "direction (keep the sign), keep it still and tap "
+                            "CALIBRATE. The zero offset it finds is saved above. "
+                            "The IWR6843 antenna tilt is set in the IWR6843 section."
+                        ).classes("text-caption opacity-60")
 
                     with ui.tab_panel(st_checks):
                         ui.label("HARDWARE CHECKS").classes(
