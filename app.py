@@ -4693,9 +4693,8 @@ NODE_MIN_VERSION = (22, 12, 0)
 
 SYSTEM_APT_PACKAGES = ("swig", "liblgpio-dev", "python3-dev")
 
-# Raspberry Pi OS Bookworm ships "chromium-browser"; Trixie-based
-# images renamed it to "chromium". Either one satisfies the check.
-CHROMIUM_PACKAGES = ("chromium-browser", "chromium")
+# No Chromium check: the release build shows the Control Center
+# itself in Chromium, so a rig that can run this wizard has it.
 
 NODESOURCE_SETUP_URL = "https://deb.nodesource.com/setup_22.x"
 
@@ -5089,21 +5088,6 @@ def system_checks():
              None: "not checked (no dpkg)"}[state],
         )
 
-    chromium_states = [
-        _dpkg_installed(package) if on_linux else None
-        for package in CHROMIUM_PACKAGES
-    ]
-
-    if any(chromium_states):
-        chromium_ok, chromium_text = True, "installed"
-    elif shutil.which("chromium-browser") or shutil.which("chromium"):
-        chromium_ok, chromium_text = True, "found on PATH"
-    elif all(state is None for state in chromium_states):
-        chromium_ok, chromium_text = None, "not checked (no dpkg)"
-    else:
-        chromium_ok, chromium_text = False, "missing"
-
-    add("apt:chromium", "Chromium browser", chromium_ok, chromium_text)
 
     # Raspberry Pi interfaces (read straight from the boot files)
     cmdline = _boot_file("cmdline.txt")
@@ -5179,21 +5163,12 @@ def system_fix_script(checks, keys=None):
     if "node" in failing:
         packages.append("nodejs")
 
-    if packages or "apt:chromium" in failing:
+    if packages:
         lines.append("sudo apt-get update")
-
-        install = "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y " \
+        lines.append(
+            "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "
             + " ".join(packages)
-
-        if "apt:chromium" in failing:
-            # Pick whichever chromium package this release carries.
-            lines.append(
-                "if apt-cache show chromium-browser >/dev/null 2>&1; "
-                "then CHROMIUM=chromium-browser; else CHROMIUM=chromium; fi"
-            )
-            install += ' "$CHROMIUM"'
-
-        lines.append(install)
+        )
 
     if "node" in failing:
         lines.append("node -v")
@@ -5699,6 +5674,50 @@ async def open_setup_wizard(start_step=0):
             )
         else:
             status_row(True, "Everything the install needs is here.")
+
+        ui.button(
+            "BYPASS INITIAL INSTALL", icon="fast_forward",
+            on_click=lambda: run_action(bypass),
+        ).props("flat").classes("of-md-btn")
+
+    async def bypass():
+        """Skip the wizard for good on a rig someone sets up by hand."""
+
+        confirm = ui.dialog().props("persistent")
+
+        with confirm, ui.card().classes("of-loc-card"):
+            ui.label("Bypass the initial install?").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.label(
+                "The setup wizard closes and won't open by itself "
+                "again. Install OpenFlight, its dependencies and the "
+                "hardware setup yourself from the Install tab. You can "
+                "still reopen the wizard from there."
+            ).classes("text-caption opacity-60")
+
+            sure = ui.checkbox("I know what I'm doing")
+
+            with ui.row().classes("w-full no-wrap"):
+                ui.button(
+                    "CANCEL",
+                    on_click=lambda: confirm.submit(False),
+                ).props("flat").classes("of-md-btn flex-grow")
+
+                go_button = ui.button(
+                    "BYPASS", icon="fast_forward",
+                    on_click=lambda: confirm.submit(True),
+                ).props("color=warning").classes("of-md-btn flex-grow")
+
+            go_button.bind_enabled_from(sure, "value")
+
+        if await confirm is not True:
+            return
+
+        log("Setup wizard bypassed by the operator.")
+        mark_setup_wizard_done()
+        dialog.close()
 
     def step_install():
         if is_installed():
