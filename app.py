@@ -11338,19 +11338,22 @@ def build_ui():
 
             ui.label("OpenFlight Installation").classes("text-h6")
 
-            ui.label(
-                "Configured repository (Settings → Developer):"
-            )
+            # Repository and folder as one tight block instead of three
+            # loosely spaced lines.
+            with ui.column().classes("w-full gap-1"):
+                with ui.row().classes("items-baseline gap-2 no-wrap"):
+                    ui.label("Repository:").classes("text-caption opacity-60")
 
-            ui.link(
-                openflight_repo_url(),
-                openflight_repo_url(),
-                new_tab=True,
-            )
+                    ui.link(
+                        openflight_repo_url(),
+                        openflight_repo_url(),
+                        new_tab=True,
+                    ).classes("text-body2")
 
-            ui.label(
-                f"Installation directory: {SOURCE}"
-            ).classes("text-caption")
+                ui.label(
+                    f"Installed in {SOURCE} · change the repository "
+                    "in Settings → Developer"
+                ).classes("text-caption opacity-60")
 
             async def fetch_branches():
                 """List remote branches and let the user pick one."""
@@ -11398,7 +11401,10 @@ def build_ui():
                 ),
             ).classes("w-full").set_visibility(False)
 
-            with ui.row().classes("w-full"):
+            # One 2x2 grid so both rows share column widths and gaps.
+            with ui.element("div").classes("w-full").style(
+                "display: grid; grid-template-columns: 1fr 1fr; gap: 12px"
+            ):
                 ui.button(
                     "INSTALL",
                     icon="download",
@@ -11406,7 +11412,7 @@ def build_ui():
                 ).props(
                     "color=positive"
                 ).classes(
-                    "of-md-btn flex-grow"
+                    "of-md-btn w-full"
                 )
 
                 ui.button(
@@ -11414,16 +11420,15 @@ def build_ui():
                     icon="system_update",
                     on_click=update_openflight,
                 ).classes(
-                    "of-md-btn flex-grow"
+                    "of-md-btn w-full"
                 )
 
-            with ui.row().classes("w-full"):
                 ui.button(
                     "RUN SETUP (DEPS)",
                     icon="inventory",
                     on_click=install_dependencies,
                 ).classes(
-                    "of-md-btn flex-grow"
+                    "of-md-btn w-full"
                 )
 
                 ui.button(
@@ -11433,7 +11438,7 @@ def build_ui():
                 ).props(
                     "color=warning"
                 ).classes(
-                    "of-md-btn flex-grow"
+                    "of-md-btn w-full"
                 )
 
             install_version_widgets.update(
