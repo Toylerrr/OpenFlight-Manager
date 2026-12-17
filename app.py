@@ -4694,6 +4694,59 @@ def _config_txt_value(key):
 
     return value
 
+def _config_dtparams():
+    """Every dtparam name=value in config.txt, later lines winning."""
+
+    params = {}
+    path = _boot_file("config.txt")
+
+    if path is None:
+        return params
+
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return params
+
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip()
+
+        for prefix in ("dtparam=", "device_tree_param="):
+            if line.startswith(prefix):
+                for part in line[len(prefix):].split(","):
+                    name, _, value = part.strip().partition("=")
+                    params[name] = value.strip().lower()
+
+    return params
+
+def _serial_hw_state():
+    """(on, detail) for the GPIO UART the OPS243 radar uses.
+
+    The running system wins: if the radar port from Settings,
+    /dev/ttyAMA0 or /dev/serial0 exists the port is on, whatever config.txt says. Otherwise the boot
+    config decides: enable_uart=1 (Pi 4 and older) or
+    dtparam=uart0=on (what raspi-config writes on a Pi 5).
+    """
+
+    devices = ["/dev/ttyAMA0", "/dev/serial0"]
+    port = str(settings.get("ops_port") or "")
+
+    # The radar port set in Settings, if it is a GPIO UART name.
+    if re.match(r"^/dev/(ttyAMA\d+|serial\d|ttyS\d)$", port):
+        devices.insert(0, port)
+
+    for device in devices:
+        if os.path.exists(device):
+            return True, f"on ({device})"
+
+    if _config_txt_value("enable_uart") == "1":
+        return True, "on after reboot (enable_uart=1)"
+
+    if _config_dtparams().get("uart0") in ("", "on", "true", "yes", "1"):
+        return True, "on after reboot (dtparam=uart0)"
+
+    return False, "off (no /dev/serial0 or ttyAMA0)"
+
 def _config_i2c_enabled():
     """True when config.txt turns on the header I2C (i2c_arm).
 
@@ -4876,7 +4929,8 @@ def system_checks():
             "serial_cons", "Serial login console off",
             None if console_on is None else not console_on,
             {True: "console is using the radar UART",
-             False: "off", None: "could not read cmdline.txt"}[console_on],
+             False: "radar UART is free",
+             None: "could not read cmdline.txt"}[console_on],
         )
 
     if _boot_file("config.txt") is None:
@@ -4885,10 +4939,9 @@ def system_checks():
         add("i2c", "I2C interface on", None,
             "not a Raspberry Pi (no config.txt)")
     else:
-        uart = _config_txt_value("enable_uart")
+        uart_on, uart_how = _serial_hw_state()
         add(
-            "serial_hw", "Serial port hardware on", uart == "1",
-            "on" if uart == "1" else "off (enable_uart is not 1)",
+            "serial_hw", "Serial port hardware on", uart_on, uart_how,
         )
 
         i2c = _config_i2c_enabled()
