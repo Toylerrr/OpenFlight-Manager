@@ -4812,9 +4812,10 @@ def system_checks():
 
     checks = []
 
-    def add(key, label, ok, detail):
+    def add(key, label, ok, detail, optional=False):
         checks.append({
             "key": key, "label": label, "ok": ok, "detail": detail,
+            "optional": optional,
         })
 
     on_linux = sys.platform.startswith("linux")
@@ -4899,25 +4900,39 @@ def system_checks():
     if shutil.which("raspi-config") or cmdline is not None:
         vnc = _service_enabled("wayvnc.service", "vncserver-x11-serviced.service")
         add(
-            "vnc", "VNC on", vnc,
+            "vnc", "VNC on (optional)", vnc,
             {True: "on", False: "off",
              None: "not checked (no systemd)"}[vnc],
+            optional=True,
         )
     else:
-        add("vnc", "VNC on", None, "not a Raspberry Pi")
+        add("vnc", "VNC on (optional)", None, "not a Raspberry Pi",
+            optional=True)
 
     return checks
 
 def system_checks_failing(checks):
-    return [check for check in checks if check["ok"] is False]
+    """Failing required checks. Optional ones (VNC) never count."""
+
+    return [
+        check for check in checks
+        if check["ok"] is False and not check.get("optional")
+    ]
 
 # Interface changes only apply after a reboot.
-REBOOT_CHECK_KEYS = ("serial_cons", "serial_hw", "i2c", "vnc")
+REBOOT_CHECK_KEYS = ("serial_cons", "serial_hw", "i2c")
 
-def system_fix_script(checks):
-    """Bash that fixes the failing checks, the install guide's way."""
+def system_fix_script(checks, keys=None):
+    """Bash that fixes the failing checks, the install guide's way.
 
-    failing = {check["key"] for check in system_checks_failing(checks)}
+    keys limits the fix to those checks (e.g. just the optional VNC).
+    """
+
+    failing = {
+        check["key"] for check in checks
+        if check["ok"] is False
+        and (check["key"] in keys if keys else not check.get("optional"))
+    }
 
     lines = ["set -e"]
 
@@ -4968,14 +4983,14 @@ def system_fix_script(checks):
 
     return "\n".join(lines)
 
-async def fix_system_prerequisites(checks):
+async def fix_system_prerequisites(checks, keys=None):
     """Fix the failing checks. Returns "done", "failed" or "cancelled".
 
     Runs in-app like the camera and battery setups: passwordless
     sudo goes straight through, otherwise the password prompt asks.
     """
 
-    script = system_fix_script(checks)
+    script = system_fix_script(checks, keys)
 
     code, _last, lines = await run_privileged_script(
         "Installing system prerequisites",
@@ -5133,6 +5148,7 @@ async def open_setup_wizard(start_step=0):
             True: ("check_circle", "text-positive"),
             False: ("error", "text-negative"),
             None: ("remove_circle_outline", "opacity-50"),
+            "optional": ("radio_button_unchecked", "opacity-50"),
         }[ok]
 
         with ui.row().classes("w-full items-center no-wrap gap-2"):
@@ -5176,6 +5192,13 @@ async def open_setup_wizard(start_step=0):
         await fix_system_prerequisites(checks)
         await recheck()
 
+    async def enable_vnc():
+        """Optional: remote desktop for help from someone else."""
+
+        state["reboot_needed"] = True
+        await fix_system_prerequisites(state["checks"] or [], keys={"vnc"})
+        await recheck()
+
     async def run_check(action, label):
         """Run one hardware check and keep its report for the step."""
 
@@ -5209,7 +5232,12 @@ async def open_setup_wizard(start_step=0):
             "column-gap: 24px; row-gap: 2px"
         ):
             for check in checks:
-                status_row(check["ok"], check["label"], check["detail"])
+                status_row(
+                    "optional"
+                    if check.get("optional") and check["ok"] is False
+                    else check["ok"],
+                    check["label"], check["detail"],
+                )
 
         failing = system_checks_failing(checks)
 
@@ -5225,10 +5253,18 @@ async def open_setup_wizard(start_step=0):
                     on_click=lambda: run_action(fix_all),
                 ).props("color=warning").classes("of-md-btn")
 
+            if any(
+                c["key"] == "vnc" and c["ok"] is False for c in checks
+            ):
+                ui.button(
+                    "TURN ON VNC", icon="cast",
+                    on_click=lambda: run_action(enable_vnc),
+                ).props("outline").classes("of-md-btn")
+
         if failing:
             caption(
-                "Serial, I2C and VNC changes take effect after the "
-                "reboot at the end of this wizard."
+                "Serial and I2C changes take effect after the reboot "
+                "at the end of this wizard."
             )
         else:
             status_row(True, "Everything the install needs is here.")
@@ -10321,7 +10357,7 @@ def build_ui():
             ui.label(
                 "Walks a new rig through every step below in order, "
                 "starting with a check of the system dependencies "
-                "(Node.js, apt packages, serial, I2C, VNC) and ending "
+                "(Node.js, apt packages, serial, I2C) and ending "
                 "with a reboot."
             ).classes("text-caption opacity-60")
 
