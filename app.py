@@ -5336,8 +5336,8 @@ def mark_setup_wizard_done():
 async def maybe_open_setup_wizard():
     """Open the wizard first thing on a new install, and resume it.
 
-    A rig without OpenFlight gets it on every start until the wizard
-    is finished. A wizard that asked for a reboot picks up again at
+    A rig without OpenFlight, or one whose wizard was started and not
+    finished, gets it on every start until the wizard is finished. A wizard that asked for a reboot picks up again at
     the step that asked, on the first start after the reboot.
     """
 
@@ -5350,10 +5350,73 @@ async def maybe_open_setup_wizard():
         log("Resuming the setup wizard after its reboot.")
     elif not is_installed():
         log("New install: opening the setup wizard.")
+    elif data.get("started"):
+        # Started but not finished (closed with X): keep asking until
+        # the radar and camera are verified.
+        log("Setup wizard not finished: opening it again.")
     else:
         return
 
     await open_setup_wizard(start_step=None)
+
+async def verify_rolling_buffer():
+    """(ok, report): is the OPS243 answering in rolling buffer mode?"""
+
+    port = (settings.get("ops_port") or "").strip()
+    data = await _run_hw_check(OPS_CHECK_SCRIPT, [port], 60)
+
+    if not (data and data.get("ok")) and port:
+        data = await _run_hw_check(OPS_CHECK_SCRIPT, [""], 60)
+
+    if data is None:
+        return False, "Could not run the radar check (dependencies missing?)."
+
+    if not data.get("ok"):
+        return False, f"OPS243 not found: {str(data.get('error'))[:120]}"
+
+    mode = str(data.get("mode_raw", ""))
+    ok = "continuous" in mode.lower()
+
+    return ok, "\n".join([
+        f"Port: {data.get('port')} @ {data.get('baud')} baud",
+        "Mode: rolling buffer (GC) - ready" if ok else
+        "Mode: NOT rolling buffer - run the rolling buffer wizard, "
+        "power cycle the radar, then check again",
+        f"Raw reply: {mode[:120]}" if mode else "",
+    ]).strip()
+
+async def verify_camera_driver():
+    """(ok, report): high-speed driver installed, loaded, sensor seen?"""
+
+    data = await _run_hw_check(CAMERA_CHECK_SCRIPT, [], 60)
+
+    if data is None:
+        return False, "Could not run the camera check (dependencies missing?)."
+
+    if not data.get("ok"):
+        return False, f"Camera check: {str(data.get('error'))[:120]}"
+
+    cameras = data.get("cameras") or []
+
+    if data.get("stock_backup") and data.get("loaded"):
+        driver = "high-speed driver installed and loaded"
+    elif data.get("stock_backup"):
+        driver = "high-speed driver installed, NOT loaded - reboot"
+    elif data.get("module_found"):
+        driver = "stock driver - install the high-speed driver"
+    else:
+        driver = "no ov9282 driver found"
+
+    ok = bool(cameras) and bool(data.get("stock_backup")) \
+        and bool(data.get("loaded"))
+
+    return ok, "\n".join([
+        f"Driver: {driver}",
+        "Camera: " + (
+            ", ".join(f"{c.get('model')} (id {c.get('id')})" for c in cameras)
+            if cameras else "none detected"
+        ),
+    ])
 
 async def open_setup_wizard(start_step=0):
     """The first-run setup wizard dialog.
@@ -5375,7 +5438,12 @@ async def open_setup_wizard(start_step=0):
         "reboot_step": saved.get("reboot_step"),
         "results": {},
         "hardware": saved.get("hardware") or rig_hardware_from_settings(),
+        # Checks the wizard can't finish without: rolling buffer on
+        # the OPS243 and, with a camera, the loaded high-speed driver.
+        "verified": dict(saved.get("verified") or {}),
     }
+
+    save_setup_wizard_state(started=True)
 
     if state["reboot_step"] is not None:
         booted = _boot_time()
@@ -5443,13 +5511,10 @@ async def open_setup_wizard(start_step=0):
             )
 
     def close():
-        # An installed rig with nothing waiting on a reboot is set up:
-        # closing ends the first-run prompts. A new install keeps them.
-        if is_installed() and state["reboot_step"] is None:
-            mark_setup_wizard_done()
-        else:
-            save_setup_wizard_state(step=state["step"])
-
+        # Closing never finishes the wizard: it opens again on the next
+        # start until the radar and camera are verified and Finish is
+        # tapped (or the operator bypasses it).
+        save_setup_wizard_state(step=state["step"])
         dialog.close()
 
     def step_applies(step):
@@ -5470,6 +5535,33 @@ async def open_setup_wizard(start_step=0):
         state["step"] = max(0, min(step, last))
         save_setup_wizard_state(step=state["step"], done=False)
         render()
+
+    def verify_needed(step):
+        """What this step still has to verify before NEXT, or None."""
+
+        name = SETUP_WIZARD_STEPS[step]
+
+        if name == "Rolling buffer" and not state["verified"].get("ops"):
+            return "Check the radar: it has to be in rolling buffer mode."
+
+        if name == "Camera" and state["hardware"].get("camera") \
+                and not state["verified"].get("camera"):
+            return "Check the camera: the high-speed driver has to be loaded."
+
+        return None
+
+    async def run_verify(key, check):
+        ok, report = await check()
+        state["verified"][key] = ok
+        state["results"][state["step"]] = report
+        save_setup_wizard_state(verified=state["verified"])
+
+        notify(
+            report.splitlines()[0] if not ok else
+            ("Rolling buffer confirmed." if key == "ops"
+             else "Camera driver confirmed."),
+            type="positive" if ok else "warning",
+        )
 
     def reboot_gated():
         return state["reboot_step"] is not None \
@@ -5970,9 +6062,15 @@ async def open_setup_wizard(start_step=0):
         ui.button(
             "CHECK RADAR", icon="sensors",
             on_click=lambda: run_action(
-                lambda: run_check(run_ops_check, ops_result_label)
+                lambda: run_verify("ops", verify_rolling_buffer)
             ),
         ).props("outline").classes("of-md-btn w-full")
+
+        status_row(
+            bool(state["verified"].get("ops")),
+            "Rolling buffer confirmed" if state["verified"].get("ops")
+            else "Rolling buffer not confirmed yet",
+        )
 
         result_text(state["results"].get(state["step"]))
 
@@ -5986,6 +6084,8 @@ async def open_setup_wizard(start_step=0):
 
         async def install_driver():
             if await install_camera_driver(offer=False):
+                state["verified"]["camera"] = False
+                save_setup_wizard_state(verified=state["verified"])
                 state["results"][state["step"]] = (
                     "Driver installed. Reboot to load it; the wizard "
                     "checks it again right after."
@@ -6000,9 +6100,15 @@ async def open_setup_wizard(start_step=0):
         ui.button(
             "CHECK CAMERA DRIVER", icon="camera",
             on_click=lambda: run_action(
-                lambda: run_check(run_camera_check, camera_result_label)
+                lambda: run_verify("camera", verify_camera_driver)
             ),
         ).props("outline").classes("of-md-btn w-full")
+
+        status_row(
+            bool(state["verified"].get("camera")),
+            "Camera driver confirmed" if state["verified"].get("camera")
+            else "Camera driver not confirmed yet",
+        )
 
         result_text(state["results"].get(state["step"]))
 
@@ -6056,6 +6162,32 @@ async def open_setup_wizard(start_step=0):
             "Dependencies installed",
         )
 
+        status_row(
+            bool(state["verified"].get("ops")),
+            "OPS243 in rolling buffer mode",
+        )
+
+        if state["hardware"].get("camera"):
+            status_row(
+                bool(state["verified"].get("camera")),
+                "Camera driver loaded",
+            )
+
+        missing = [
+            name for name, ok in (
+                ("Rolling buffer", state["verified"].get("ops")),
+                ("Camera", not state["hardware"].get("camera")
+                 or state["verified"].get("camera")),
+            ) if not ok
+        ]
+
+        if missing:
+            caption(
+                "Finish unlocks once these are confirmed: "
+                + ", ".join(missing)
+                + ". Go back to those steps and run their checks."
+            )
+
         hardware = state["hardware"]
         status_row(
             True, "Hardware",
@@ -6093,15 +6225,19 @@ async def open_setup_wizard(start_step=0):
                 mark_setup_wizard_done()
                 dialog.close()
 
-            ui.button(
+            done_button = ui.button(
                 "DONE", icon="check",
                 on_click=done,
             ).props("outline").classes("of-md-btn")
 
-            ui.button(
+            reboot_button = ui.button(
                 "REBOOT NOW", icon="restart_alt",
                 on_click=lambda: run_action(reboot),
             ).props("color=warning").classes("of-md-btn")
+
+            if missing:
+                done_button.disable()
+                reboot_button.disable()
 
     STEP_BUILDERS = (
         step_system, step_install, step_deps, step_hardware,
@@ -6123,15 +6259,20 @@ async def open_setup_wizard(start_step=0):
         back_button.set_visibility(step > 0)
         next_button.set_visibility(step < total - 1)
 
+        pending_check = None if reboot_gated() else verify_needed(step)
+
+        if pending_check:
+            next_button.disable()
+        elif not state["busy"]:
+            next_button.enable()
+
         if reboot_gated():
             next_button.set_text("REBOOT TO CONTINUE")
             next_button.props("color=warning icon-right=restart_alt")
         else:
             next_button.props("color=primary icon-right=chevron_right")
 
-            if SETUP_WIZARD_STEPS[step] in (
-                "Rolling buffer", "Camera", "Battery", "IWR6843",
-            ):
+            if SETUP_WIZARD_STEPS[step] in ("Battery", "IWR6843"):
                 next_button.set_text(
                     "NEXT" if state["results"].get(step) else "SKIP"
                 )
@@ -6153,6 +6294,9 @@ async def open_setup_wizard(start_step=0):
 
             STEP_BUILDERS[step]()
 
+            if pending_check:
+                caption(pending_check + " NEXT unlocks once it passes.")
+
     render()
     dialog.open()
 
@@ -6168,7 +6312,7 @@ async def open_setup_wizard(start_step=0):
             ui.timer(
                 1.0,
                 lambda: run_action(
-                    lambda: run_check(run_camera_check, camera_result_label)
+                    lambda: run_verify("camera", verify_camera_driver)
                 ),
                 once=True,
             )

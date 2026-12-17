@@ -27,7 +27,7 @@ On first run the manager sets itself up so it starts the same way every time:
 
 ### Setup wizard
 
-On a new install (no OpenFlight yet) the **Setup wizard** is the first thing that opens, on every start until it is finished. Reopen it any time from the Install tab.
+On a new install (no OpenFlight yet) the **Setup wizard** is the first thing that opens, on every start until it is finished. Closing it with the X never finishes it. **Finish** only unlocks once the OPS243 is confirmed in rolling buffer mode and, on rigs with the camera, the high-speed driver is confirmed loaded; NEXT on those two steps stays locked until their check passes. Reopen it any time from the Install tab.
 
 When a step changes something that only applies after a reboot (serial or I2C fixes, the camera driver, the battery setup), its **NEXT** becomes **REBOOT TO CONTINUE**. The reboot is never forced, but the wizard does not move on without it. Before rebooting it turns on **Start the Control Center on boot**, so after the reboot the Control Center comes back and the wizard resumes at the same step.
 
