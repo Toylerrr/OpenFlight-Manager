@@ -32,12 +32,14 @@ On a new install (no OpenFlight yet) the **Setup wizard** is the first thing tha
 When a step changes something that only applies after a reboot (serial or I2C fixes, the camera driver, the battery setup), its **NEXT** becomes **REBOOT TO CONTINUE**. The reboot is never forced, but the wizard does not move on without it. Before rebooting it turns on **Start the Control Center on boot**, so after the reboot the Control Center comes back and the wizard resumes at the same step.
 
 1. **System check:** Node.js 22.12 or later, `swig`, `liblgpio-dev`, `python3-dev`, Chromium, serial login console off, serial hardware on and I2C on. VNC is shown too but is optional, with its own **TURN ON VNC** button. **FIX ALL** runs the same commands as the written install guide (NodeSource, `apt`, `raspi-config`). If `sudo` needs a password, the Manager asks for it.
-2. **Install OpenFlight** from the chosen branch (main by default).
+2. **Install OpenFlight:** use the main OpenFlight repository or enter another one, then pick the branch from a list of every branch on it.
 3. **Install dependencies** (Run Setup).
-4. **Rolling buffer** wizard for the OPS243.
-5. **Camera:** install the high-speed driver, then check it.
-6. **Battery:** Geekworm UPS setup and check. Skip it on rigs without a UPS.
-7. **Finish** and reboot so serial, I2C and driver changes take effect.
+4. **Your hardware:** the OPS243 is required; say whether the rig has the high-speed camera, a Geekworm UPS battery and an IWR6843. The steps below for hardware you don't have are skipped, and the matching launch settings are turned on or off.
+5. **Rolling buffer** wizard for the OPS243.
+6. **Camera:** install the high-speed driver, then check it.
+7. **Battery:** Geekworm UPS setup and check.
+8. **IWR6843:** check that the radar answers.
+9. **Finish** and reboot so serial, I2C and driver changes take effect.
 
 ![Setup wizard system check](docs/screenshots/setup-wizard.png)
 

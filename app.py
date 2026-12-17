@@ -5264,11 +5264,69 @@ SETUP_WIZARD_STEPS = (
     "System check",
     "Install OpenFlight",
     "Install dependencies",
+    "Your hardware",
     "Rolling buffer",
     "Camera",
     "Battery",
+    "IWR6843",
     "Finish",
 )
+
+# Steps that only apply to optional hardware; the "Your hardware"
+# answers skip the ones a rig does not have. The OPS243 is required.
+SETUP_WIZARD_HARDWARE_STEPS = {
+    "Camera": "camera",
+    "Battery": "battery",
+    "IWR6843": "iwr",
+}
+
+def rig_hardware_from_settings():
+    flags = settings.get("flags") or {}
+
+    return {
+        "camera": bool(flags.get("camera_capture")),
+        "battery": flags.get("battery") == "geekworm",
+        "iwr": bool(settings.get("iwr6843")),
+    }
+
+def apply_rig_hardware(hardware):
+    """Turn the matching launch settings on or off for the rig."""
+
+    flags = settings.setdefault("flags", {})
+
+    if hardware.get("camera"):
+        flags["camera_capture"] = True
+    else:
+        flags.pop("camera_capture", None)
+        flags.pop("camera_shot_analysis", None)
+
+    if hardware.get("battery"):
+        flags["battery"] = "geekworm"
+    elif flags.get("battery") == "geekworm":
+        flags.pop("battery", None)
+
+    settings["iwr6843"] = bool(hardware.get("iwr"))
+
+    save_settings()
+
+    # The widgets feed the autosave, so they must agree or the next
+    # autosave would put the old values back.
+    try:
+        _apply_settings_to_widgets()
+        update_config_summary()
+    except Exception as error:
+        log(f"Could not refresh Settings after the hardware step: {error}")
+
+    log(
+        "Setup wizard hardware: "
+        + ", ".join(
+            f"{name} {'yes' if hardware.get(key) else 'no'}"
+            for name, key in (
+                ("camera", "camera"), ("battery", "battery"),
+                ("IWR6843", "iwr"),
+            )
+        )
+    )
 
 def load_setup_wizard_state():
     try:
@@ -5341,6 +5399,7 @@ async def open_setup_wizard(start_step=0):
         # becomes REBOOT TO CONTINUE until the Pi has rebooted.
         "reboot_step": saved.get("reboot_step"),
         "results": {},
+        "hardware": saved.get("hardware") or rig_hardware_from_settings(),
     }
 
     if state["reboot_step"] is not None:
@@ -5392,7 +5451,7 @@ async def open_setup_wizard(start_step=0):
         with ui.row().classes("w-full no-wrap"):
             back_button = ui.button(
                 "BACK", icon="chevron_left",
-                on_click=lambda: go(state["step"] - 1),
+                on_click=lambda: go(state["step"] - 1, -1),
             ).props("outline").classes("of-md-btn")
 
             # Step-specific actions sit in the footer so they never
@@ -5418,11 +5477,22 @@ async def open_setup_wizard(start_step=0):
 
         dialog.close()
 
-    def go(step):
+    def step_applies(step):
+        needs = SETUP_WIZARD_HARDWARE_STEPS.get(SETUP_WIZARD_STEPS[step])
+        return needs is None or bool(state["hardware"].get(needs))
+
+    def go(step, direction=1):
         if state["busy"]:
             return
 
-        state["step"] = max(0, min(step, len(SETUP_WIZARD_STEPS) - 1))
+        last = len(SETUP_WIZARD_STEPS) - 1
+        step = max(0, min(step, last))
+
+        # Skip steps for hardware this rig does not have.
+        while 0 < step < last and not step_applies(step):
+            step += direction
+
+        state["step"] = max(0, min(step, last))
         save_setup_wizard_state(step=state["step"], done=False)
         render()
 
@@ -5816,6 +5886,56 @@ async def open_setup_wizard(start_step=0):
             "color=positive" if not has_venv else "outline"
         ).classes("of-md-btn w-full")
 
+    def step_hardware():
+        caption(
+            "Which hardware does this rig have? The wizard skips the "
+            "steps for anything you don't have, and OpenFlight's "
+            "launch settings follow your answers (you can change them "
+            "later in Settings)."
+        )
+
+        status_row(True, "OPS243 radar", "required")
+
+        def toggle(key, value):
+            state["hardware"][key] = bool(value)
+            save_setup_wizard_state(hardware=state["hardware"])
+            apply_rig_hardware(state["hardware"])
+
+        for key, label, hint in (
+            ("camera", "High-speed camera",
+             "OV9281 global-shutter camera for shot replays"),
+            ("battery", "Geekworm UPS battery",
+             "X1202 / X1206 battery board"),
+            ("iwr", "IWR6843 radar",
+             "TI mmWave radar for launch angle"),
+        ):
+            with ui.row().classes("w-full items-center no-wrap gap-2"):
+                ui.switch(
+                    label,
+                    value=bool(state["hardware"].get(key)),
+                    on_change=lambda event, key=key: toggle(key, event.value),
+                ).classes("text-body2")
+
+                ui.label(hint).classes(
+                    "text-caption opacity-60 flex-grow text-right"
+                )
+
+    def step_iwr():
+        caption(
+            "Checks that the IWR6843 answers on its USB serial port "
+            "(ttyUSB*). Stop OpenFlight first, it owns the radar "
+            "while it runs."
+        )
+
+        ui.button(
+            "CHECK IWR6843", icon="radar",
+            on_click=lambda: run_action(
+                lambda: run_check(run_iwr_check, iwr_result_label)
+            ),
+        ).props("color=primary").classes("of-md-btn w-full")
+
+        result_text(state["results"].get(state["step"]))
+
     def step_rolling_buffer():
         caption(
             "Saves rolling buffer mode to the OPS243 radar's memory "
@@ -5917,6 +6037,17 @@ async def open_setup_wizard(start_step=0):
             "Dependencies installed",
         )
 
+        hardware = state["hardware"]
+        status_row(
+            True, "Hardware",
+            ", ".join(["OPS243"] + [
+                name for name, key in (
+                    ("camera", "camera"), ("battery", "battery"),
+                    ("IWR6843", "iwr"),
+                ) if hardware.get(key)
+            ]),
+        )
+
         caption(
             "Reboot so the serial, I2C and driver changes "
             "take effect. After the reboot, start OpenFlight from the "
@@ -5954,8 +6085,9 @@ async def open_setup_wizard(start_step=0):
             ).props("color=warning").classes("of-md-btn")
 
     STEP_BUILDERS = (
-        step_system, step_install, step_deps, step_rolling_buffer,
-        step_camera, step_battery, step_finish,
+        step_system, step_install, step_deps, step_hardware,
+        step_rolling_buffer, step_camera, step_battery, step_iwr,
+        step_finish,
     )
 
     def render():
@@ -5978,7 +6110,9 @@ async def open_setup_wizard(start_step=0):
         else:
             next_button.props("color=primary icon-right=chevron_right")
 
-            if step in (3, 4, 5):
+            if SETUP_WIZARD_STEPS[step] in (
+                "Rolling buffer", "Camera", "Battery", "IWR6843",
+            ):
                 next_button.set_text(
                     "NEXT" if state["results"].get(step) else "SKIP"
                 )
@@ -6010,7 +6144,7 @@ async def open_setup_wizard(start_step=0):
             ui.timer(0.1, lambda: run_action(recheck), once=True)
 
     # Back from the camera driver's reboot: check it straight away.
-    if resumed and state["step"] == 4:
+    if resumed and SETUP_WIZARD_STEPS[state["step"]] == "Camera":
         with action_host:
             ui.timer(
                 1.0,
