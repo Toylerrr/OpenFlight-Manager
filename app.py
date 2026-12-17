@@ -3820,6 +3820,52 @@ def save_widget_values():
 
     return values
 
+def open_in_terminal(command, cwd=None):
+    """Run a command in its own terminal window; True when one opened.
+
+    For steps that need a real terminal: interactive prompts, or a
+    sudo password the manager has no way to ask for.
+    """
+
+    if os.name == "nt":
+        try:
+            subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=child_environment(),
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+            )
+
+            return True
+        except Exception as error:
+            log(f"Could not open a console window: {error}")
+            return False
+
+    for prefix in (
+        ["x-terminal-emulator", "-e"],
+        ["gnome-terminal", "--"],
+        ["konsole", "--hold", "-e"],
+        ["lxterminal", "-e"],
+        ["xterm", "-e"],
+    ):
+        if not shutil.which(prefix[0]):
+            continue
+
+        try:
+            subprocess.Popen(
+                prefix + command,
+                cwd=cwd,
+                env=child_environment(),
+            )
+
+            log(f"Terminal window opened via {prefix[0]}.")
+            return True
+
+        except Exception as error:
+            log(f"Could not launch {prefix[0]}: {error}")
+
+    return False
+
 async def run_full_setup():
     """Launch the full interactive setup in a terminal window.
 
@@ -3862,43 +3908,7 @@ async def run_full_setup():
         + shlex.join(script_args)
     )
 
-    launched = False
-
-    if os.name == "nt":
-        try:
-            subprocess.Popen(
-                command,
-                cwd=SOURCE,
-                env=child_environment(),
-                creationflags=subprocess.CREATE_NEW_CONSOLE,
-            )
-
-            launched = True
-        except Exception as error:
-            log(f"Could not open a console window: {error}")
-    else:
-        for prefix in (
-            ["x-terminal-emulator", "-e"],
-            ["gnome-terminal", "--"],
-            ["konsole", "--hold", "-e"],
-            ["xterm", "-e"],
-        ):
-            if not shutil.which(prefix[0]):
-                continue
-
-            try:
-                subprocess.Popen(
-                    prefix + command,
-                    cwd=SOURCE,
-                    env=child_environment(),
-                )
-
-                log(f"Setup window opened via {prefix[0]}.")
-                launched = True
-                break
-
-            except Exception as error:
-                log(f"Could not launch {prefix[0]}: {error}")
+    launched = open_in_terminal(command, cwd=SOURCE)
 
     if launched:
         log("Answer the prompts in the setup window.")
@@ -4050,6 +4060,889 @@ def setup_stage_from_log(line):
             return stage
 
     return None
+
+# ============================================================
+# System prerequisites (first-run dependency check)
+# ============================================================
+#
+# What a fresh Raspberry Pi OS image needs before OpenFlight's own
+# setup script can succeed: Node.js 22.12+ (NodeSource), the apt
+# build packages, the GPIO UART freed from the login console, I2C
+# for the UPS fuel gauge, and VNC for remote help. Each check reads
+# the system directly (no sudo); FIX runs the same commands as the
+# written install guide.
+
+NODE_MIN_VERSION = (22, 12, 0)
+
+SYSTEM_APT_PACKAGES = ("swig", "liblgpio-dev", "python3-dev")
+
+# Raspberry Pi OS Bookworm ships "chromium-browser"; Trixie-based
+# images renamed it to "chromium". Either one satisfies the check.
+CHROMIUM_PACKAGES = ("chromium-browser", "chromium")
+
+NODESOURCE_SETUP_URL = "https://deb.nodesource.com/setup_22.x"
+
+def _boot_file(name):
+    """The firmware config file: /boot/firmware on Bookworm+."""
+
+    for folder in (Path("/boot/firmware"), Path("/boot")):
+        candidate = folder / name
+
+        if candidate.is_file():
+            return candidate
+
+    return None
+
+def _config_txt_value(key):
+    """Last uncommented `key=value` in config.txt, or None."""
+
+    path = _boot_file("config.txt")
+
+    if path is None:
+        return None
+
+    value = None
+
+    try:
+        for raw in path.read_text(errors="replace").splitlines():
+            line = raw.split("#", 1)[0].strip()
+
+            if line.startswith(key + "="):
+                value = line.split("=", 1)[1].strip()
+
+    except OSError:
+        return None
+
+    return value
+
+def _config_i2c_enabled():
+    """True when config.txt turns on the header I2C (i2c_arm).
+
+    Same rule as raspi-config's get_i2c: a dtparam line may list
+    several parameters (dtparam=i2c_arm=on,spi=on), and a bare
+    `i2c_arm` means on.
+    """
+
+    path = _boot_file("config.txt")
+
+    if path is None:
+        return False
+
+    enabled = False
+
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return False
+
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip()
+
+        for prefix in ("dtparam=", "device_tree_param="):
+            if not line.startswith(prefix):
+                continue
+
+            for part in line[len(prefix):].split(","):
+                name, _, value = part.strip().partition("=")
+
+                if name in ("i2c_arm", "i2c"):
+                    enabled = value.strip().lower() in (
+                        "", "on", "true", "yes", "1",
+                    )
+
+    return enabled
+
+def _dpkg_installed(package):
+    """True/False when dpkg can tell, None without dpkg."""
+
+    if not shutil.which("dpkg-query"):
+        return None
+
+    try:
+        result = subprocess.run(
+            ["dpkg-query", "-W", "-f=${Status}", package],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except Exception:
+        return None
+
+    return result.returncode == 0 and "install ok installed" in result.stdout
+
+def _node_version():
+    """(version tuple, text) of `node -v`, or (None, reason)."""
+
+    node = shutil.which("node")
+
+    if not node:
+        return None, "not installed"
+
+    try:
+        result = subprocess.run(
+            [node, "-v"],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except Exception as error:
+        return None, f"could not run node: {error}"
+
+    text = (result.stdout or "").strip()
+    match = re.match(r"v?(\d+)\.(\d+)\.(\d+)", text)
+
+    if not match:
+        return None, text or "no version reported"
+
+    return tuple(int(part) for part in match.groups()), text
+
+def _service_enabled(*units):
+    """True when any of the systemd units is enabled."""
+
+    if not shutil.which("systemctl"):
+        return None
+
+    for unit in units:
+        try:
+            result = subprocess.run(
+                ["systemctl", "is-enabled", unit],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
+            )
+        except Exception:
+            continue
+
+        if result.stdout.strip() in ("enabled", "enabled-runtime", "static"):
+            return True
+
+    return False
+
+def system_checks():
+    """Check every system prerequisite. Blocking; run in a thread.
+
+    Returns a list of dicts: key, label, ok (True, False, or None
+    when the check does not apply on this machine), detail.
+    """
+
+    checks = []
+
+    def add(key, label, ok, detail):
+        checks.append({
+            "key": key, "label": label, "ok": ok, "detail": detail,
+        })
+
+    on_linux = sys.platform.startswith("linux")
+
+    # Node.js
+    version, text = _node_version()
+    minimum = ".".join(str(part) for part in NODE_MIN_VERSION)
+
+    if version is None:
+        add("node", "Node.js", False, f"{text} (needs v{minimum} or later)")
+    elif version < NODE_MIN_VERSION:
+        add("node", "Node.js", False, f"{text} is too old (needs v{minimum}+)")
+    else:
+        add("node", "Node.js", True, text)
+
+    # apt packages
+    for package in SYSTEM_APT_PACKAGES:
+        state = _dpkg_installed(package) if on_linux else None
+
+        add(
+            f"apt:{package}", package, state,
+            {True: "installed", False: "missing",
+             None: "not checked (no dpkg)"}[state],
+        )
+
+    chromium_states = [
+        _dpkg_installed(package) if on_linux else None
+        for package in CHROMIUM_PACKAGES
+    ]
+
+    if any(chromium_states):
+        chromium_ok, chromium_text = True, "installed"
+    elif shutil.which("chromium-browser") or shutil.which("chromium"):
+        chromium_ok, chromium_text = True, "found on PATH"
+    elif all(state is None for state in chromium_states):
+        chromium_ok, chromium_text = None, "not checked (no dpkg)"
+    else:
+        chromium_ok, chromium_text = False, "missing"
+
+    add("apt:chromium", "Chromium browser", chromium_ok, chromium_text)
+
+    # Raspberry Pi interfaces (read straight from the boot files)
+    cmdline = _boot_file("cmdline.txt")
+
+    if cmdline is None:
+        add("serial_cons", "Serial login console off", None,
+            "not a Raspberry Pi (no cmdline.txt)")
+    else:
+        try:
+            console_on = bool(re.search(
+                r"console=(serial0|ttyAMA0|ttyS0)",
+                cmdline.read_text(errors="replace"),
+            ))
+        except OSError:
+            console_on = None
+
+        add(
+            "serial_cons", "Serial login console off",
+            None if console_on is None else not console_on,
+            {True: "console is using the radar UART",
+             False: "off", None: "could not read cmdline.txt"}[console_on],
+        )
+
+    if _boot_file("config.txt") is None:
+        add("serial_hw", "Serial port hardware on", None,
+            "not a Raspberry Pi (no config.txt)")
+        add("i2c", "I2C interface on", None,
+            "not a Raspberry Pi (no config.txt)")
+    else:
+        uart = _config_txt_value("enable_uart")
+        add(
+            "serial_hw", "Serial port hardware on", uart == "1",
+            "on" if uart == "1" else "off (enable_uart is not 1)",
+        )
+
+        i2c = _config_i2c_enabled()
+        add(
+            "i2c", "I2C interface on", i2c,
+            "on" if i2c else "off (needed for the UPS battery)",
+        )
+
+    if shutil.which("raspi-config") or cmdline is not None:
+        vnc = _service_enabled("wayvnc.service", "vncserver-x11-serviced.service")
+        add(
+            "vnc", "VNC on", vnc,
+            {True: "on", False: "off",
+             None: "not checked (no systemd)"}[vnc],
+        )
+    else:
+        add("vnc", "VNC on", None, "not a Raspberry Pi")
+
+    return checks
+
+def system_checks_failing(checks):
+    return [check for check in checks if check["ok"] is False]
+
+# Interface changes only apply after a reboot.
+REBOOT_CHECK_KEYS = ("serial_cons", "serial_hw", "i2c", "vnc")
+
+def system_fix_script(checks):
+    """Bash that fixes the failing checks, the install guide's way."""
+
+    failing = {check["key"] for check in system_checks_failing(checks)}
+
+    lines = ["set -e"]
+
+    if "node" in failing:
+        lines.append(
+            f"curl -fsSL {NODESOURCE_SETUP_URL} | sudo -E bash -"
+        )
+
+    packages = [
+        package for package in SYSTEM_APT_PACKAGES
+        if f"apt:{package}" in failing
+    ]
+
+    if "node" in failing:
+        packages.append("nodejs")
+
+    if packages or "apt:chromium" in failing:
+        lines.append("sudo apt-get update")
+
+        install = "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y " \
+            + " ".join(packages)
+
+        if "apt:chromium" in failing:
+            # Pick whichever chromium package this release carries.
+            lines.append(
+                "if apt-cache show chromium-browser >/dev/null 2>&1; "
+                "then CHROMIUM=chromium-browser; else CHROMIUM=chromium; fi"
+            )
+            install += ' "$CHROMIUM"'
+
+        lines.append(install)
+
+    if "node" in failing:
+        lines.append("node -v")
+
+    raspi = {
+        "serial_cons": "do_serial_cons 1",
+        "serial_hw": "do_serial_hw 0",
+        "vnc": "do_vnc 0",
+        "i2c": "do_i2c 0",
+    }
+
+    for key, command in raspi.items():
+        if key in failing:
+            lines.append(f"sudo raspi-config nonint {command}")
+
+    lines.append('echo "System prerequisites done."')
+
+    return "\n".join(lines)
+
+def _sudo_without_password():
+    if not shutil.which("sudo"):
+        return False
+
+    try:
+        return subprocess.run(
+            ["sudo", "-n", "true"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        ).returncode == 0
+    except Exception:
+        return False
+
+async def fix_system_prerequisites(checks):
+    """Fix the failing checks. Returns "done", "failed" or "terminal".
+
+    Raspberry Pi OS gives the desktop user passwordless sudo, so the
+    fix normally runs in-app behind a progress modal. When sudo asks
+    for a password the same script opens in a terminal instead.
+    """
+
+    script = system_fix_script(checks)
+
+    log("Fixing system prerequisites:")
+
+    for line in script.splitlines()[1:-1]:
+        log("  " + line)
+
+    if not await asyncio.to_thread(_sudo_without_password):
+        command = hold_open_wrapper([bash_executable(), "-c", script])
+
+        if open_in_terminal(command, cwd=Path.home()):
+            notify(
+                "Enter your password in the terminal window, then "
+                "tap RECHECK when it finishes.",
+                type="info",
+            )
+            return "terminal"
+
+        notify(
+            "sudo needs a password and no terminal is available. "
+            "Run the commands in the Logs tab by hand.",
+            type="warning",
+            timeout=0,
+            close_button="Dismiss",
+        )
+        return "failed"
+
+    modal = ui.dialog().props("persistent").style(
+        "width: min(90vw, 480px)"
+    )
+
+    with modal, ui.card().classes("of-qr-card"):
+        with ui.row().classes("w-full justify-center"):
+            ui.spinner("dots", size="lg")
+
+        ui.label("Installing system prerequisites").classes(
+            "of-section text-subtitle1 font-bold"
+        )
+
+        ui.label(
+            "apt downloads can take several minutes. "
+            "Please leave this window open."
+        ).classes("text-caption opacity-60")
+
+    modal.open()
+
+    try:
+        success, _ = await run_command(
+            [bash_executable(), "-c", script],
+            cwd=Path.home(),
+            timeout=1800,
+        )
+    finally:
+        modal.close()
+
+    if success:
+        notify("System prerequisites installed.", type="positive")
+        return "done"
+
+    notify(
+        "Fixing the system failed. Check logs.",
+        type="negative",
+        timeout=0,
+        close_button="Dismiss",
+    )
+    return "failed"
+
+# ============================================================
+# First-run setup wizard
+# ============================================================
+#
+# Walks a fresh rig through the written install guide in order:
+# system check, install, setup (deps), rolling buffer, camera,
+# battery, reboot. It opens by itself on the first launch of a rig
+# without OpenFlight, and any time from the Install tab. Its state
+# lives in its own file so it stays per rig (exports, QR shares and
+# profiles never carry it).
+
+SETUP_WIZARD_MARKER = CONFIG / "setup_wizard_done"
+
+SETUP_WIZARD_STEPS = (
+    "System check",
+    "Install OpenFlight",
+    "Install dependencies",
+    "Rolling buffer",
+    "Camera",
+    "Battery",
+    "Finish",
+)
+
+def setup_wizard_seen():
+    return SETUP_WIZARD_MARKER.exists()
+
+def mark_setup_wizard_seen():
+    try:
+        SETUP_WIZARD_MARKER.parent.mkdir(parents=True, exist_ok=True)
+        SETUP_WIZARD_MARKER.write_text(datetime.now().isoformat())
+    except OSError as error:
+        log(f"Could not save the setup wizard state: {error}")
+
+async def maybe_open_setup_wizard():
+    """Open the wizard on a rig's first launch without OpenFlight."""
+
+    if setup_wizard_seen() or is_installed():
+        return
+
+    log("First launch without OpenFlight: opening the setup wizard.")
+    await open_setup_wizard()
+
+async def open_setup_wizard(start_step=0):
+    """The first-run setup wizard dialog."""
+
+    state = {
+        "step": start_step,
+        "checks": None,
+        "busy": False,
+        "reboot_needed": False,
+        "results": {},
+    }
+
+    dialog = ui.dialog().props("persistent maximized")
+
+    with dialog, ui.card().classes("of-wizard w-full h-full column no-wrap"):
+        with ui.row().classes("w-full items-center no-wrap"):
+            ui.icon("rocket_launch").classes("text-primary text-h5")
+
+            title = ui.label("").classes(
+                "of-section text-subtitle1 font-bold flex-grow"
+            )
+
+            ui.button(
+                icon="close",
+                on_click=lambda: close(),
+            ).props("flat round").tooltip(
+                "Close. Reopen it from the Install tab."
+            )
+
+        progress = ui.linear_progress(
+            value=0, show_value=False,
+        ).props("rounded color=primary")
+
+        body_host = ui.column().classes("w-full gap-2 no-wrap").style(
+            "overflow-y: auto; flex: 1 1 0; min-height: 0"
+        )
+
+        # Nested dialogs (install progress, rolling buffer wizard)
+        # are created here, outside the body that is rebuilt on
+        # every step, so a rebuild never deletes an open one.
+        action_host = ui.element("div").classes("hidden")
+
+        with ui.row().classes("w-full no-wrap"):
+            back_button = ui.button(
+                "BACK", icon="chevron_left",
+                on_click=lambda: go(state["step"] - 1),
+            ).props("outline").classes("of-md-btn")
+
+            # Step-specific actions sit in the footer so they never
+            # scroll out of reach on the 7-inch screen.
+            footer_host = ui.row().classes(
+                "flex-grow justify-center no-wrap gap-2"
+            )
+
+            next_button = ui.button(
+                "NEXT",
+                on_click=lambda: go(state["step"] + 1),
+            ).props("color=primary icon-right=chevron_right").classes(
+                "of-md-btn"
+            )
+
+    def close():
+        mark_setup_wizard_seen()
+        dialog.close()
+
+    def go(step):
+        if state["busy"]:
+            return
+
+        state["step"] = max(0, min(step, len(SETUP_WIZARD_STEPS) - 1))
+        render()
+
+    async def run_action(action):
+        """Run a step action without letting the operator move on."""
+
+        if state["busy"]:
+            return None
+
+        state["busy"] = True
+        back_button.disable()
+        next_button.disable()
+
+        try:
+            with action_host:
+                return await action()
+        finally:
+            state["busy"] = False
+            back_button.enable()
+            next_button.enable()
+            render()
+
+    def status_row(ok, text, detail=""):
+        icon, color = {
+            True: ("check_circle", "text-positive"),
+            False: ("error", "text-negative"),
+            None: ("remove_circle_outline", "opacity-50"),
+        }[ok]
+
+        with ui.row().classes("w-full items-center no-wrap gap-2"):
+            ui.icon(icon, size="sm").classes(color)
+            ui.label(text).classes("text-body2")
+
+            if detail:
+                ui.label(detail).classes(
+                    "text-caption opacity-60 flex-grow text-right"
+                )
+
+    def caption(text):
+        ui.label(text).classes("text-caption opacity-60")
+
+    def result_text(text):
+        if text:
+            ui.label(text).classes("text-caption of-footer").style(
+                "white-space: pre-wrap; width: 100%;"
+            )
+
+    async def recheck():
+        state["checks"] = await asyncio.to_thread(system_checks)
+
+        failing = system_checks_failing(state["checks"])
+
+        log(
+            "System check: "
+            + (", ".join(c["label"] for c in failing) + " need attention"
+               if failing else "all prerequisites found")
+        )
+
+    async def fix_all():
+        checks = state["checks"] or []
+
+        if any(
+            check["key"] in REBOOT_CHECK_KEYS
+            for check in system_checks_failing(checks)
+        ):
+            state["reboot_needed"] = True
+
+        outcome = await fix_system_prerequisites(checks)
+
+        if outcome != "terminal":
+            await recheck()
+
+    async def run_check(action, label):
+        """Run one hardware check and keep its report for the step."""
+
+        label.set_text("")
+        await action()
+        state["results"][state["step"]] = (
+            label.text or "No report. See the notification or Logs."
+        )
+
+    # --------------------------------------------------------
+    # Steps
+    # --------------------------------------------------------
+
+    def step_system():
+        caption(
+            "These are what the OpenFlight install needs from the "
+            "Raspberry Pi itself. FIX ALL runs the same commands as "
+            "the install guide (apt, NodeSource, raspi-config)."
+        )
+
+        checks = state["checks"]
+
+        if checks is None:
+            with ui.row().classes("w-full justify-center"):
+                ui.spinner("dots", size="lg")
+
+            return
+
+        with ui.element("div").classes("w-full").style(
+            "display: grid; grid-template-columns: 1fr 1fr; "
+            "column-gap: 24px; row-gap: 2px"
+        ):
+            for check in checks:
+                status_row(check["ok"], check["label"], check["detail"])
+
+        failing = system_checks_failing(checks)
+
+        with footer_host:
+            ui.button(
+                "RECHECK", icon="refresh",
+                on_click=lambda: run_action(recheck),
+            ).props("outline").classes("of-md-btn")
+
+            if failing:
+                ui.button(
+                    f"FIX ALL ({len(failing)})", icon="build",
+                    on_click=lambda: run_action(fix_all),
+                ).props("color=warning").classes("of-md-btn")
+
+        if failing:
+            caption(
+                "Serial, I2C and VNC changes take effect after the "
+                "reboot at the end of this wizard."
+            )
+        else:
+            status_row(True, "Everything the install needs is here.")
+
+    def step_install():
+        if is_installed():
+            info = git_info()
+            branch = info.get("branch") if isinstance(info, dict) else None
+
+            status_row(
+                True, "OpenFlight is installed",
+                f"branch {branch}" if branch else str(SOURCE),
+            )
+            caption(
+                "To switch branches or update, use the Install tab "
+                "after the wizard."
+            )
+            return
+
+        caption(
+            "Downloads OpenFlight from the configured repository into "
+            f"{SOURCE}. Use the main branch unless you were told "
+            "otherwise."
+        )
+
+        branch_field = ui.input(
+            "Git branch",
+            value=branch_input.value or settings.get("branch") or "main",
+            placeholder="main",
+        ).classes("w-full")
+
+        async def install():
+            branch_input.set_value(branch_field.value or "main")
+            await install_openflight()
+
+        ui.button(
+            "INSTALL", icon="download",
+            on_click=lambda: run_action(install),
+        ).props("color=positive").classes("of-md-btn w-full")
+
+    def step_deps():
+        if not is_installed():
+            status_row(False, "Install OpenFlight first (previous step).")
+            return
+
+        has_venv = server_python() is not None
+
+        status_row(
+            has_venv,
+            "Python environment found" if has_venv
+            else "Dependencies not installed yet",
+        )
+
+        node_check = next(
+            (c for c in state["checks"] or [] if c["key"] == "node"),
+            None,
+        )
+
+        if node_check and node_check["ok"] is False:
+            status_row(
+                False, "Node.js is missing or too old",
+                "fix it on the System check step first",
+            )
+
+        caption(
+            "Runs OpenFlight's setup script (dependencies only): "
+            "Python packages, the web UI build and a test run. It "
+            "takes several minutes."
+        )
+
+        ui.button(
+            "RUN SETUP (DEPS)" if not has_venv else "RUN SETUP AGAIN",
+            icon="inventory",
+            on_click=lambda: run_action(install_dependencies),
+        ).props(
+            "color=positive" if not has_venv else "outline"
+        ).classes("of-md-btn w-full")
+
+    def step_rolling_buffer():
+        caption(
+            "Saves rolling buffer mode to the OPS243 radar's memory "
+            "and verifies hardware triggers. Power cycle the radar "
+            "board when the wizard asks."
+        )
+
+        ui.button(
+            "OPEN ROLLING BUFFER WIZARD", icon="auto_fix_high",
+            on_click=lambda: run_action(start_ops_wizard),
+        ).props("color=primary").classes("of-md-btn w-full")
+
+        ui.button(
+            "CHECK RADAR", icon="sensors",
+            on_click=lambda: run_action(
+                lambda: run_check(run_ops_check, ops_result_label)
+            ),
+        ).props("outline").classes("of-md-btn w-full")
+
+        result_text(state["results"].get(state["step"]))
+
+    def step_camera():
+        caption(
+            "Confirms the high-speed camera driver is installed and "
+            "loaded, and that the sensor is detected. A driver that "
+            "is installed but not loaded is fixed by the reboot at "
+            "the end."
+        )
+
+        ui.button(
+            "CHECK CAMERA DRIVER", icon="camera",
+            on_click=lambda: run_action(
+                lambda: run_check(run_camera_check, camera_result_label)
+            ),
+        ).props("color=primary").classes("of-md-btn w-full")
+
+        result_text(state["results"].get(state["step"]))
+
+    def step_battery():
+        caption(
+            "Reads the Geekworm UPS fuel gauge over I2C. Skip this "
+            "step if your rig has no UPS."
+        )
+
+        ui.button(
+            "CHECK BATTERY", icon="battery_charging_full",
+            on_click=lambda: run_action(
+                lambda: run_check(run_battery_check, battery_result_label)
+            ),
+        ).props("color=primary").classes("of-md-btn w-full")
+
+        result_text(state["results"].get(state["step"]))
+
+    def step_finish():
+        checks = state["checks"] or []
+        failing = system_checks_failing(checks)
+
+        status_row(
+            not failing if checks else None,
+            "System prerequisites",
+            f"{len(failing)} need attention" if failing
+            else ("ready" if checks else "not checked"),
+        )
+        status_row(is_installed(), "OpenFlight installed")
+        status_row(
+            server_python() is not None if is_installed() else False,
+            "Dependencies installed",
+        )
+
+        caption(
+            "Reboot so the serial, I2C, VNC and camera driver changes "
+            "take effect. After the reboot, start OpenFlight from the "
+            "Dashboard."
+            if state["reboot_needed"] else
+            "A reboot is recommended after a first install so every "
+            "driver and interface change takes effect."
+        )
+
+        async def reboot():
+            if not await confirm_action(
+                "Reboot the Raspberry Pi now?", "REBOOT",
+            ):
+                return
+
+            mark_setup_wizard_seen()
+            log("Rebooting after the setup wizard.")
+
+            ok, _ = await run_command(["systemctl", "reboot"], timeout=30)
+
+            if not ok:
+                ok, _ = await run_command(
+                    ["sudo", "-n", "reboot"], timeout=30,
+                )
+
+            if not ok:
+                notify(
+                    "Could not reboot. Reboot from the desktop menu.",
+                    type="warning",
+                )
+
+        with footer_host:
+            ui.button(
+                "DONE", icon="check",
+                on_click=close,
+            ).props("outline").classes("of-md-btn")
+
+            ui.button(
+                "REBOOT NOW", icon="restart_alt",
+                on_click=lambda: run_action(reboot),
+            ).props("color=warning").classes("of-md-btn")
+
+    STEP_BUILDERS = (
+        step_system, step_install, step_deps, step_rolling_buffer,
+        step_camera, step_battery, step_finish,
+    )
+
+    def render():
+        step = state["step"]
+        total = len(SETUP_WIZARD_STEPS)
+
+        _safe_set(
+            title,
+            f"Setup wizard · {step + 1} of {total}: "
+            f"{SETUP_WIZARD_STEPS[step]}",
+        )
+        progress.set_value((step + 1) / total)
+
+        back_button.set_visibility(step > 0)
+        next_button.set_visibility(step < total - 1)
+
+        if step in (3, 4, 5):
+            next_button.set_text(
+                "NEXT" if state["results"].get(step) else "SKIP"
+            )
+        else:
+            next_button.set_text("NEXT")
+
+        body_host.clear()
+        footer_host.clear()
+
+        with body_host:
+            STEP_BUILDERS[step]()
+
+    render()
+    dialog.open()
+
+    # First check runs once the dialog is up; the timer lives in
+    # action_host so a body rebuild cannot delete it mid-check.
+    if state["checks"] is None:
+        with action_host:
+            ui.timer(0.1, lambda: run_action(recheck), once=True)
 
 # ============================================================
 # OpenFlight configuration
@@ -8723,6 +9616,7 @@ def build_ui():
             ui.timer(5.0, check_update, once=True)
             ui.timer(900.0, check_update)
             ui.timer(3.0, refresh_battery_icon, once=True)
+            ui.timer(1.5, maybe_open_setup_wizard, once=True)
             ui.timer(120.0, refresh_battery_icon)
 
 
@@ -8853,6 +9747,19 @@ def build_ui():
             ui.label("FIRST-TIME SETUP ORDER").classes(
                 "of-section text-subtitle1 font-bold"
             )
+
+            ui.button(
+                "SETUP WIZARD",
+                icon="rocket_launch",
+                on_click=lambda: open_setup_wizard(),
+            ).props("color=primary").classes("of-md-btn w-full")
+
+            ui.label(
+                "Walks a new rig through every step below in order, "
+                "starting with a check of the system dependencies "
+                "(Node.js, apt packages, serial, I2C, VNC) and ending "
+                "with a reboot."
+            ).classes("text-caption opacity-60")
 
             ui.label(
                 "1) INSTALL the repo and 2) RUN SETUP (DEPS) above, "
