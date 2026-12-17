@@ -25,6 +25,20 @@ On first run the manager sets itself up so it starts the same way every time:
 - It creates a launcher on the Desktop and in the applications menu if either is missing.
 - If **Start the Control Center on boot** is on (Settings → Startup), it points the autostart entry at the installed copy.
 
+### Setup wizard
+
+On the first launch of a rig without OpenFlight, the **Setup wizard** opens and walks through the install in order. Reopen it any time from the Install tab.
+
+1. **System check:** Node.js 22.12 or later, `swig`, `liblgpio-dev`, `python3-dev`, Chromium, serial login console off, serial hardware on, I2C on and VNC on. **FIX ALL** runs the same commands as the written install guide (NodeSource, `apt`, `raspi-config`). If `sudo` needs a password, the Manager asks for it.
+2. **Install OpenFlight** from the chosen branch (main by default).
+3. **Install dependencies** (Run Setup).
+4. **Rolling buffer** wizard for the OPS243.
+5. **Camera:** install the high-speed driver, then check it.
+6. **Battery:** Geekworm UPS setup and check. Skip it on rigs without a UPS.
+7. **Finish** and reboot so serial, I2C, VNC and driver changes take effect.
+
+![Setup wizard system check](docs/screenshots/setup-wizard.png)
+
 ## Features
 
 | Tab | What it does |
