@@ -4256,6 +4256,15 @@ async def update_openflight():
         cwd=SOURCE,
     )
 
+    # Installs clone with --single-branch, which limits the fetch
+    # refspec to that one branch: without widening it, `git fetch`
+    # never sees any other branch and a switch always failed.
+    await run_command(
+        ["git", "config", "remote.origin.fetch",
+         "+refs/heads/*:refs/remotes/origin/*"],
+        cwd=SOURCE,
+    )
+
     # Fetch remote branches and tags.
     success, _ = await run_command(
         [
@@ -4270,6 +4279,8 @@ async def update_openflight():
 
     if not success:
         log("Git fetch failed.")
+        notify("Could not reach the repository. Check logs.",
+               type="negative")
         refresh_status()
         return
 
@@ -4286,6 +4297,8 @@ async def update_openflight():
 
     if not success:
         log(f"Remote branch does not exist: {branch}")
+        notify(f"Branch '{branch}' does not exist on the repository.",
+               type="negative")
         refresh_status()
         return
 
@@ -4328,8 +4341,17 @@ async def update_openflight():
 
         if not success:
             log("Could not switch branches.")
+            notify(
+                f"Could not switch to '{branch}': the checkout has local "
+                "changes in the way. Check logs.",
+                type="negative",
+                timeout=0,
+                close_button="Dismiss",
+            )
             refresh_status()
             return
+
+        log(f"Switched branch: {current_branch} -> {branch}")
 
     # Fast-forward only. Never force-overwrite local commits.
     success, _ = await run_command(
@@ -4351,10 +4373,26 @@ async def update_openflight():
         log(f"Commit: {info['commit']}")
         log(f"Tag: {info['tag']}")
 
-        notify(
-            f"Updated to {info['short_commit']}",
-            type="positive",
-        )
+        if info["branch"] != branch:
+            notify(
+                f"Still on '{info['branch']}', not '{branch}'. "
+                "Check logs.",
+                type="negative",
+            )
+        elif current_branch != branch:
+            # Each branch can pin different Python/Node packages.
+            notify(
+                f"Switched to {branch} ({info['short_commit']}). Run "
+                "RUN SETUP (DEPS) so the dependencies match it.",
+                type="positive",
+                timeout=0,
+                close_button="OK",
+            )
+        else:
+            notify(
+                f"Updated {branch} to {info['short_commit']}",
+                type="positive",
+            )
     else:
         log("Update failed or could not fast-forward.")
 
@@ -11161,84 +11199,86 @@ def build_ui():
 
             ui.separator()
 
-            ui.label("FIRST-TIME SETUP ORDER").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            ui.button(
-                "SETUP WIZARD",
-                icon="rocket_launch",
-                on_click=lambda: open_setup_wizard(),
-            ).props("color=primary").classes("of-md-btn w-full")
-
-            ui.label(
-                "Walks a new rig through every step below in order, "
-                "starting with a check of the system dependencies "
-                "(Node.js, apt packages, serial, I2C) and ending "
-                "with a reboot."
-            ).classes("text-caption opacity-60")
-
-            ui.label(
-                "1) INSTALL the repo and 2) RUN SETUP (DEPS) above, "
-                "then finish with the steps below."
-            ).classes("text-caption opacity-60")
-
-            ui.button(
-                "3. OPS ROLLING BUFFER WIZARD",
-                icon="auto_fix_high",
-                on_click=start_ops_wizard,
-            ).classes("of-md-btn w-full")
-
-            ui.label(
-                "Saves rolling buffer mode to the radar's persistent "
-                "memory (power cycle the board when prompted), then "
-                "verifies hardware triggers with live I/Q checks. "
-                "Talks to the radar directly over serial - stop "
-                "OpenFlight first, it owns the radar."
-            ).classes("text-caption opacity-60")
-
-            ui.button(
-                "4. INSTALL CAMERA DRIVER",
-                icon="memory",
-                on_click=install_camera_driver,
-            ).classes("of-md-btn w-full")
-
-            ui.label(
-                "Builds and installs OpenFlight's high-speed OV9281 "
-                "driver for the running kernel. Asks for your password "
-                "(sudo) and needs a reboot afterwards."
-            ).classes("text-caption opacity-60")
-
-            ui.button(
-                "5. CHECK CAMERA DRIVER",
-                icon="camera",
-                on_click=run_camera_check,
-            ).classes("of-md-btn w-full")
-
-            ui.label(
-                "Confirms the high-speed camera driver and sensor are "
-                "ready for capture."
-            ).classes("text-caption opacity-60")
-
-            with ui.row().classes("w-full no-wrap"):
-                ui.button(
-                    "6. SET UP GEEKWORM BATTERY",
-                    icon="battery_charging_full",
-                    on_click=setup_geekworm_battery,
-                ).classes("of-md-btn flex-grow")
+            # Set-once steps, folded away so the everyday branch and
+            # UPDATE controls above stay in view.
+            with ui.expansion(
+                "First-time setup order", icon="checklist", value=False,
+            ).classes("w-full"):
 
                 ui.button(
-                    "VERIFY",
-                    icon="fact_check",
-                    on_click=verify_geekworm_battery,
-                ).props("outline").classes("of-md-btn")
+                    "SETUP WIZARD",
+                    icon="rocket_launch",
+                    on_click=lambda: open_setup_wizard(),
+                ).props("color=primary").classes("of-md-btn w-full")
 
-            ui.label(
-                "Only for a Geekworm X1202/X1206 UPS. Configures I2C, the "
-                "battery overlay and the Pi 5 power settings (asks for "
-                "your password if sudo needs one), then checks the setup "
-                "automatically after the reboot."
-            ).classes("text-caption opacity-60")
+                ui.label(
+                    "Walks a new rig through every step below in order, "
+                    "starting with a check of the system dependencies "
+                    "(Node.js, apt packages, serial, I2C) and ending "
+                    "with a reboot."
+                ).classes("text-caption opacity-60")
+
+                ui.label(
+                    "1) INSTALL the repo and 2) RUN SETUP (DEPS) above, "
+                    "then finish with the steps below."
+                ).classes("text-caption opacity-60")
+
+                ui.button(
+                    "3. OPS ROLLING BUFFER WIZARD",
+                    icon="auto_fix_high",
+                    on_click=start_ops_wizard,
+                ).classes("of-md-btn w-full")
+
+                ui.label(
+                    "Saves rolling buffer mode to the radar's persistent "
+                    "memory (power cycle the board when prompted), then "
+                    "verifies hardware triggers with live I/Q checks. "
+                    "Talks to the radar directly over serial - stop "
+                    "OpenFlight first, it owns the radar."
+                ).classes("text-caption opacity-60")
+
+                ui.button(
+                    "4. INSTALL CAMERA DRIVER",
+                    icon="memory",
+                    on_click=install_camera_driver,
+                ).classes("of-md-btn w-full")
+
+                ui.label(
+                    "Builds and installs OpenFlight's high-speed OV9281 "
+                    "driver for the running kernel. Asks for your password "
+                    "(sudo) and needs a reboot afterwards."
+                ).classes("text-caption opacity-60")
+
+                ui.button(
+                    "5. CHECK CAMERA DRIVER",
+                    icon="camera",
+                    on_click=run_camera_check,
+                ).classes("of-md-btn w-full")
+
+                ui.label(
+                    "Confirms the high-speed camera driver and sensor are "
+                    "ready for capture."
+                ).classes("text-caption opacity-60")
+
+                with ui.row().classes("w-full no-wrap"):
+                    ui.button(
+                        "6. SET UP GEEKWORM BATTERY",
+                        icon="battery_charging_full",
+                        on_click=setup_geekworm_battery,
+                    ).classes("of-md-btn flex-grow")
+
+                    ui.button(
+                        "VERIFY",
+                        icon="fact_check",
+                        on_click=verify_geekworm_battery,
+                    ).props("outline").classes("of-md-btn")
+
+                ui.label(
+                    "Only for a Geekworm X1202/X1206 UPS. Configures I2C, the "
+                    "battery overlay and the Pi 5 power settings (asks for "
+                    "your password if sudo needs one), then checks the setup "
+                    "automatically after the reboot."
+                ).classes("text-caption opacity-60")
 
             install_version_widgets.update(
                 create_version_panel()
