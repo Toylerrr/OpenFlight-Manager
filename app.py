@@ -4856,6 +4856,94 @@ def _service_enabled(*units):
 
     return False
 
+VNC_UNITS = (
+    "wayvnc.service",                 # Bookworm+ Wayland desktops
+    "wayvnc-control.service",
+    "vncserver-x11-serviced.service",  # RealVNC on X11
+    "vncserver-virtuald.service",
+)
+
+VNC_PROCESSES = ("wayvnc", "vncserver-x11-core", "vncserver-x11", "Xvnc",
+                 "x11vnc")
+
+def _vnc_listening(port=5900):
+    """True when something accepts connections on the VNC port."""
+
+    for host in ("127.0.0.1", "::1"):
+        try:
+            with socket.create_connection((host, port), timeout=0.5):
+                return True
+        except OSError:
+            continue
+
+    return False
+
+def _vnc_process_running():
+    """True when a known VNC server process runs (reads /proc)."""
+
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return False
+
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+
+        try:
+            with open(f"/proc/{entry}/comm") as handle:
+                name = handle.read().strip()
+        except OSError:
+            continue
+
+        if name in VNC_PROCESSES:
+            return True
+
+    return False
+
+def _vnc_state():
+    """(on, detail) for remote desktop access.
+
+    Running beats configured: a VNC server listening on 5900 or a
+    VNC process means on, whichever desktop or VNC flavour put it
+    there. Otherwise an enabled systemd unit (system or user) means
+    it comes up after the reboot.
+    """
+
+    if _vnc_listening():
+        return True, "on (port 5900)"
+
+    if _vnc_process_running():
+        return True, "on (server running)"
+
+    enabled = _service_enabled(*VNC_UNITS)
+
+    if not enabled and shutil.which("systemctl"):
+        for unit in VNC_UNITS:
+            try:
+                result = subprocess.run(
+                    ["systemctl", "--user", "is-enabled", unit],
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    timeout=10,
+                )
+            except Exception:
+                continue
+
+            if result.stdout.strip() in ("enabled", "static"):
+                enabled = True
+                break
+
+    if enabled:
+        return True, "on after reboot (service enabled)"
+
+    if enabled is None:
+        return None, "not checked (no systemd)"
+
+    return False, "off"
+
 def system_checks():
     """Check every system prerequisite. Blocking; run in a thread.
 
@@ -4951,13 +5039,8 @@ def system_checks():
         )
 
     if shutil.which("raspi-config") or cmdline is not None:
-        vnc = _service_enabled("wayvnc.service", "vncserver-x11-serviced.service")
-        add(
-            "vnc", "VNC on (optional)", vnc,
-            {True: "on", False: "off",
-             None: "not checked (no systemd)"}[vnc],
-            optional=True,
-        )
+        vnc, vnc_how = _vnc_state()
+        add("vnc", "VNC on (optional)", vnc, vnc_how, optional=True)
     else:
         add("vnc", "VNC on (optional)", None, "not a Raspberry Pi",
             optional=True)
