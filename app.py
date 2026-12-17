@@ -3603,8 +3603,12 @@ async def _ask_sudo_password(why="This step needs sudo."):
 
         error["text"] = "That password was not accepted. Try again."
 
-async def install_camera_driver():
-    """Build and install the high-speed OV9281 driver with sudo."""
+async def install_camera_driver(offer=True):
+    """Build and install the high-speed OV9281 driver with sudo.
+
+    True once installed. offer=False leaves the reboot to the caller
+    (the setup wizard gates its next step on it).
+    """
 
     if os.name == "nt" or not sys.platform.startswith("linux"):
         notify("The camera driver installs on the Raspberry Pi only.",
@@ -3684,11 +3688,16 @@ async def install_camera_driver():
 
     log("Camera driver installed. A reboot is needed.")
 
+    if not offer:
+        return True
+
     await offer_reboot(
         "Camera driver installed",
         "Reboot the Pi to load the new driver, then run "
         "CHECK CAMERA DRIVER.",
     )
+
+    return True
 
 # ============================================================
 # Geekworm X1202/X1206 battery setup (elevated) + verify
@@ -3783,8 +3792,13 @@ async def verify_geekworm_battery():
         ok,
     )
 
-async def setup_geekworm_battery():
-    """Run the Geekworm battery setup with sudo, then offer a reboot."""
+async def setup_geekworm_battery(offer=True):
+    """Run the Geekworm battery setup with sudo, then offer a reboot.
+
+    Returns "reboot" when the setup needs one, True when it already
+    verified, None otherwise. offer=False leaves the reboot to the
+    caller.
+    """
 
     if not _geekworm_ready():
         return
@@ -3815,16 +3829,20 @@ async def setup_geekworm_battery():
         except OSError as error:
             log(f"Could not remember the post-reboot verify: {error}")
 
+        if not offer:
+            return "reboot"
+
         await offer_reboot(
             "Battery setup done",
             "Reboot the Pi to apply the boot and EEPROM settings. The "
             "Manager checks the setup automatically after the reboot "
             "(or tap VERIFY next to the battery setup on the Install tab).",
         )
-        return
+        return "reboot"
 
     # Nothing needed a reboot, so the script already verified.
     _report_dialog("Battery setup verified", lines, True)
+    return True
 
 async def run_pending_verify():
     """After the reboot a setup asked for, run its verify once."""
@@ -5158,6 +5176,12 @@ async def fix_system_prerequisites(checks, keys=None):
 # lives in its own file so it stays per rig (exports, QR shares and
 # profiles never carry it).
 
+# Progress survives the reboots the wizard asks for: the step, and
+# the step waiting on a reboot with the time it was asked for (a boot
+# after that time means the reboot happened).
+SETUP_WIZARD_STATE = CONFIG / "setup_wizard.json"
+
+# Earlier betas only wrote this marker once the wizard was closed.
 SETUP_WIZARD_MARKER = CONFIG / "setup_wizard_done"
 
 SETUP_WIZARD_STEPS = (
@@ -5170,35 +5194,93 @@ SETUP_WIZARD_STEPS = (
     "Finish",
 )
 
-def setup_wizard_seen():
-    return SETUP_WIZARD_MARKER.exists()
-
-def mark_setup_wizard_seen():
+def load_setup_wizard_state():
     try:
-        SETUP_WIZARD_MARKER.parent.mkdir(parents=True, exist_ok=True)
-        SETUP_WIZARD_MARKER.write_text(datetime.now().isoformat())
+        data = json.loads(SETUP_WIZARD_STATE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+
+    if SETUP_WIZARD_MARKER.exists():
+        data.setdefault("done", True)
+
+    return data
+
+def save_setup_wizard_state(**changes):
+    data = load_setup_wizard_state()
+    data.update(changes)
+
+    try:
+        SETUP_WIZARD_STATE.parent.mkdir(parents=True, exist_ok=True)
+        SETUP_WIZARD_STATE.write_text(
+            json.dumps(data, indent=2), encoding="utf-8",
+        )
     except OSError as error:
         log(f"Could not save the setup wizard state: {error}")
 
-async def maybe_open_setup_wizard():
-    """Open the wizard on a rig's first launch without OpenFlight."""
+    return data
 
-    if setup_wizard_seen() or is_installed():
+def mark_setup_wizard_done():
+    save_setup_wizard_state(done=True, reboot_step=None)
+
+async def maybe_open_setup_wizard():
+    """Open the wizard first thing on a new install, and resume it.
+
+    A rig without OpenFlight gets it on every start until the wizard
+    is finished. A wizard that asked for a reboot picks up again at
+    the step that asked, on the first start after the reboot.
+    """
+
+    data = load_setup_wizard_state()
+
+    if data.get("done"):
         return
 
-    log("First launch without OpenFlight: opening the setup wizard.")
-    await open_setup_wizard()
+    if data.get("reboot_step") is not None:
+        log("Resuming the setup wizard after its reboot.")
+    elif not is_installed():
+        log("New install: opening the setup wizard.")
+    else:
+        return
+
+    await open_setup_wizard(start_step=None)
 
 async def open_setup_wizard(start_step=0):
-    """The first-run setup wizard dialog."""
+    """The first-run setup wizard dialog.
+
+    start_step=None resumes where the saved progress left off.
+    """
+
+    saved = load_setup_wizard_state()
+    resumed = False
 
     state = {
-        "step": start_step,
+        "step": start_step if start_step is not None
+        else int(saved.get("step") or 0),
         "checks": None,
         "busy": False,
-        "reboot_needed": False,
+        "reboot_needed": bool(saved.get("reboot_needed")),
+        # The step that changed something needing a reboot; NEXT on it
+        # becomes REBOOT TO CONTINUE until the Pi has rebooted.
+        "reboot_step": saved.get("reboot_step"),
         "results": {},
     }
+
+    if state["reboot_step"] is not None:
+        booted = _boot_time()
+        asked = float(saved.get("reboot_at") or 0)
+
+        if booted is not None and booted > asked:
+            # Rebooted since: pick up at the step that asked for it.
+            state["step"] = int(state["reboot_step"])
+            state["reboot_step"] = None
+            resumed = True
+            save_setup_wizard_state(
+                reboot_step=None, step=state["step"],
+            )
+            log(f"Setup wizard: rebooted, resuming at "
+                f"{SETUP_WIZARD_STEPS[state['step']]}.")
 
     dialog = ui.dialog().props("persistent maximized")
 
@@ -5214,7 +5296,8 @@ async def open_setup_wizard(start_step=0):
                 icon="close",
                 on_click=lambda: close(),
             ).props("flat round").tooltip(
-                "Close. Reopen it from the Install tab."
+                "Close for now. On a new install it opens again at the "
+                "next start; reopen it any time from the Install tab."
             )
 
         progress = ui.linear_progress(
@@ -5244,13 +5327,19 @@ async def open_setup_wizard(start_step=0):
 
             next_button = ui.button(
                 "NEXT",
-                on_click=lambda: go(state["step"] + 1),
+                on_click=lambda: on_next(),
             ).props("color=primary icon-right=chevron_right").classes(
                 "of-md-btn"
             )
 
     def close():
-        mark_setup_wizard_seen()
+        # An installed rig with nothing waiting on a reboot is set up:
+        # closing ends the first-run prompts. A new install keeps them.
+        if is_installed() and state["reboot_step"] is None:
+            mark_setup_wizard_done()
+        else:
+            save_setup_wizard_state(step=state["step"])
+
         dialog.close()
 
     def go(step):
@@ -5258,7 +5347,65 @@ async def open_setup_wizard(start_step=0):
             return
 
         state["step"] = max(0, min(step, len(SETUP_WIZARD_STEPS) - 1))
+        save_setup_wizard_state(step=state["step"], done=False)
         render()
+
+    def reboot_gated():
+        return state["reboot_step"] is not None \
+            and state["step"] >= int(state["reboot_step"])
+
+    def on_next():
+        if reboot_gated():
+            return run_action(reboot_and_resume)
+
+        go(state["step"] + 1)
+
+    def require_reboot():
+        """This step changed something that only applies after a reboot."""
+
+        state["reboot_step"] = state["step"]
+        state["reboot_needed"] = True
+
+        save_setup_wizard_state(
+            step=state["step"],
+            reboot_step=state["step"],
+            reboot_at=time.time(),
+            reboot_needed=True,
+            done=False,
+        )
+
+    async def ensure_start_on_boot():
+        """Start the Manager on boot so the wizard can resume."""
+
+        if await asyncio.to_thread(manager_autostart_enabled):
+            return True
+
+        if await set_manager_autostart(True):
+            notify("The Control Center now starts on boot.", type="info")
+            return True
+
+        notify(
+            "Could not turn on start on boot. After the reboot, open "
+            "the Control Center from the desktop to continue.",
+            type="warning",
+        )
+        return False
+
+    async def reboot_and_resume():
+        if not await confirm_action(
+            "Reboot the Raspberry Pi now? The Control Center starts "
+            "again after the reboot and the setup wizard continues "
+            "from this step.",
+            "REBOOT",
+        ):
+            return
+
+        await ensure_start_on_boot()
+
+        save_setup_wizard_state(step=state["step"], done=False)
+        log("Setup wizard: rebooting to continue.")
+
+        await power_action("reboot")
 
     async def run_action(action):
         """Run a step action without letting the operator move on."""
@@ -5319,19 +5466,21 @@ async def open_setup_wizard(start_step=0):
     async def fix_all():
         checks = state["checks"] or []
 
-        if any(
+        needs_reboot = any(
             check["key"] in REBOOT_CHECK_KEYS
             for check in system_checks_failing(checks)
-        ):
-            state["reboot_needed"] = True
+        )
 
-        await fix_system_prerequisites(checks)
+        outcome = await fix_system_prerequisites(checks)
+
+        if outcome == "done" and needs_reboot:
+            require_reboot()
+
         await recheck()
 
     async def enable_vnc():
         """Optional: remote desktop for help from someone else."""
 
-        state["reboot_needed"] = True
         await fix_system_prerequisites(state["checks"] or [], keys={"vnc"})
         await recheck()
 
@@ -5399,8 +5548,8 @@ async def open_setup_wizard(start_step=0):
 
         if failing:
             caption(
-                "Serial and I2C changes take effect after the reboot "
-                "at the end of this wizard."
+                "FIX ALL changes to serial or I2C need a reboot "
+                "before the wizard can go on."
             )
         else:
             status_row(True, "Everything the install needs is here.")
@@ -5505,12 +5654,20 @@ async def open_setup_wizard(start_step=0):
             "Installs OpenFlight's high-speed OV9281 driver for the "
             "running kernel (asks for your password if sudo needs "
             "one), then checks the driver and sensor. A new driver "
-            "loads after the reboot at the end."
+            "needs a reboot before the wizard can go on."
         )
+
+        async def install_driver():
+            if await install_camera_driver(offer=False):
+                state["results"][state["step"]] = (
+                    "Driver installed. Reboot to load it; the wizard "
+                    "checks it again right after."
+                )
+                require_reboot()
 
         ui.button(
             "INSTALL CAMERA DRIVER", icon="memory",
-            on_click=lambda: run_action(install_camera_driver),
+            on_click=lambda: run_action(install_driver),
         ).props("color=primary").classes("of-md-btn w-full")
 
         ui.button(
@@ -5526,13 +5683,21 @@ async def open_setup_wizard(start_step=0):
         caption(
             "Only for a Geekworm X1202/X1206 UPS: configures I2C, the "
             "battery overlay and the Pi 5 power settings. Skip this "
-            "step if your rig has no UPS. The setup is checked again "
-            "automatically after the reboot."
+            "step if your rig has no UPS. If the setup needs a reboot "
+            "the wizard asks for it and is verified after."
         )
 
         async def setup_battery():
-            await setup_geekworm_battery()
-            state["results"][state["step"]] = "Battery setup ran."
+            outcome = await setup_geekworm_battery(offer=False)
+
+            if outcome == "reboot":
+                state["results"][state["step"]] = (
+                    "Battery set up. Reboot to apply it; the setup is "
+                    "verified automatically after the reboot."
+                )
+                require_reboot()
+            elif outcome:
+                state["results"][state["step"]] = "Battery set up and verified."
 
         ui.button(
             "SET UP GEEKWORM BATTERY", icon="battery_charging_full",
@@ -5565,7 +5730,7 @@ async def open_setup_wizard(start_step=0):
         )
 
         caption(
-            "Reboot so the serial, I2C, VNC and camera driver changes "
+            "Reboot so the serial, I2C and driver changes "
             "take effect. After the reboot, start OpenFlight from the "
             "Dashboard."
             if state["reboot_needed"] else
@@ -5579,15 +5744,20 @@ async def open_setup_wizard(start_step=0):
             ):
                 return
 
-            mark_setup_wizard_seen()
+            await ensure_start_on_boot()
+            mark_setup_wizard_done()
             log("Rebooting after the setup wizard.")
 
             await power_action("reboot")
 
         with footer_host:
+            def done():
+                mark_setup_wizard_done()
+                dialog.close()
+
             ui.button(
                 "DONE", icon="check",
-                on_click=close,
+                on_click=done,
             ).props("outline").classes("of-md-btn")
 
             ui.button(
@@ -5614,17 +5784,32 @@ async def open_setup_wizard(start_step=0):
         back_button.set_visibility(step > 0)
         next_button.set_visibility(step < total - 1)
 
-        if step in (3, 4, 5):
-            next_button.set_text(
-                "NEXT" if state["results"].get(step) else "SKIP"
-            )
+        if reboot_gated():
+            next_button.set_text("REBOOT TO CONTINUE")
+            next_button.props("color=warning icon-right=restart_alt")
         else:
-            next_button.set_text("NEXT")
+            next_button.props("color=primary icon-right=chevron_right")
+
+            if step in (3, 4, 5):
+                next_button.set_text(
+                    "NEXT" if state["results"].get(step) else "SKIP"
+                )
+            else:
+                next_button.set_text("NEXT")
 
         body_host.clear()
         footer_host.clear()
 
         with body_host:
+            if reboot_gated():
+                with ui.row().classes("w-full items-center no-wrap gap-2"):
+                    ui.icon("restart_alt", size="sm").classes("text-warning")
+                    ui.label(
+                        "Reboot to continue. The changes on this step "
+                        "only apply after a reboot; the Control Center "
+                        "starts again on boot and the wizard picks up here."
+                    ).classes("text-body2")
+
             STEP_BUILDERS[step]()
 
     render()
@@ -5635,6 +5820,17 @@ async def open_setup_wizard(start_step=0):
     if state["checks"] is None:
         with action_host:
             ui.timer(0.1, lambda: run_action(recheck), once=True)
+
+    # Back from the camera driver's reboot: check it straight away.
+    if resumed and state["step"] == 4:
+        with action_host:
+            ui.timer(
+                1.0,
+                lambda: run_action(
+                    lambda: run_check(run_camera_check, camera_result_label)
+                ),
+                once=True,
+            )
 
 # ============================================================
 # OpenFlight configuration

@@ -27,7 +27,9 @@ On first run the manager sets itself up so it starts the same way every time:
 
 ### Setup wizard
 
-On the first launch of a rig without OpenFlight, the **Setup wizard** opens and walks through the install in order. Reopen it any time from the Install tab.
+On a new install (no OpenFlight yet) the **Setup wizard** is the first thing that opens, on every start until it is finished. Reopen it any time from the Install tab.
+
+When a step changes something that only applies after a reboot (serial or I2C fixes, the camera driver, the battery setup), its **NEXT** becomes **REBOOT TO CONTINUE**. The reboot is never forced, but the wizard does not move on without it. Before rebooting it turns on **Start the Control Center on boot**, so after the reboot the Control Center comes back and the wizard resumes at the same step.
 
 1. **System check:** Node.js 22.12 or later, `swig`, `liblgpio-dev`, `python3-dev`, Chromium, serial login console off, serial hardware on and I2C on. VNC is shown too but is optional, with its own **TURN ON VNC** button. **FIX ALL** runs the same commands as the written install guide (NodeSource, `apt`, `raspi-config`). If `sudo` needs a password, the Manager asks for it.
 2. **Install OpenFlight** from the chosen branch (main by default).
