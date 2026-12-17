@@ -11436,10 +11436,12 @@ def build_ui():
                     "of-md-btn flex-grow"
                 )
 
-            ui.separator()
+            install_version_widgets.update(
+                create_version_panel()
+            )
 
-            # Set-once steps, folded away so the everyday branch and
-            # UPDATE controls above stay in view.
+            # Set-once steps, folded away below the installed
+            # version so the everyday controls stay in view.
             with ui.expansion(
                 "First-time setup order", icon="checklist", value=False,
             ).classes("w-full"):
@@ -11518,10 +11520,6 @@ def build_ui():
                     "your password if sudo needs one), then checks the setup "
                     "automatically after the reboot."
                 ).classes("text-caption opacity-60")
-
-            install_version_widgets.update(
-                create_version_panel()
-            )
 
             # Upstream freshness check shortly after the tab first
             # paints, then every 15 minutes.
