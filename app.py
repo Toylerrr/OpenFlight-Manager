@@ -3868,6 +3868,26 @@ async def run_pending_verify():
 # Git branch discovery
 # ============================================================
 
+async def list_remote_branches(url):
+    """Branch names of a repository (main first), None if unreachable."""
+
+    success, output = await run_command(
+        ["git", "ls-remote", "--heads", url], cwd=ROOT, timeout=30,
+    )
+
+    if not success:
+        return None
+
+    branches = {
+        parts[1][len("refs/heads/"):]
+        for parts in (line.split() for line in output)
+        if len(parts) == 2 and parts[1].startswith("refs/heads/")
+    }
+
+    return sorted(
+        branches, key=lambda name: (name != "main", name.lower()),
+    ) or None
+
 async def get_git_branches():
     """Retrieve available remote branches."""
 
@@ -5625,20 +5645,132 @@ async def open_setup_wizard(start_step=0):
             )
             return
 
-        caption(
-            "Downloads OpenFlight from the configured repository into "
-            f"{SOURCE}. Use the main branch unless you were told "
-            "otherwise."
+        repo_now = (settings.get("openflight_repo") or "").strip()
+
+        if "repo_choice" not in state:
+            custom = repo_now and repo_now.rstrip("/") \
+                != _OPENFLIGHT_REPO_DEFAULT.rstrip("/")
+            state["repo_choice"] = "custom" if custom else "main"
+            state["custom_repo"] = repo_now if custom else ""
+            state["branches"] = None
+            state["branch"] = settings.get("branch") or "main"
+            state["branch_error"] = ""
+
+        def chosen_repo():
+            if state["repo_choice"] == "main":
+                return _OPENFLIGHT_REPO_DEFAULT
+            return (state["custom_repo"] or "").strip()
+
+        async def load_branches():
+            url = chosen_repo()
+
+            if not url.startswith(("http://", "https://", "git@")):
+                state["branches"] = None
+                state["branch_error"] = "Enter the repository URL first."
+                return
+
+            state["branch_error"] = ""
+            branches = await list_remote_branches(url)
+
+            if branches is None:
+                state["branches"] = None
+                state["branch_error"] = (
+                    "Could not reach that repository. Check the URL "
+                    "and the network, then tap FIND BRANCHES."
+                )
+                return
+
+            state["branches"] = branches
+            state["branch_url"] = url
+
+            if state["branch"] not in branches:
+                state["branch"] = "main" if "main" in branches \
+                    else branches[0]
+
+        def set_choice(value):
+            state["repo_choice"] = value
+            state["branches"] = None
+            render()
+
+        ui.label("Use the main OpenFlight repository?").classes(
+            "text-body2"
         )
 
-        branch_field = ui.input(
-            "Git branch",
-            value=branch_input.value or settings.get("branch") or "main",
-            placeholder="main",
+        ui.toggle(
+            {"main": "YES, MAIN REPO", "custom": "NO, ANOTHER REPO"},
+            value=state["repo_choice"],
+            on_change=lambda event: set_choice(event.value),
+        ).props("spread").classes("w-full")
+
+        if state["repo_choice"] == "main":
+            caption(_OPENFLIGHT_REPO_DEFAULT)
+        else:
+            with ui.row().classes("w-full items-end no-wrap gap-2"):
+                repo_field = ui.input(
+                    "Repository URL",
+                    value=state["custom_repo"],
+                    placeholder="https://github.com/you/openflight",
+                ).classes("flex-grow")
+
+                def remember(event):
+                    state["custom_repo"] = event.value or ""
+
+                repo_field.on_value_change(remember)
+
+                ui.button(
+                    "FIND BRANCHES", icon="cloud",
+                    on_click=lambda: run_action(load_branches),
+                ).props("outline").classes("of-md-btn")
+
+        if state["branch_error"]:
+            status_row(False, state["branch_error"])
+
+        branches = state["branches"]
+
+        if branches is None:
+            if state["repo_choice"] == "main" and not state["branch_error"]:
+                with ui.row().classes("w-full items-center gap-2"):
+                    ui.spinner("dots")
+                    caption("Finding branches...")
+
+                if not state.get("branch_loading"):
+                    state["branch_loading"] = True
+
+                    async def first_load():
+                        try:
+                            await load_branches()
+                        finally:
+                            state["branch_loading"] = False
+
+                    with action_host:
+                        ui.timer(0.1, lambda: run_action(first_load),
+                                 once=True)
+            return
+
+        ui.select(
+            branches,
+            label=f"Branch ({len(branches)} found)",
+            value=state["branch"],
+            on_change=lambda event: state.update(branch=event.value),
         ).classes("w-full")
 
+        caption(
+            f"Downloads OpenFlight into {SOURCE}. Use main unless you "
+            "were told otherwise."
+        )
+
         async def install():
-            branch_input.set_value(branch_field.value or "main")
+            url = state.get("branch_url") or chosen_repo()
+            stored = "" if url == _OPENFLIGHT_REPO_DEFAULT else url
+
+            # Same place as Settings > Developer, so updates and the
+            # Install tab follow the repository picked here.
+            settings["openflight_repo"] = stored
+            openflight_repo_input.set_value(stored)
+            settings["branch"] = state["branch"] or "main"
+            save_settings()
+
+            branch_input.set_value(state["branch"] or "main")
             await install_openflight()
 
         ui.button(
@@ -11363,6 +11495,64 @@ def build_ui():
                                 )
 
                             beta_switch.on_value_change(on_beta_change)
+
+                            async def on_check_update():
+                                """Ask GitHub now instead of waiting for the poll."""
+
+                                if not APP_VERSION:
+                                    notify(
+                                        "This copy runs from source; only "
+                                        "release builds update themselves.",
+                                        type="info",
+                                    )
+                                    return
+
+                                if update_ui.get("downloaded"):
+                                    notify(
+                                        "An update is already downloaded. "
+                                        "Close the Control Center to finish it.",
+                                        type="info",
+                                    )
+                                    return
+
+                                update_ui["tag"] = None
+                                await check_update()
+
+                                channel = update_channel()
+                                tag = update_ui.get("tag")
+
+                                if tag:
+                                    log(f"Manual update check: {tag} available.")
+                                    notify(
+                                        f"{tag} is available. Install it from "
+                                        "the banner on the Dashboard.",
+                                        type="positive",
+                                    )
+                                elif _update_check_failed:
+                                    notify(
+                                        "Could not reach GitHub to check for "
+                                        "updates. Check the network.",
+                                        type="warning",
+                                    )
+                                else:
+                                    log("Manual update check: up to date.")
+                                    notify(
+                                        f"Up to date: {APP_VERSION} is the "
+                                        f"newest {channel} build.",
+                                        type="positive",
+                                    )
+
+                            ui.button(
+                                "CHECK FOR UPDATE",
+                                icon="update",
+                                on_click=on_check_update,
+                            ).props("outline").classes("of-md-btn w-full")
+
+                            ui.label(
+                                f"Running {APP_VERSION or 'from source (' + APP_STAMP + ')'}. "
+                                "The Control Center also checks by itself "
+                                "every 15 minutes."
+                            ).classes("text-caption opacity-60")
 
                             logs_switch = ui.switch(
                                 "Show Logs tab",
