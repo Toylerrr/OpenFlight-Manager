@@ -39,7 +39,7 @@ When a step changes something that only applies after a reboot (serial or I2C fi
 6. **Camera:** install the high-speed driver, then check it.
 7. **Battery:** Geekworm UPS setup and check.
 8. **IWR6843:** check that the radar answers.
-9. **Inclinometer:** wiring reminder, read the LIS3DH, calibrate its zero offset against a phone level and save the IWR6843 antenna tilt.
+9. **Inclinometer:** wiring reminder, read the LIS3DH, calibrate its zero offset against a level reading of the floor and save the IWR6843 antenna tilt.
 10. **Finish** and reboot so serial, I2C and driver changes take effect.
 
 ![Setup wizard system check](docs/screenshots/setup-wizard.png)

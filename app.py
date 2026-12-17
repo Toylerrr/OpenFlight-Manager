@@ -5372,6 +5372,17 @@ def set_rig_flag(key, value):
 
 LIS3DH_SCRIPTS = SOURCE / "scripts" / "hardware-test"
 
+# Shown next to CALIBRATE in the wizard and in Settings.
+CALIBRATE_HELP = (
+    "Calibrating teaches the sensor what level is. Set the rig on a "
+    "firm spot and keep it still. Measure how much that floor tilts "
+    "front to back with a level: a bubble level, or a level app on "
+    "your phone laid on the floor pointing at the target (the iPhone "
+    "Measure app has one). Enter that angle: positive if the floor "
+    "rises toward the target, negative if it drops, 0 if it is flat. "
+    "Then tap CALIBRATE."
+)
+
 async def run_lis3dh_script(name, *arguments, timeout=60):
     """Run one of OpenFlight's LIS3DH tools: (exit code, output lines).
 
@@ -6276,7 +6287,7 @@ async def open_setup_wizard(start_step=0):
 
         with ui.row().classes("w-full items-end no-wrap gap-2"):
             reference_field = ui.number(
-                "Surface pitch from a phone level (°)",
+                "Floor tilt under the rig (°)",
                 value=0.0, step=0.1, format="%.1f",
             ).classes("flex-grow")
 
@@ -6305,9 +6316,8 @@ async def open_setup_wizard(start_step=0):
             ).props("outline").classes("of-md-btn")
 
         caption(
-            "Calibrate with the enclosure still on a firm surface. The "
-            "tilt is the TI antenna face against the enclosure base, "
-            "not the floor; the inclinometer handles floor slope."
+            CALIBRATE_HELP + " Antenna tilt: the angle of the TI "
+            "antenna face against the enclosure base, not the floor."
         )
 
         result_text(state["results"].get(state["step"]))
@@ -11827,7 +11837,7 @@ def build_ui():
 
                         with ui.row().classes("w-full items-end no-wrap gap-2"):
                             incl_reference = ui.number(
-                                "Surface pitch from a phone level (°)",
+                                "Floor tilt under the rig (°)",
                                 value=0.0, step=0.1, format="%.1f",
                             ).classes("flex-grow")
 
@@ -11837,11 +11847,9 @@ def build_ui():
                             ).props("outline").classes("of-md-btn")
 
                         ui.label(
-                            "Put the enclosure on a firm surface, measure that "
-                            "surface with a phone level in the radar's tilt "
-                            "direction (keep the sign), keep it still and tap "
-                            "CALIBRATE. The zero offset it finds is saved above. "
-                            "The IWR6843 antenna tilt is set in the IWR6843 section."
+                            CALIBRATE_HELP + " The zero offset it finds is saved "
+                            "above. The IWR6843 antenna tilt is set in the "
+                            "IWR6843 section."
                         ).classes("text-caption opacity-60")
 
                     with ui.tab_panel(st_checks):
