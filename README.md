@@ -98,7 +98,7 @@ Settings uses a section rail on the left. Each section opens on its own page, an
 
 | Section | Contents |
 |---|---|
-| **Power** | The landing page: close the Control Center, reboot or shut down the Pi (each confirmed) |
+| **System** | The landing page: close the Control Center, reboot or shut down the Pi (each confirmed); a Wi-Fi picker (scan, join, forget, on/off, via NetworkManager); brightness for every screen that allows it (Pi Touch Displays and other backlit DSI panels, plus HDMI monitors with DDC/CI when `ddcutil` is installed); and About this Pi (model, OS, IP, CPU temperature, power-supply warnings, storage, memory, uptime) |
 | **Profiles** | Save, apply and delete profiles, and reset to defaults |
 | **OPS243** | Radar port, trigger mode, IWR6843 on/off, Bluetooth LE, mock mode, trigger and radar flags |
 | **IWR6843** | Angle radar and self-trigger flags |
