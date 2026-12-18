@@ -59,6 +59,7 @@ The tiles summarise the trigger, radars, camera, ballistics, Bluetooth, session 
 The Sessions tab reads OpenFlight's session logs (`~/openflight_sessions`, or the `--log-dir` you set) and its high-speed camera captures.
 
 - Each session has a shot-by-shot table, speed trends and per-shot details.
+- **Delete** removes a session's log and its camera captures after an "are you sure" confirm.
 - Shots with a capture can be replayed frame by frame. Controls cover play/pause, ±1 frame, jump to impact, speed (1× to 0.1×), loop, mirror and raw frames.
 - On the 7-inch screen the video sits on the left and every control on the right, so nothing needs scrolling.
 

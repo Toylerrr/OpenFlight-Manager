@@ -167,6 +167,68 @@ def build_index(root):
     return result
 
 
+def _inside(root, relative):
+    """Resolved path of relative under root, or None if it escapes."""
+
+    if not relative or "\x00" in str(relative):
+        return None
+
+    try:
+        base = root.resolve()
+        target = (base / relative).resolve()
+        target.relative_to(base)
+    except (OSError, ValueError):
+        return None
+
+    return target if target != base else None
+
+
+def delete_session(root, log_path, capture_paths):
+    """Delete one session log and its camera capture folders.
+
+    Only a session_*.jsonl file and camera_* folders inside root are
+    ever removed. Returns (log_deleted, captures_deleted, skipped).
+    """
+
+    import shutil
+
+    log_file = _inside(root, log_path)
+
+    if (
+        log_file is None
+        or not log_file.is_file()
+        or not log_file.name.lower().startswith("session_")
+        or log_file.suffix.lower() != ".jsonl"
+    ):
+        raise FileNotFoundError(log_path)
+
+    removed = 0
+    skipped = []
+
+    for relative in dict.fromkeys(capture_paths or []):
+        folder = _inside(root, relative)
+
+        if (
+            folder is None
+            or not folder.is_dir()
+            or not folder.name.lower().startswith("camera_")
+        ):
+            skipped.append(str(relative))
+            continue
+
+        try:
+            shutil.rmtree(folder)
+            removed += 1
+        except OSError:
+            skipped.append(str(relative))
+
+    log_file.unlink()
+    _summary_cache.pop(str(log_file), None)
+    _summary_cache.pop(str(root / log_path), None)
+
+    return True, removed, skipped
+
+
 def resolve_file(root, relative):
     """Map a relative path from the browser to a servable file.
 
@@ -377,6 +439,38 @@ body.body--light .ofs {
 }
 .ofs-btn .material-icons { font-size: 20px; }
 .ofs-back { display: none; }
+.ofs-btn.ofs-danger { color: #ef4444; border-color: rgba(239, 68, 68, 0.6); }
+.ofs-btn.ofs-danger:hover { background: rgba(239, 68, 68, 0.12); }
+.ofs-btn.ofs-danger-solid { background: #ef4444; border-color: #ef4444; color: #fff; }
+.ofs-modal {
+    position: fixed;
+    inset: 0;
+    z-index: 6000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background: rgba(0, 0, 0, 0.6);
+}
+.ofs-modal-card {
+    width: min(480px, 100%);
+    background: var(--of-surface);
+    color: var(--of-text);
+    border: 1px solid var(--of-border);
+    border-radius: var(--of-radius);
+    padding: 18px 18px 14px;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+.ofs-modal-card h3 {
+    margin: 0 0 6px;
+    font-size: 1.05rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+}
+.ofs-modal-card p { margin: 4px 0; color: var(--of-text-muted); line-height: 1.45; }
+.ofs-modal-card .ofs-modal-what { color: var(--of-text); font-weight: 600; }
+.ofs-modal-actions { display: flex; gap: 10px; margin-top: 14px; }
+.ofs-modal-actions .ofs-btn { flex: 1; min-height: 48px; }
 
 /* Session header */
 .ofs-intro { padding: 12px 14px 14px; }
@@ -1105,6 +1199,82 @@ function renderSessions() {
   }
 }
 
+/* ------------------------------------------------------------------ *
+ * Delete a session (log + its camera captures), after confirming
+ * ------------------------------------------------------------------ */
+function sessionCaptureDirs(session) {
+  const dirs = new Set();
+  for (const shot of session.shots || []) {
+    const cap = captureFor(session, shot);
+    if (cap && cap.dir && cap.dir.path) dirs.add(cap.dir.path);
+  }
+  return Array.from(dirs);
+}
+
+function confirmDeleteSession(session) {
+  if (!session || document.querySelector('.ofs-modal')) return;
+  const captures = sessionCaptureDirs(session);
+  const when = session.started ? `${dateLabel(session.started)} · ${timeLabel(session.started)}` : session.id;
+  const shots = session.shots.length;
+  const modal = document.createElement('div');
+  modal.className = 'ofs ofs-modal';
+  modal.setAttribute('role', 'dialog');
+  modal.setAttribute('aria-modal', 'true');
+  modal.innerHTML = `
+    <div class="ofs-modal-card">
+      <h3>Delete this session?</h3>
+      <p class="ofs-modal-what">${esc(when)}${session.location ? ' · ' + esc(session.location) : ''}</p>
+      <p>${shots} shot${shots === 1 ? '' : 's'} and ${captures.length} camera capture${captures.length === 1 ? '' : 's'} will be removed from the rig. This can't be undone.</p>
+      <div class="ofs-modal-actions">
+        <button type="button" class="ofs-btn" data-act="cancel">Cancel</button>
+        <button type="button" class="ofs-btn ofs-danger-solid" data-act="confirm">${icon('delete')}Delete</button>
+      </div>
+    </div>`;
+  const close = () => modal.remove();
+  modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+  modal.querySelector('[data-act="cancel"]').addEventListener('click', close);
+  modal.querySelector('[data-act="confirm"]').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="ofs-spinner"></span>Deleting';
+    const ok = await deleteSession(session, captures);
+    close();
+    if (ok) toast(`Session ${when} deleted.`, 'positive');
+  });
+  document.body.appendChild(modal);
+}
+
+async function deleteSession(session, captures) {
+  let response;
+  try {
+    response = await fetch('/of-sessions/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: session.path, captures })
+    });
+  } catch (err) {
+    toast('Could not delete the session: ' + (err && err.message ? err.message : err), 'negative');
+    return false;
+  }
+  if (!response.ok) {
+    let detail = 'HTTP ' + response.status;
+    try { detail = (await response.json()).detail || detail; } catch (_) { /* keep status */ }
+    toast('Could not delete the session: ' + detail, 'negative');
+    return false;
+  }
+  stopPlayer();
+  state.parsed.delete(session.path);
+  if (state.active && state.active.path === session.path) {
+    state.active = null;
+    state.shot = null;
+  }
+  setView('list');
+  showEmpty('Session replay', 'Pick a session to see its shots, trends and camera replays.');
+  window.scrollTo({ top: 0 });
+  await refresh();
+  return true;
+}
+
 function markActiveSession() {
   qa('.ofs-session').forEach((b) => b.classList.toggle('active', !!state.active && b.dataset.path === state.active.path));
 }
@@ -1196,6 +1366,7 @@ function renderSession() {
             ${session.location ? `<span class="ofs-tag">${esc(session.location)}</span>` : ''}</h2>
           <div class="ofs-path ofs-mono">${esc(state.logDir ? state.logDir.replace(/\/$/, '') + '/' + session.path : session.path)}</div>
         </div>
+        <button type="button" class="ofs-btn ofs-danger" data-act="deletesession" title="Delete this session">${icon('delete')}Delete</button>
       </div>
       <div class="ofs-chips">
           <span class="ofs-chip"><b>${shots.length}</b> shots</span>
@@ -1267,6 +1438,7 @@ function renderSession() {
     setView('list');
     window.scrollTo({ top: 0 });
   });
+  q('[data-act="deletesession"]').addEventListener('click', () => confirmDeleteSession(session));
   q('[data-act="prevshot"]').addEventListener('click', () => stepShot(-1));
   q('[data-act="nextshot"]').addEventListener('click', () => stepShot(1));
 

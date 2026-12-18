@@ -12,6 +12,7 @@ Installation:
 """
 
 import asyncio
+import time
 import base64
 import io
 import json
@@ -45,6 +46,7 @@ if sys.platform.startswith("linux") and "DISPLAY" in os.environ:
     os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
 from nicegui import app, background_tasks, core, ui
+from fastapi import Request
 
 import sessions_viewer
 
@@ -3266,6 +3268,582 @@ def update_config_summary():
 
         except Exception:
             pass
+
+# ============================================================
+# Camera driver install (elevated)
+# ============================================================
+#
+# OpenFlight's install_ov9281_high_speed_driver.sh runs as the normal
+# user and calls `sudo` for each privileged step. It must not run as
+# root (it builds under $HOME and adds $USER to the video group), so
+# the manager asks for the user's password once, checks it, and hands
+# it to those sudo calls through SUDO_ASKPASS. The password lives in a
+# 0600 file inside a private temp folder for the length of the install
+# only, and is never logged or saved.
+
+def camera_driver_script():
+    return SOURCE / "scripts" / "setup" / "install_ov9281_high_speed_driver.sh"
+
+def camera_driver_installed():
+    """True when the high-speed driver is installed for this kernel.
+
+    The installer keeps the stock module beside the installed one as
+    <module>.openflight-stock-<kernel>; that backup is its marker.
+    """
+
+    modinfo = shutil.which("modinfo") or "/sbin/modinfo"
+
+    try:
+        release = os.uname().release
+        result = subprocess.run(
+            [modinfo, "-n", "ov9282"],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        )
+
+    except (OSError, AttributeError, subprocess.TimeoutExpired):
+        return False
+
+    module = (result.stdout or "").strip()
+
+    if result.returncode != 0 or not module:
+        return False
+
+    return Path(f"{module}.openflight-stock-{release}").exists()
+
+def _sudo_path():
+    return shutil.which("sudo") or "/usr/bin/sudo"
+
+def _sudo_passwordless():
+    try:
+        result = subprocess.run(
+            [_sudo_path(), "-n", "true"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        return result.returncode == 0
+
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+def _sudo_password_valid(password):
+    try:
+        result = subprocess.run(
+            [_sudo_path(), "-S", "-k", "-p", "", "true"],
+            input=password + "\n",
+            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+        )
+        return result.returncode == 0
+
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+def _make_askpass_env(password):
+    """(env, temp dir) that answer every `sudo` with the password."""
+
+    import tempfile
+
+    folder = Path(tempfile.mkdtemp(prefix="of-sudo-"))
+    os.chmod(folder, 0o700)
+
+    secret = folder / "secret"
+    descriptor = os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(password + "\n")
+
+    askpass = folder / "askpass"
+    askpass.write_text(f"#!/bin/sh\nexec cat {shlex.quote(str(secret))}\n")
+    os.chmod(askpass, 0o700)
+
+    # The script calls plain `sudo`; this shim adds -A so sudo asks
+    # the helper instead of a terminal that does not exist here.
+    shim = folder / "sudo"
+    shim.write_text(f"#!/bin/sh\nexec {shlex.quote(_sudo_path())} -A \"$@\"\n")
+    os.chmod(shim, 0o700)
+
+    env = child_environment()
+    env["SUDO_ASKPASS"] = str(askpass)
+    env["PATH"] = f"{folder}{os.pathsep}{env.get('PATH', os.defpath)}"
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+
+    return env, folder
+
+async def offer_reboot(title, text):
+    """Ask to reboot now; True if a reboot was started."""
+
+    done = ui.dialog()
+
+    with done, ui.card().classes("of-loc-card"):
+        ui.label(title).classes("of-section text-subtitle1 font-bold")
+
+        ui.label(text).classes("text-caption opacity-60")
+
+        with ui.row().classes("w-full no-wrap"):
+            ui.button(
+                "LATER",
+                on_click=lambda: done.submit(False),
+            ).props("flat").classes("of-md-btn flex-grow")
+
+            ui.button(
+                "REBOOT NOW",
+                icon="restart_alt",
+                on_click=lambda: done.submit(True),
+            ).classes("of-md-btn flex-grow")
+
+    if await done is not True:
+        return False
+
+    log(f"Rebooting: {title}.")
+
+    return await power_action("reboot")
+
+async def power_action(kind):
+    """Reboot or power off the Pi ("reboot" / "poweroff").
+
+    systemctl works for the desktop user through polkit on Raspberry
+    Pi OS; otherwise sudo, asking for the password when it needs one.
+    """
+
+    verb = "reboot" if kind == "reboot" else "shut down"
+
+    if is_running():
+        log(f"OpenFlight is running; it stops with the {verb}.")
+
+    log(f"Power: {kind} requested from the Manager.")
+
+    ok, _ = await run_command(["systemctl", kind], timeout=30)
+
+    if ok:
+        return True
+
+    if not shutil.which("sudo"):
+        notify(f"Could not {verb} from here. Do it manually.", type="warning")
+        return False
+
+    if await asyncio.to_thread(_sudo_passwordless):
+        ok, _ = await run_command(
+            [_sudo_path(), "-n", "systemctl", kind], timeout=30,
+        )
+
+    else:
+        password = await _ask_sudo_password(f"To {verb} the Pi needs sudo.")
+
+        if password is None:
+            return False
+
+        def run_with_password():
+            result = subprocess.run(
+                [_sudo_path(), "-S", "-p", "", "systemctl", kind],
+                input=password + "\n",
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=30,
+            )
+            return result.returncode == 0
+
+        try:
+            ok = await asyncio.to_thread(run_with_password)
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+
+        password = None
+
+    if not ok:
+        notify(f"Could not {verb} from here. Do it manually.", type="warning")
+
+    return ok
+
+async def run_privileged_script(title, command, note, why, sudo=True):
+    """Run an OpenFlight setup script that calls sudo itself.
+
+    Asks for the password when sudo needs one (None if cancelled),
+    streams the output to the log and a progress dialog, and returns
+    (exit code or None, last output line, all output lines).
+    """
+
+    password = None
+
+    if sudo and not await asyncio.to_thread(_sudo_passwordless):
+        password = await _ask_sudo_password(why)
+
+        if password is None:
+            return None, "", []
+
+    env, secret_dir = (
+        _make_askpass_env(password) if password is not None
+        else (child_environment(), None)
+    )
+    password = None
+
+    progress = ui.dialog().props("persistent")
+
+    with progress, ui.card().classes("of-loc-card"):
+        with ui.row().classes("w-full items-center no-wrap"):
+            ui.spinner("dots", size="lg")
+
+            ui.label(title).classes("of-section text-subtitle1 font-bold")
+
+        progress_line = ui.label("Starting...").classes(
+            "text-caption of-footer"
+        ).style("white-space: pre-wrap; width: 100%;")
+
+        ui.label(note).classes("text-caption opacity-60")
+
+    progress.open()
+
+    log("$ " + shlex.join(str(part) for part in command))
+
+    lines = []
+
+    def run_script():
+        proc = subprocess.Popen(
+            [str(part) for part in command],
+            cwd=SOURCE,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            bufsize=1,
+        )
+
+        for line in proc.stdout:
+            line = line.rstrip()
+
+            if line:
+                log(line)
+                lines.append(line)
+
+        return proc.wait()
+
+    shown = {"count": 0}
+
+    def show_progress():
+        if lines and len(lines) != shown["count"]:
+            shown["count"] = len(lines)
+            _safe_set(progress_line, lines[-1][:200])
+
+    ticker = ui.timer(0.5, show_progress)
+
+    try:
+        code = await asyncio.to_thread(run_script)
+
+    except Exception as error:
+        log(f"{title} error: {error}")
+        code = -1
+
+    finally:
+        if secret_dir is not None:
+            shutil.rmtree(secret_dir, ignore_errors=True)
+
+        ticker.active = False
+        progress.close()
+
+    return code, (lines[-1] if lines else ""), lines
+
+async def _ask_sudo_password(why="This step needs sudo."):
+    """Ask for the password until sudo accepts it; None if cancelled."""
+
+    error = {"text": ""}
+
+    while True:
+        dialog = ui.dialog().props("persistent position=top")
+
+        with dialog, ui.card().classes("of-loc-card"):
+            ui.label("Administrator password").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.label(
+                f"{why} Your password is used only for this step "
+                "and is never saved."
+            ).classes("text-caption opacity-60")
+
+            with ui.row().classes("w-full no-wrap items-center"):
+                field = ui.input(
+                    "Password for " + (os.environ.get("USER") or "this user"),
+                    password=True,
+                    password_toggle_button=True,
+                ).classes("flex-grow")
+
+                ui.button(
+                    "CONTINUE",
+                    icon="lock_open",
+                    on_click=lambda: dialog.submit(field.value or ""),
+                ).classes("of-md-btn")
+
+                ui.button(
+                    icon="close",
+                    on_click=lambda: dialog.submit(None),
+                ).props("flat round").tooltip("Cancel")
+
+            field.on("keydown.enter", lambda _e: dialog.submit(field.value or ""))
+
+            if error["text"]:
+                ui.label(error["text"]).classes("text-caption text-negative")
+
+        password = await dialog
+
+        if password is None:
+            return None
+
+        if password and await asyncio.to_thread(_sudo_password_valid, password):
+            return password
+
+        error["text"] = "That password was not accepted. Try again."
+
+async def install_camera_driver():
+    """Build and install the high-speed OV9281 driver with sudo."""
+
+    if os.name == "nt" or not sys.platform.startswith("linux"):
+        notify("The camera driver installs on the Raspberry Pi only.",
+               type="warning")
+        return
+
+    if not is_installed():
+        notify("Install OpenFlight first.", type="negative")
+        return
+
+    script = camera_driver_script()
+
+    if not script.exists():
+        notify(
+            "Driver installer not found. Update OpenFlight first.",
+            type="negative",
+        )
+        return
+
+    if not shutil.which("sudo"):
+        notify("sudo is not available on this system.", type="negative")
+        return
+
+    if await asyncio.to_thread(camera_driver_installed):
+        again = ui.dialog()
+
+        with again, ui.card().classes("of-loc-card"):
+            ui.label("Camera driver already installed").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.label(
+                "The high-speed driver is already installed for the "
+                f"running kernel ({os.uname().release}). Reinstalling "
+                "rebuilds it from the current OpenFlight checkout and "
+                "takes 5-15 minutes."
+            ).classes("text-caption opacity-60")
+
+            with ui.row().classes("w-full no-wrap"):
+                ui.button(
+                    "CANCEL",
+                    on_click=lambda: again.submit(False),
+                ).props("flat").classes("of-md-btn flex-grow")
+
+                ui.button(
+                    "REINSTALL",
+                    icon="refresh",
+                    on_click=lambda: again.submit(True),
+                ).classes("of-md-btn flex-grow")
+
+        if await again is not True:
+            return
+
+    code, last_line, _lines = await run_privileged_script(
+        "Installing the camera driver",
+        [bash_executable(), str(script)],
+        "Downloads the kernel source and builds the driver. This "
+        "can take 5-15 minutes. Leave the rig on.",
+        "Installing the camera driver needs sudo.",
+    )
+
+    if code is None:
+        return
+
+    if code != 0:
+        log(f"Camera driver install failed: exit code {code}")
+
+        notify(
+            "Camera driver install failed: "
+            + (last_line[:120] or f"exit code {code}")
+            + ". Check logs.",
+            type="negative",
+            timeout=0,
+            close_button="Dismiss",
+        )
+        return
+
+    log("Camera driver installed. A reboot is needed.")
+
+    await offer_reboot(
+        "Camera driver installed",
+        "Reboot the Pi to load the new driver, then run "
+        "CHECK CAMERA DRIVER.",
+    )
+
+# ============================================================
+# Geekworm X1202/X1206 battery setup (elevated) + verify
+# ============================================================
+#
+# Runs OpenFlight's scripts/battery/geekworm/setup.sh from the
+# checkout as the normal user (it calls sudo itself), offers the
+# reboot it asks for, then runs `setup.sh --verify` (no sudo) on the
+# first Manager start after that reboot and shows the result.
+
+PENDING_VERIFY_FILE = ROOT / "pending-verify.json"
+
+def geekworm_script():
+    return SOURCE / "scripts" / "battery" / "geekworm" / "setup.sh"
+
+def _boot_time():
+    try:
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                return float(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+
+    return None
+
+def _report_dialog(title, lines, ok):
+    report = ui.dialog()
+
+    with report, ui.card().classes("of-import-card"):
+        with ui.row().classes("w-full items-center no-wrap"):
+            ui.icon(
+                "check_circle" if ok else "error"
+            ).classes("text-positive" if ok else "text-negative").style(
+                "font-size: 28px"
+            )
+
+            ui.label(title).classes("of-section text-subtitle1 font-bold")
+
+        with ui.scroll_area().classes("of-import-list"):
+            ui.label("\n".join(lines[-200:]) or "No output.").classes(
+                "of-dash-flag-list"
+            )
+
+        ui.button("OK", on_click=report.close).classes("of-md-btn w-full")
+
+    report.open()
+
+def _geekworm_ready():
+    if not sys.platform.startswith("linux"):
+        notify("The battery setup runs on the Raspberry Pi only.",
+               type="warning")
+        return False
+
+    if not is_installed():
+        notify("Install OpenFlight first.", type="negative")
+        return False
+
+    if not geekworm_script().exists():
+        notify(
+            "Battery setup script not found. Update OpenFlight first.",
+            type="negative",
+        )
+        return False
+
+    return True
+
+async def verify_geekworm_battery():
+    """Run setup.sh --verify (read-only, no sudo) and show the result."""
+
+    if not _geekworm_ready():
+        return
+
+    code, _last, lines = await run_privileged_script(
+        "Verifying the battery setup",
+        [bash_executable(), str(geekworm_script()), "--verify"],
+        "Read-only checks of the boot settings, EEPROM, kernel modules "
+        "and battery readings.",
+        "",
+        sudo=False,
+    )
+
+    if code is None:
+        return
+
+    ok = code == 0
+
+    log("Battery setup verify: " + ("passed" if ok else f"failed ({code})"))
+
+    _report_dialog(
+        "Battery setup verified" if ok else "Battery verify found problems",
+        lines,
+        ok,
+    )
+
+async def setup_geekworm_battery():
+    """Run the Geekworm battery setup with sudo, then offer a reboot."""
+
+    if not _geekworm_ready():
+        return
+
+    code, last_line, lines = await run_privileged_script(
+        "Setting up the Geekworm battery",
+        [bash_executable(), str(geekworm_script())],
+        "Configures I2C, the X120x overlay and the Pi 5 EEPROM power "
+        "settings. Takes a minute or two.",
+        "The battery setup needs sudo.",
+    )
+
+    if code is None:
+        return
+
+    if code != 0:
+        log(f"Battery setup failed: exit code {code}")
+
+        _report_dialog("Battery setup failed", lines, False)
+        return
+
+    if any("reboot required" in line.lower() for line in lines):
+        try:
+            PENDING_VERIFY_FILE.write_text(
+                json.dumps({"verify": "geekworm", "at": time.time()}),
+                encoding="utf-8",
+            )
+        except OSError as error:
+            log(f"Could not remember the post-reboot verify: {error}")
+
+        await offer_reboot(
+            "Battery setup done",
+            "Reboot the Pi to apply the boot and EEPROM settings. The "
+            "Manager checks the setup automatically after the reboot "
+            "(or tap VERIFY next to the battery setup on the Install tab).",
+        )
+        return
+
+    # Nothing needed a reboot, so the script already verified.
+    _report_dialog("Battery setup verified", lines, True)
+
+async def run_pending_verify():
+    """After the reboot a setup asked for, run its verify once."""
+
+    try:
+        pending = json.loads(PENDING_VERIFY_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+
+    booted = _boot_time()
+
+    # Still the same boot as the setup: wait for the reboot.
+    if booted is not None and booted < float(pending.get("at") or 0):
+        return
+
+    PENDING_VERIFY_FILE.unlink(missing_ok=True)
+
+    if pending.get("verify") == "geekworm":
+        log("Running the battery verify after the reboot.")
+        await verify_geekworm_battery()
 
 # ============================================================
 # Git branch discovery
@@ -8421,8 +8999,9 @@ def build_ui():
     # ============================================================
     #
     # The window launches fullscreen with no title bar, so it needs an
-    # on-screen close. Two taps within three seconds prevent an
-    # accidental close on the touch screen.
+    # on-screen close. Two taps within three seconds open a choice
+    # (close / reboot / shut down / cancel), so a stray tap on the
+    # touch screen does nothing.
 
     exit_state = {"armed": False}
     exit_button = None
@@ -8433,28 +9012,13 @@ def build_ui():
         exit_button.props(
             "icon=close text-color=primary"
         ).tooltip(
-            "Close Control Center"
+            "Close, reboot or shut down"
         )
 
-    async def exit_kiosk():
-        """Close the Control Center window after a confirming tap."""
-
-        if not exit_state["armed"]:
-            exit_state["armed"] = True
-
-            exit_button.props(
-                "icon=warning text-color=negative"
-            ).tooltip(
-                "Tap again to close"
-            )
-
-            ui.timer(3.0, _exit_button_reset, once=True)
-
-            return
-
-        exit_state["armed"] = False
-
+    def close_control_center():
         window = app.native.main_window
+
+        log("Control Center closed.")
 
         if window is not None:
             window.destroy()
@@ -8467,7 +9031,64 @@ def build_ui():
                 "window.close();"
             )
 
-        log("Control Center closed.")
+    async def exit_kiosk():
+        """After a confirming tap, ask: close, reboot or shut down."""
+
+        if not exit_state["armed"]:
+            exit_state["armed"] = True
+
+            exit_button.props(
+                "icon=warning text-color=negative"
+            ).tooltip(
+                "Tap again for options"
+            )
+
+            ui.timer(3.0, _exit_button_reset, once=True)
+
+            return
+
+        _exit_button_reset()
+
+        choice_dialog = ui.dialog()
+
+        with choice_dialog, ui.card().classes("of-loc-card of-exit-card"):
+            ui.label("What would you like to do?").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.button(
+                "CLOSE MANAGER",
+                icon="close",
+                on_click=lambda: choice_dialog.submit("close"),
+            ).classes("of-md-btn w-full")
+
+            with ui.row().classes("w-full no-wrap"):
+                ui.button(
+                    "REBOOT",
+                    icon="restart_alt",
+                    on_click=lambda: choice_dialog.submit("reboot"),
+                ).props("outline").classes("of-md-btn flex-grow")
+
+                ui.button(
+                    "SHUT DOWN",
+                    icon="power_settings_new",
+                    on_click=lambda: choice_dialog.submit("poweroff"),
+                ).props("outline color=negative").classes(
+                    "of-md-btn flex-grow"
+                )
+
+            ui.button(
+                "CANCEL",
+                on_click=lambda: choice_dialog.submit(None),
+            ).props("flat").classes("of-md-btn w-full")
+
+        choice = await choice_dialog
+
+        if choice == "close":
+            close_control_center()
+
+        elif choice in ("reboot", "poweroff"):
+            await power_action(choice)
 
     # ============================================================
     # Header
@@ -8562,7 +9183,7 @@ def build_ui():
         ).props(
             "flat round"
         ).tooltip(
-            "Close Control Center"
+            "Close, reboot or shut down"
         )
 
     # The Sessions tab is plain HTML driven by its own script; tell it
@@ -8723,6 +9344,7 @@ def build_ui():
             ui.timer(5.0, check_update, once=True)
             ui.timer(900.0, check_update)
             ui.timer(3.0, refresh_battery_icon, once=True)
+            ui.timer(6.0, run_pending_verify, once=True)
             ui.timer(120.0, refresh_battery_icon)
 
 
@@ -8856,7 +9478,7 @@ def build_ui():
 
             ui.label(
                 "1) INSTALL the repo and 2) RUN SETUP (DEPS) above, "
-                "then finish with the two steps below."
+                "then finish with the steps below."
             ).classes("text-caption opacity-60")
 
             ui.button(
@@ -8874,7 +9496,19 @@ def build_ui():
             ).classes("text-caption opacity-60")
 
             ui.button(
-                "4. CHECK CAMERA DRIVER",
+                "4. INSTALL CAMERA DRIVER",
+                icon="memory",
+                on_click=install_camera_driver,
+            ).classes("of-md-btn w-full")
+
+            ui.label(
+                "Builds and installs OpenFlight's high-speed OV9281 "
+                "driver for the running kernel. Asks for your password "
+                "(sudo) and needs a reboot afterwards."
+            ).classes("text-caption opacity-60")
+
+            ui.button(
+                "5. CHECK CAMERA DRIVER",
                 icon="camera",
                 on_click=run_camera_check,
             ).classes("of-md-btn w-full")
@@ -8882,6 +9516,26 @@ def build_ui():
             ui.label(
                 "Confirms the high-speed camera driver and sensor are "
                 "ready for capture."
+            ).classes("text-caption opacity-60")
+
+            with ui.row().classes("w-full no-wrap"):
+                ui.button(
+                    "6. SET UP GEEKWORM BATTERY",
+                    icon="battery_charging_full",
+                    on_click=setup_geekworm_battery,
+                ).classes("of-md-btn flex-grow")
+
+                ui.button(
+                    "VERIFY",
+                    icon="fact_check",
+                    on_click=verify_geekworm_battery,
+                ).props("outline").classes("of-md-btn")
+
+            ui.label(
+                "Only for a Geekworm X1202/X1206 UPS. Configures I2C, the "
+                "battery overlay and the Pi 5 power settings (asks for "
+                "your password if sudo needs one), then checks the setup "
+                "automatically after the reboot."
             ).classes("text-caption opacity-60")
 
             install_version_widgets.update(
@@ -9170,6 +9824,7 @@ def build_ui():
                         ).classes(
                             "of-md-btn w-full"
                         )
+
 
                         battery_result_label = ui.label("").classes(
                             "text-caption of-footer"
@@ -10601,6 +11256,52 @@ def of_sessions_file(path: str = ""):
         raise HTTPException(status_code=404)
 
     return FileResponse(target, headers={"Cache-Control": "no-cache"})
+
+@app.post("/of-sessions/delete")
+async def of_sessions_delete(request: Request):
+    """Delete one session log and its camera captures (Sessions tab)."""
+
+    from fastapi import HTTPException
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Bad request")
+
+    log_path = str(body.get("path") or "")
+    captures = [str(item) for item in (body.get("captures") or [])][:500]
+    root = _sessions_root()
+
+    target = (root / log_path) if log_path else None
+
+    # The newest log may still be open for writing while OpenFlight runs.
+    if is_running() and target is not None:
+        try:
+            if time.time() - target.stat().st_mtime < 600:
+                raise HTTPException(
+                    status_code=409,
+                    detail="OpenFlight is running and may still be writing "
+                    "this session. Stop it first.",
+                )
+        except OSError:
+            pass
+
+    try:
+        _deleted, removed, skipped = await asyncio.to_thread(
+            sessions_viewer.delete_session, root, log_path, captures,
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Session not found")
+    except OSError as error:
+        log(f"Session delete failed ({log_path}): {error}")
+        raise HTTPException(status_code=500, detail="Delete failed. Check logs.")
+
+    log(
+        f"Session deleted: {log_path} ({removed} captures"
+        + (f", skipped {len(skipped)}" if skipped else "") + ")"
+    )
+
+    return {"deleted": True, "captures": removed, "skipped": skipped}
 
 @app.get("/of-sessions/npz")
 def of_sessions_npz(path: str = ""):
