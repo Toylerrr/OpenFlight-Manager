@@ -128,6 +128,8 @@ Turn on **Get beta updates** under Settings → Developer to be offered beta bui
 
 - **Settings transfer:** export and import settings, or move them between rigs with QR codes.
 - **Automatic updates:** get notified when a newer manager release is available.
+- **Safe updates:** every update is checked against the release's SHA-256 before it is installed. The previous version is kept until the new one has started once. If the new version fails to start, the next launch puts the previous one back and says so.
+- **Power-cut safe settings:** settings, profiles and wizard progress are saved so a power cut mid-save can't damage them. The previous copy is kept as a `.bak`. If the main file is damaged, the manager restores from the backup and tells you on the next start.
 - **Light and dark themes:** toggle from the top bar.
 - **Touchscreen friendly:** built-in on-screen keyboard and touch scrolling, sized for the 7-inch display.
 - **Hardware detection:** loading default settings probes the rig and adapts the hardware flags.
@@ -147,6 +149,8 @@ Everything runs locally on the Raspberry Pi. An internet connection is only need
 Push a `vX.Y.Z` tag to build and publish a stable release that every manager is offered.
 
 Push a tag with a prerelease suffix, such as `v0.3.0-beta.1`, to publish a **beta**. It is published as a GitHub prerelease and never becomes "latest", so only managers with **Get beta updates** turned on are offered it. Beta rigs also move on to any stable release that is newer than their beta.
+
+The build publishes a `.sha256` file next to each release asset. Managers refuse to install a release that has none, so attach both files if you ever publish a release by hand.
 
 ## Requirements
 

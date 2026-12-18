@@ -14,6 +14,7 @@ Installation:
 import asyncio
 import time
 import base64
+import copy
 import io
 import json
 import os
@@ -207,36 +208,177 @@ DEFAULT_SETTINGS = {
     },
 }
 
-def load_settings():
+# Crash-safe file writes
+#
+# The rig runs on an SD card and often on a battery, so a power
+# cut can land in the middle of a save. A plain write_text then
+# leaves a truncated file, and the next start silently fell back
+# to defaults. Writes now go to a temporary file in the same
+# folder, are flushed to disk, and replace the target in one
+# rename; the previous version is kept as <name>.bak and reads
+# fall back to it when the main file is missing or unreadable.
+
+_atomic_write_lock = threading.Lock()
+
+def _fsync_directory(folder):
+    """Persist a rename in folder (best effort; not all FS allow it)."""
+
     try:
-        if SETTINGS_FILE.exists():
-            loaded = json.loads(SETTINGS_FILE.read_text())
+        descriptor = os.open(str(folder), os.O_RDONLY)
+    except OSError:
+        return
 
-            merged = {
-                **DEFAULT_SETTINGS,
-                **loaded,
-            }
-
-            # Deep-merge the flag dict so new defaults appear in
-            # existing installs without erasing user choices.
-            merged["flags"] = {
-                **DEFAULT_SETTINGS.get("flags", {}),
-                **(loaded.get("flags") or {}),
-            }
-
-            return merged
-
-    except Exception:
+    try:
+        os.fsync(descriptor)
+    except OSError:
         pass
+    finally:
+        os.close(descriptor)
 
-    return DEFAULT_SETTINGS.copy()
+def backup_path(path):
+    """Where write_text_atomic keeps the previous version of path."""
+
+    path = Path(path)
+    return path.with_name(path.name + ".bak")
+
+def write_text_atomic(path, text, backup=True):
+    """Replace path with text so a power cut never leaves it torn.
+
+    The new content is written to a unique temporary file next to
+    path, fsynced, and renamed over path. With backup, the current
+    file is first renamed to path.bak, so a crash between the two
+    renames still leaves the last good version for
+    read_json_with_backup. Raises OSError like write_text.
+    """
+
+    import tempfile
+
+    path = Path(path)
+    folder = path.parent
+    folder.mkdir(parents=True, exist_ok=True)
+
+    descriptor, temporary = tempfile.mkstemp(
+        prefix="." + path.name + ".", suffix=".tmp", dir=str(folder),
+    )
+
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8",
+                       newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        os.chmod(temporary, 0o644)
+
+        with _atomic_write_lock:
+            if backup and path.is_file():
+                os.replace(path, backup_path(path))
+
+            os.replace(temporary, path)
+
+        _fsync_directory(folder)
+
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+def write_json_atomic(path, data, indent=2, backup=True):
+    """write_text_atomic for a JSON document."""
+
+    write_text_atomic(path, json.dumps(data, indent=indent), backup=backup)
+
+def read_json_with_backup(path):
+    """(data, source) for a JSON file written by write_json_atomic.
+
+    source is "main" when path itself parsed, "backup" when path was
+    missing or unreadable and path.bak was used instead, "damaged"
+    when path was unreadable and no backup could be read, and None
+    when neither exists (data is None for the last two). A damaged
+    main file is kept as path.corrupt for troubleshooting, and the
+    main file is rewritten from the backup when one was used.
+    """
+
+    path = Path(path)
+    damaged = False
+
+    try:
+        return json.loads(path.read_text(encoding="utf-8")), "main"
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        damaged = True
+
+    try:
+        data = json.loads(backup_path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+
+    if damaged:
+        try:
+            os.replace(path, path.with_name(path.name + ".corrupt"))
+        except OSError:
+            pass
+
+    if data is not None:
+        # Heal the main file from the backup, so listings that look
+        # for path (profiles) keep finding it.
+        try:
+            write_json_atomic(path, data, backup=False)
+        except OSError:
+            pass
+
+    if data is None:
+        return None, ("damaged" if damaged else None)
+
+    return data, "backup"
+
+# Set when load_settings had to recover: logged at startup and
+# shown once in the UI, since a silent reset is what this guards
+# against.
+settings_recovery_note = None
+
+def load_settings():
+    global settings_recovery_note
+
+    loaded, source = read_json_with_backup(SETTINGS_FILE)
+
+    if source == "backup":
+        settings_recovery_note = (
+            "Settings were damaged (likely a power cut while saving). "
+            "Restored the last good copy."
+        )
+
+    elif source == "damaged":
+        settings_recovery_note = (
+            "Settings were damaged and no backup was found, so the "
+            "defaults are in use. The damaged file was kept as "
+            "settings.json.corrupt."
+        )
+
+    if not isinstance(loaded, dict):
+        return copy.deepcopy(DEFAULT_SETTINGS)
+
+    merged = {
+        **copy.deepcopy(DEFAULT_SETTINGS),
+        **loaded,
+    }
+
+    # Deep-merge the flag dict so new defaults appear in
+    # existing installs without erasing user choices.
+    merged["flags"] = {
+        **DEFAULT_SETTINGS.get("flags", {}),
+        **(loaded.get("flags") or {}),
+    }
+
+    return merged
 
 settings = load_settings()
 
 def save_settings():
-    SETTINGS_FILE.write_text(
-        json.dumps(settings, indent=4)
-    )
+    write_json_atomic(SETTINGS_FILE, settings, indent=4)
 
 # ============================================================
 # Advanced flag registry
@@ -4273,9 +4415,10 @@ async def setup_geekworm_battery(offer=True):
 
     if any("reboot required" in line.lower() for line in lines):
         try:
-            PENDING_VERIFY_FILE.write_text(
-                json.dumps({"verify": "geekworm", "at": time.time()}),
-                encoding="utf-8",
+            write_json_atomic(
+                PENDING_VERIFY_FILE,
+                {"verify": "geekworm", "at": time.time()},
+                indent=None, backup=False,
             )
         except OSError as error:
             log(f"Could not remember the post-reboot verify: {error}")
@@ -5930,11 +6073,9 @@ async def inclinometer_allow_i2c():
     return code == 0
 
 def load_setup_wizard_state():
-    try:
-        data = json.loads(SETUP_WIZARD_STATE.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            data = {}
-    except (OSError, ValueError):
+    data, _source = read_json_with_backup(SETUP_WIZARD_STATE)
+
+    if not isinstance(data, dict):
         data = {}
 
     if SETUP_WIZARD_MARKER.exists():
@@ -5947,10 +6088,7 @@ def save_setup_wizard_state(**changes):
     data.update(changes)
 
     try:
-        SETUP_WIZARD_STATE.parent.mkdir(parents=True, exist_ok=True)
-        SETUP_WIZARD_STATE.write_text(
-            json.dumps(data, indent=2), encoding="utf-8",
-        )
+        write_json_atomic(SETUP_WIZARD_STATE, data)
     except OSError as error:
         log(f"Could not save the setup wizard state: {error}")
 
@@ -8889,10 +9027,7 @@ async def save_profile():
     existed = _profile_path(name).exists()
 
     try:
-        _profile_path(name).write_text(
-            json.dumps(profile_snapshot(), indent=2),
-            encoding="utf-8",
-        )
+        write_json_atomic(_profile_path(name), profile_snapshot())
 
     except OSError as io_error:
         log(f"Profile save failed: {io_error}")
@@ -8948,7 +9083,11 @@ def active_profile_state():
         profile = _profile_state_cache.get(key)
 
         if profile is None:
-            profile = json.loads(path.read_text(encoding="utf-8"))
+            profile, _source = read_json_with_backup(path)
+
+            if profile is None:
+                return name, "missing"
+
             _profile_state_cache.clear()
             _profile_state_cache[key] = profile
 
@@ -9003,13 +9142,13 @@ async def apply_profile_by_name(name):
         )
         return
 
-    try:
-        profile = json.loads(
-            _profile_path(name).read_text(encoding="utf-8")
-        )
+    profile, source = read_json_with_backup(_profile_path(name))
 
-    except (OSError, json.JSONDecodeError) as io_error:
-        log(f"Profile read failed ({name}): {io_error}")
+    if source == "backup":
+        log(f"Profile {name} was damaged; using its backup copy.")
+
+    if profile is None:
+        log(f"Profile read failed ({name}): {source or 'missing'}")
 
         notify(
             "Could not read that profile.",
@@ -9095,6 +9234,7 @@ async def delete_profile():
 
         try:
             target.unlink(missing_ok=True)
+            backup_path(target).unlink(missing_ok=True)
 
         except OSError as io_error:
             log(f"Profile delete failed: {io_error}")
@@ -10017,6 +10157,218 @@ def _remove_path(path):
     except OSError:
         pass
 
+def _fetch_release_checksum(url):
+    """The SHA-256 hex digest published at url (raises on failure).
+
+    The file is sha256sum's own output ("<hex>  <name>"); only the
+    first field is used.
+    """
+
+    import urllib.request
+
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "openflight-manager"},
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            text = response.read(4096).decode("ascii", "replace")
+    except Exception as error:
+        raise OSError(
+            f"No checksum published for this release ({error}); "
+            "not installing."
+        ) from error
+
+    field = (text.split() or [""])[0].lower()
+
+    if not re.fullmatch(r"[0-9a-f]{64}", field):
+        raise OSError("The release's checksum file is not a SHA-256 "
+                      "digest; not installing.")
+
+    return field
+
+def _looks_runnable(path):
+    """Whether path is an executable ELF file, or a onedir folder
+    holding one."""
+
+    path = Path(path)
+
+    if path.is_dir():
+        path = path / "openflight-manager"
+
+    try:
+        with path.open("rb") as handle:
+            magic = handle.read(4)
+    except OSError:
+        return False
+
+    return magic == b"\x7fELF" and os.access(path, os.X_OK)
+
+# Update rollback
+#
+# After a self-update the previous build is kept as
+# ~/.openflight/openflight-manager.prev and UPDATE_PENDING_FILE
+# records the new tag and how many times it has been launched.
+# Every launcher (desktop entry, menu entry, boot unit) runs
+# ROLLBACK_SCRIPT before the manager: the first launch is the new
+# build's try; if it is launched again and the new build never
+# confirmed a clean start, the script swaps .prev back in and
+# leaves ROLLED_BACK_FILE for the restored build to report.
+UPDATE_PENDING_FILE = ROOT / "update-pending"
+ROLLED_BACK_FILE = ROOT / "update-rolled-back"
+ROLLBACK_SCRIPT = ROOT / "rollback-check.sh"
+PREVIOUS_BINARY = ROOT / "openflight-manager.prev"
+
+# Seconds a new build must keep serving (or the first page it
+# serves) before its update counts as good.
+UPDATE_CONFIRM_SECONDS = 20.0
+
+ROLLBACK_SCRIPT_TEXT = """\
+#!/bin/sh
+# Written by OpenFlight Manager. Runs before every launch: when a
+# self-update's new build was launched before and never reported a
+# clean start, put the previous build back.
+T="$HOME/.openflight"
+P="$T/update-pending"
+BIN="$T/openflight-manager"
+PREV="$T/openflight-manager.prev"
+[ -f "$P" ] || exit 0
+if ! [ -e "$PREV" ]; then rm -f "$P"; exit 0; fi
+n=$(sed -n 1p "$P"); tag=$(sed -n 2p "$P")
+case "$n" in ''|*[!0-9]*) n=0;; esac
+n=$((n + 1))
+if [ "$n" -lt 2 ]; then
+    printf '%s\\n%s\\n' "$n" "$tag" > "$P"
+    exit 0
+fi
+rm -rf "$BIN.failed"
+mv -f "$BIN" "$BIN.failed" 2>/dev/null
+if mv -f "$PREV" "$BIN"; then
+    printf '%s\\n' "$tag" > "$T/update-rolled-back"
+    rm -f "$P"
+    mkdir -p "$T/logs"
+    echo "[rollback] $tag did not start; restored the previous build" >> "$T/logs/manager.log"
+else
+    mv -f "$BIN.failed" "$BIN" 2>/dev/null
+fi
+exit 0
+"""
+
+def write_rollback_script():
+    """Install ROLLBACK_SCRIPT (best effort; launchers skip it when
+    it is missing)."""
+
+    try:
+        if not ROLLBACK_SCRIPT.exists() \
+                or ROLLBACK_SCRIPT.read_text(encoding="utf-8") \
+                != ROLLBACK_SCRIPT_TEXT:
+            write_text_atomic(ROLLBACK_SCRIPT, ROLLBACK_SCRIPT_TEXT,
+                              backup=False)
+
+        ROLLBACK_SCRIPT.chmod(0o755)
+
+    except OSError as error:
+        log(f"Could not write the rollback check: {error}")
+
+def _arm_update_rollback(tag):
+    """Record a fresh update so a failed first start rolls back."""
+
+    write_rollback_script()
+
+    try:
+        write_text_atomic(UPDATE_PENDING_FILE, f"0\n{tag}\n",
+                          backup=False)
+        log(f"Kept the previous build until {tag} starts cleanly.")
+
+    except OSError as error:
+        # Without the marker there is nothing to roll back to on
+        # purpose: drop .prev rather than keep 100+ MB around.
+        log(f"Could not arm the update rollback: {error}")
+        _remove_path(PREVIOUS_BINARY)
+
+def _pending_update_tag():
+    try:
+        lines = UPDATE_PENDING_FILE.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+
+    return lines[1].strip() if len(lines) > 1 else ""
+
+_update_confirm_lock = threading.Lock()
+
+def confirm_update_started(reason):
+    """The new build is up: drop the rollback copy and marker."""
+
+    with _update_confirm_lock:
+        tag = _pending_update_tag()
+
+        if tag is None or tag != (APP_VERSION or ""):
+            return
+
+        UPDATE_PENDING_FILE.unlink(missing_ok=True)
+        _remove_path(PREVIOUS_BINARY)
+
+        log(f"Update to {tag} confirmed ({reason}); removed the "
+            "previous build.")
+
+# Shown once on the first page (see inject_client_scripts).
+_startup_notes = []
+
+def startup_notes():
+    """Messages for the operator from this start's recovery checks."""
+
+    notes = list(_startup_notes)
+
+    if settings_recovery_note:
+        notes.insert(0, settings_recovery_note)
+
+    return notes
+
+def note_update_startup():
+    """Called early in main(): report a rollback, and start the
+    clock that confirms a pending update."""
+
+    try:
+        failed = ROLLED_BACK_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        failed = None
+
+    if failed is not None:
+        ROLLED_BACK_FILE.unlink(missing_ok=True)
+
+        text = (f"The update to {failed or 'the new version'} did not "
+                "start, so the previous version was restored.")
+
+        log(text)
+        _startup_notes.append(text)
+
+    # Keep the script current on every start, so launchers that
+    # call it always find it.
+    if getattr(sys, "frozen", False):
+        write_rollback_script()
+
+    tag = _pending_update_tag()
+
+    if tag is None:
+        return
+
+    if tag != (APP_VERSION or ""):
+        log(f"Update to {tag} is pending, but this is "
+            f"{APP_VERSION or 'a source run'}; leaving it.")
+        return
+
+    log(f"Update to {tag}: first start; confirming in "
+        f"{UPDATE_CONFIRM_SECONDS:g} s.")
+
+    timer = threading.Timer(
+        UPDATE_CONFIRM_SECONDS,
+        confirm_update_started,
+        args=("kept running",),
+    )
+    timer.daemon = True
+    timer.start()
+
 def _download_manager_update(tag):
     """Install the release's package over the current install.
 
@@ -10054,7 +10406,14 @@ def _download_manager_update(tag):
             "/openflight-manager-linux-arm64.tar.gz"
         )
 
+        import hashlib
         import urllib.request
+
+        # The release publishes the tarball's SHA-256 next to it
+        # (see the CI Package step). A release without one, or a
+        # download that does not match it, is never installed.
+        expected = _fetch_release_checksum(url + ".sha256")
+        digest = hashlib.sha256()
 
         request = urllib.request.Request(
             url,
@@ -10072,10 +10431,19 @@ def _download_manager_update(tag):
                     break
 
                 out.write(chunk)
+                digest.update(chunk)
                 size += len(chunk)
 
                 if size and size % (16 << 20) < (1 << 16):
                     log(f"Manager update download: {size} bytes...")
+
+        if digest.hexdigest() != expected:
+            raise OSError(
+                f"Checksum mismatch for {tag}: expected {expected}, "
+                f"got {digest.hexdigest()}. Not installing."
+            )
+
+        log(f"Manager update {tag}: checksum OK ({expected[:12]}...).")
 
         shutil.rmtree(stage, ignore_errors=True)
         stage.mkdir(parents=True)
@@ -10093,6 +10461,10 @@ def _download_manager_update(tag):
         if tar_exit != 0 or not staged.exists():
             raise OSError(f"Package extraction failed (tar exit {tar_exit})")
 
+        if not _looks_runnable(staged):
+            raise OSError("The downloaded package holds no runnable "
+                          "openflight-manager; not installing.")
+
         _remove_path(prev)
 
         if app_dir.exists():
@@ -10101,7 +10473,15 @@ def _download_manager_update(tag):
         shutil.move(str(staged), str(app_dir))
 
         shutil.rmtree(stage, ignore_errors=True)
-        _remove_path(prev)
+
+        # The previous build stays as .prev until the new one has
+        # started once (note_update_startup). The launchers run
+        # rollback-check.sh first, which puts .prev back when the
+        # new build never got that far.
+        if app_dir == INSTALLED_BINARY and prev.exists():
+            _arm_update_rollback(tag)
+        else:
+            _remove_path(prev)
 
         ball.unlink(missing_ok=True)
 
@@ -10130,7 +10510,7 @@ LAUNCHER_DESKTOP = """\
 Type=Application
 Name=OpenFlight Manager
 Comment=Downloads (once) and starts the OpenFlight Control Center
-Exec=/bin/sh -c 'T="$HOME/.openflight"; LOG="$T/logs"; BASE="https://github.com/Toylerrr/OpenFlight-Manager"; URL="$BASE/releases/latest/download/openflight-manager"; ICON="$BASE/raw/main/photos/manager-logo.png"; BIN="$T/openflight-manager"; mkdir -p "$T" "$LOG"; if ! [ -x "$BIN" ]; then echo "[$(date +%%T)] downloading $URL" >> "$LOG/desktop.log"; a=0; until curl -fsSL "$URL" -o "$T/part" && [ -s "$T/part" ]; do a=$((a+1)); if [ "$a" -ge 3 ]; then notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%%T)] download from $URL failed after 3 attempts" >> "$LOG/desktop.log"; rm -f "$T/part"; exit 1; fi; echo "[$(date +%%T)] download attempt $a failed; retrying in 5 s" >> "$LOG/desktop.log"; sleep 5; done; chmod +x "$T/part" && mv -f "$T/part" "$BIN" || { echo "[$(date +%%T)] install step failed" >> "$LOG/desktop.log"; exit 1; }; mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps"; curl -fsSL "$ICON" -o "$HOME/.local/share/icons/hicolor/256x256/apps/openflight-manager.png" || true; echo "[$(date +%%T)] installed from $URL" >> "$LOG/desktop.log"; fi; exec "$BIN"'
+Exec=/bin/sh -c 'T="$HOME/.openflight"; LOG="$T/logs"; BASE="https://github.com/Toylerrr/OpenFlight-Manager"; URL="$BASE/releases/latest/download/openflight-manager"; ICON="$BASE/raw/main/photos/manager-logo.png"; BIN="$T/openflight-manager"; mkdir -p "$T" "$LOG"; if ! [ -x "$BIN" ]; then echo "[$(date +%%T)] downloading $URL" >> "$LOG/desktop.log"; a=0; until curl -fsSL "$URL" -o "$T/part" && [ -s "$T/part" ]; do a=$((a+1)); if [ "$a" -ge 3 ]; then notify-send -u critical "OpenFlight" "Download failed - see $LOG/desktop.log" || true; echo "[$(date +%%T)] download from $URL failed after 3 attempts" >> "$LOG/desktop.log"; rm -f "$T/part"; exit 1; fi; echo "[$(date +%%T)] download attempt $a failed; retrying in 5 s" >> "$LOG/desktop.log"; sleep 5; done; chmod +x "$T/part" && mv -f "$T/part" "$BIN" || { echo "[$(date +%%T)] install step failed" >> "$LOG/desktop.log"; exit 1; }; mkdir -p "$HOME/.local/share/icons/hicolor/256x256/apps"; curl -fsSL "$ICON" -o "$HOME/.local/share/icons/hicolor/256x256/apps/openflight-manager.png" || true; echo "[$(date +%%T)] installed from $URL" >> "$LOG/desktop.log"; fi; [ -x "$T/rollback-check.sh" ] && "$T/rollback-check.sh"; exec "$BIN"'
 TryExec=curl
 Terminal=false
 Icon=openflight-manager
@@ -10255,7 +10635,13 @@ def ensure_installed_layout():
     # 1. The binary, minus leftovers: the launcher's interrupted
     # download (~/.openflight/part) and a previous binary kept by
     # an older updater.
-    for stale in (ROOT / "part", ROOT / "openflight-manager.prev"):
+    stale_paths = [ROOT / "part"]
+
+    # .prev is the rollback copy while an update is pending.
+    if not UPDATE_PENDING_FILE.exists():
+        stale_paths.append(PREVIOUS_BINARY)
+
+    for stale in stale_paths:
         try:
             if stale.is_file() \
                     and datetime.now().timestamp() - stale.stat().st_mtime > 600:
@@ -10285,6 +10671,19 @@ def ensure_installed_layout():
 
     except (OSError, subprocess.SubprocessError) as error:
         log(f"Install check: could not update the autostart unit: {error}")
+
+    # Launchers written by an older build: bring them up to the
+    # current Exec line (it runs the update rollback check).
+    for path in (home / ".local/share/applications"
+                 / "openflight-manager.desktop",
+                 home / "Desktop" / "openflight-manager.desktop"):
+        try:
+            if path.is_file() \
+                    and path.read_text(encoding="utf-8") != LAUNCHER_DESKTOP:
+                _refresh_installed_launcher()
+                break
+        except OSError:
+            pass
 
     # 3. The launcher, with its icon.
     menu = home / ".local/share/applications" / "openflight-manager.desktop"
@@ -10528,7 +10927,9 @@ AUTOSTART_UNIT_DIR = Path.home() / ".config/systemd/user"
 # default.target of the user manager is always reached at login;
 # ExecStartPre then waits for the desktop's XWayland socket before
 # the manager starts, so chromium gets a real display. The manager
-# itself exits when its kiosk closes, so Restart stays off.
+# itself exits when its kiosk closes, so Restart stays off. The
+# rollback check (see Update rollback) runs first; "-" lets the
+# start go ahead when the script is missing or fails.
 MANAGER_UNIT = """\
 [Unit]
 Description=OpenFlight Control Center
@@ -10536,6 +10937,7 @@ Description=OpenFlight Control Center
 [Service]
 Environment=DISPLAY=:0
 ExecStartPre=/bin/sh -c 'd=0; while [ $d -lt 120 ] && ! [ -S /tmp/.X11-unix/X0 ]; do sleep 1; d=$((d+1)); done'
+ExecStartPre=-%h/.openflight/rollback-check.sh
 ExecStart=%h/.openflight/openflight-manager
 
 [Install]
@@ -14170,6 +14572,8 @@ KEYBOARD_JS = """
 })();
 """
 
+startup_notes_shown = False
+
 @app.on_connect
 async def inject_client_scripts():
     """Apply the stored theme and scroll shim on browser connect."""
@@ -14179,6 +14583,19 @@ async def inject_client_scripts():
     ui.run_javascript(KEYBOARD_JS)
     ui.run_javascript(TAB_SCROLL_JS)
     ui.run_javascript(sessions_viewer.SESSIONS_JS)
+
+    # Recovery notes (damaged settings restored from the backup, an
+    # update that was rolled back) are shown once, on the first page.
+    global startup_notes_shown
+
+    if not startup_notes_shown:
+        startup_notes_shown = True
+
+        await asyncio.to_thread(confirm_update_started, "page served")
+
+        for note in startup_notes():
+            notify(note, type="warning", timeout=0,
+                   close_button="Dismiss")
 
     # Always-on identity guard: every page carries the build it was
     # served by and reloads itself the moment a DIFFERENT build
@@ -14774,6 +15191,13 @@ def _ask_running_manager_to_reopen(port):
 
 def main():
     log(f"Control Center build {APP_STAMP}")
+
+    if settings_recovery_note:
+        log(settings_recovery_note)
+
+    # A new manager build that reached this point has started:
+    # finish (or roll back the bookkeeping of) a pending update.
+    note_update_startup()
 
     try:
         port = int(settings["web_port"])
