@@ -8585,17 +8585,17 @@ async def apply_profile_by_name(name):
 
     confirm = ui.dialog().props("persistent")
 
-    with confirm, ui.card().classes("of-qr-card"):
+    with confirm, ui.card().classes("of-loc-card"):
         ui.label(
             f"Applying {name} changes "
             f"{len(changes)} setting"
             + ("" if len(changes) == 1 else "s") + ":"
-        ).classes("of-section text-caption")
+        ).classes("of-section text-subtitle2 font-bold")
 
         with ui.scroll_area().classes("of-diff-scroll"):
             for line in changes:
                 ui.label(line).classes(
-                    "text-caption font-mono of-diff-line"
+                    "text-body2 font-mono of-diff-line"
                 )
 
         with ui.row().classes("w-full"):
@@ -10479,8 +10479,17 @@ def build_ui():
     .of-diff-line {
         font-family: ui-monospace, SFMono-Regular,
             Menlo, Consolas, monospace;
-        font-size: 0.78rem;
-        white-space: nowrap;
+        font-size: 0.88rem;
+        line-height: 1.35;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+
+    .of-diff-scroll .q-scrollarea__content {
+        width: 100%;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
     }
 
     .of-preview-wrap {
@@ -10810,13 +10819,56 @@ def build_ui():
         min-height: 40px;
     }
 
-    .of-swap-list {
-        width: min(420px, 80vw);
-        height: min(260px, 50vh);
+    .of-swap-card {
+        width: min(560px, 86vw);
     }
 
-    .of-swap-list .q-btn {
-        margin-bottom: 6px;
+    .of-swap-list {
+        width: 100%;
+        max-height: min(300px, 50vh);
+        overflow-y: auto;
+        flex-wrap: nowrap;
+    }
+
+    .of-swap-item {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        width: 100%;
+        box-sizing: border-box;
+        min-height: 52px;
+        padding: 8px 14px;
+        margin-bottom: 8px;
+        border: 1px solid var(--of-border);
+        border-radius: var(--of-radius);
+        background: var(--of-bg);
+        color: var(--of-text);
+        cursor: pointer;
+    }
+
+    .of-swap-item:active {
+        border-color: var(--of-accent);
+    }
+
+    .of-swap-active {
+        border-color: var(--of-accent);
+    }
+
+    .of-swap-icon {
+        font-size: 22px;
+        color: var(--of-text-muted);
+    }
+
+    .of-swap-active .of-swap-icon {
+        color: var(--of-accent);
+    }
+
+    .of-swap-name {
+        flex: 1 1 auto;
+        font-size: 17px;
+        font-weight: 600;
+        color: var(--of-text);
+        overflow-wrap: anywhere;
     }
 
     @media (max-width: 600px) {
@@ -11170,23 +11222,34 @@ def build_ui():
                 picker = ui.dialog()
                 current = settings.get("active_profile") or ""
 
-                with picker, ui.card().classes("of-qr-card"):
+                # Themed card (not the cream QR card): gold text on
+                # cream was hard to read on the rig screen.
+                with picker, ui.card().classes("of-loc-card of-swap-card"):
                     ui.label("Switch profile").classes(
                         "of-section text-subtitle1 font-bold"
                     )
 
-                    with ui.scroll_area().classes("of-swap-list"):
+                    with ui.column().classes("of-swap-list gap-0"):
                         for profile_name in names:
-                            ui.button(
-                                profile_name,
-                                icon=(
-                                    "check" if profile_name == current
-                                    else "style"
-                                ),
-                                on_click=lambda _e, n=profile_name: picker.submit(n),
-                            ).props(
-                                "outline align=left no-caps"
-                            ).classes("of-md-btn w-full")
+                            active = profile_name == current
+
+                            with ui.element("div").classes(
+                                "of-swap-item"
+                                + (" of-swap-active" if active else "")
+                            ).on(
+                                "click",
+                                lambda _e, n=profile_name: picker.submit(n),
+                            ):
+                                ui.icon(
+                                    "check_circle" if active else "style"
+                                ).classes("of-swap-icon")
+
+                                ui.label(profile_name).classes(
+                                    "of-swap-name"
+                                )
+
+                                if active:
+                                    ui.label("ACTIVE").classes("of-badge")
 
                     ui.button(
                         "CANCEL",
