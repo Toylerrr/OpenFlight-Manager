@@ -7200,6 +7200,7 @@ async def read_process_output(proc):
 
         # OpenFlight is gone; give the screen back to the manager.
         restore_manager()
+        unpark_kiosk_browser()
 
         # Status updates must never take the log reader down;
         # UI errors are logged instead of fatal.
@@ -7287,6 +7288,10 @@ async def start_openflight():
             # Minimize only after a real spawn; the reader task
             # restores the window whenever OpenFlight exits.
             minimize_manager()
+
+            # Headless builds: close the chromium kiosk outright
+            # to free its memory; reopened when OpenFlight exits.
+            schedule_kiosk_park(process)
 
             notify(
                 "OpenFlight launched.",
@@ -14235,6 +14240,17 @@ def of_shutdown():
 
     return {"ok": True}
 
+@app.post("/of-kiosk-reopen")
+def of_kiosk_reopen():
+    """Bring a parked Control Center window back early.
+
+    A second launch (desktop icon) while OpenFlight runs finds the
+    port taken and calls this, so the icon still opens the manager
+    instead of doing nothing until OpenFlight exits.
+    """
+
+    return {"reopened": unpark_kiosk_browser()}
+
 # ============================================================
 # Session viewer routes (read-only)
 # ============================================================
@@ -14451,6 +14467,79 @@ def gui_backend_available():
 # attached across a self-update restart).
 kiosk_browser_pid = None
 
+# Parking: while OpenFlight runs, its own kiosk owns the screen and
+# needs the memory (radar, camera). The manager's browser is then
+# closed outright, freeing a few hundred MB, and reopened when
+# OpenFlight exits. The server keeps running meanwhile, so it still
+# logs OpenFlight's output and notices the exit.
+#
+# States: "open" (normal), "parking" (browser told to close),
+# "parked" (closed, waiting), "reopen" (OpenFlight gone, respawn).
+# The watcher only shuts the manager down when the browser closes
+# in the "open" state, i.e. when the operator closed it.
+kiosk_state = {"mode": "open"}
+kiosk_condition = threading.Condition()
+
+# Seconds to wait after starting OpenFlight before closing the
+# manager's browser, so OpenFlight's kiosk is on screen first and
+# a launch that fails at once never closes anything.
+KIOSK_PARK_DELAY = 5.0
+
+def park_kiosk_browser(proc):
+    """Close the manager's kiosk browser while proc (OpenFlight) runs.
+
+    Only applies to the chromium kiosk of headless builds; native
+    windows keep the minimize/restore behaviour.
+    """
+
+    if proc.poll() is not None or process is not proc:
+        return
+
+    with kiosk_condition:
+        pid = kiosk_browser_pid
+
+        if (kiosk_state["mode"] != "open" or pid is None
+                or not _pid_alive(pid)):
+            return
+
+        kiosk_state["mode"] = "parking"
+
+    log("Closing the Control Center window while OpenFlight runs "
+        "to free memory; it reopens when OpenFlight exits.")
+
+    try:
+        os.kill(pid, signal.SIGTERM)
+
+    except OSError as error:
+        log(f"Could not close the Control Center window: {error}")
+
+        with kiosk_condition:
+            if kiosk_state["mode"] == "parking":
+                kiosk_state["mode"] = "open"
+
+def schedule_kiosk_park(proc):
+    """Park the kiosk browser once OpenFlight has had time to show."""
+
+    if kiosk_browser_pid is None:
+        return
+
+    timer = threading.Timer(KIOSK_PARK_DELAY, park_kiosk_browser,
+                            args=(proc,))
+    timer.daemon = True
+    timer.start()
+
+def unpark_kiosk_browser():
+    """Reopen the manager's kiosk browser if it was parked."""
+
+    with kiosk_condition:
+        if kiosk_state["mode"] in ("parking", "parked"):
+            kiosk_state["mode"] = "reopen"
+            kiosk_condition.notify_all()
+
+            return True
+
+    return False
+
 def _pid_alive(pid):
     try:
         os.kill(pid, 0)
@@ -14545,30 +14634,64 @@ def launch_kiosk_browser(port):
         # --password-store=basic: keep chromium out of the GNOME
         # keyring, whose unlock prompt otherwise blocks the kiosk
         # (the manager stores nothing secret). --no-first-run skips
-        # the welcome page on fresh rigs.
+        # the welcome page on fresh rigs. --user-data-dir: a profile
+        # of its own, so this is a separate chromium from
+        # OpenFlight's kiosk. With a shared profile, one chromium
+        # hosts both windows, and closing the manager's while
+        # OpenFlight runs (parking) would take OpenFlight's down too.
+        profile = ROOT / "kiosk-profile"
+
+        try:
+            profile.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
         command = [
             browser,
             "--kiosk",
             "--password-store=basic",
             "--no-first-run",
+            f"--user-data-dir={profile}",
             f"http://127.0.0.1:{port}",
         ]
 
-        try:
-            browser_proc = subprocess.Popen(
-                command,
-                env=child_environment(),
-            )
+        while True:
+            try:
+                browser_proc = subprocess.Popen(
+                    command,
+                    env=child_environment(),
+                )
 
-        except Exception as error:
-            log(f"Could not open the kiosk browser: {error}")
-            return
+            except Exception as error:
+                log(f"Could not open the kiosk browser: {error}")
+                return
 
-        kiosk_browser_pid = browser_proc.pid
+            kiosk_browser_pid = browser_proc.pid
 
-        log(f"Kiosk browser opened (PID {browser_proc.pid}).")
+            log(f"Kiosk browser opened (PID {browser_proc.pid}).")
 
-        browser_proc.wait()
+            browser_proc.wait()
+
+            with kiosk_condition:
+                if kiosk_state["mode"] == "parking":
+                    kiosk_state["mode"] = "parked"
+
+                if kiosk_state["mode"] == "parked":
+                    kiosk_browser_pid = None
+                    log("Kiosk browser parked while OpenFlight runs.")
+
+                    kiosk_condition.wait_for(
+                        lambda: kiosk_state["mode"] == "reopen"
+                    )
+
+                reopen = kiosk_state["mode"] == "reopen"
+                kiosk_state["mode"] = "open"
+
+            if reopen:
+                log("Reopening the kiosk browser.")
+                continue
+
+            break
 
         log("Kiosk browser closed; shutting down.")
         sleep(0.5)
@@ -14576,14 +14699,19 @@ def launch_kiosk_browser(port):
 
     threading.Thread(target=run, daemon=True).start()
 
+# Where onefile builds unpack themselves: /var/tmp since builds
+# pass --runtime-tmpdir /var/tmp (disk, not RAM), /tmp before that.
+# Both are swept so dirs left by older builds still get cleaned.
+EXTRACTION_PARENTS = (Path("/var/tmp"), Path("/tmp"))
+
 def cleanup_stale_extracted_bundles():
-    """Delete /tmp/_MEI extraction dirs orphaned by self-updates.
+    """Delete _MEI extraction dirs orphaned by self-updates.
 
     Replacing the running image skips PyInstaller's normal temp-dir
     cleanup, so every update would leave its whole extracted Python
-    (hundreds of MB in tmpfs) behind. A dir is ours and orphaned
-    only if it carries this app's version marker and no running
-    process still has _MEIPASS2 pointed at it.
+    (~130 MB, in RAM where /tmp is a tmpfs) behind. A dir is ours
+    and orphaned only if it carries this app's version marker and
+    no running process still has _MEIPASS2 pointed at it.
     """
 
     ours = str(getattr(sys, "_MEIPASS", "") or "")
@@ -14607,7 +14735,13 @@ def cleanup_stale_extracted_bundles():
         log(f"Extraction cleanup skipped: {error}")
         return
 
-    for directory in Path("/tmp").glob("_MEI*"):
+    candidates = [
+        directory
+        for parent in EXTRACTION_PARENTS
+        for directory in parent.glob("_MEI*")
+    ]
+
+    for directory in candidates:
         if str(directory) == ours or str(directory) in referenced:
             continue
 
@@ -14619,6 +14753,24 @@ def cleanup_stale_extracted_bundles():
             log(f"Removed stale extraction dir {directory}.")
         except OSError:
             pass
+
+def _ask_running_manager_to_reopen(port):
+    """True if a manager on port reopened its parked window."""
+
+    import urllib.request
+
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}/of-kiosk-reopen",
+        data=b"",
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=3) as response:
+            return bool(json.load(response).get("reopened"))
+
+    except Exception:
+        return False
 
 def main():
     log(f"Control Center build {APP_STAMP}")
@@ -14649,6 +14801,14 @@ def main():
         probe.bind((host, port))
 
     except OSError as error:
+        # Usually a manager that is already running. If it parked
+        # its window while OpenFlight runs, ask it to reopen, so
+        # the launcher icon still brings the manager up.
+        if _ask_running_manager_to_reopen(port):
+            log(f"Port {port} is in use by a running manager; asked "
+                "it to reopen its window. Closing.")
+            os._exit(0)
+
         log(f"Port {port} is already in use; closing. ({error})")
         os._exit(1)
 

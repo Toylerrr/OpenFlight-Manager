@@ -74,8 +74,16 @@ jobs:
           # file (GITHUB_REF_NAME); source runs have none and stay
           # on the build-stamp identity, outside update eligibility.
           echo "$GITHUB_REF_NAME" > build_version.txt
+          # --runtime-tmpdir /var/tmp: the onefile binary unpacks
+          # ~130 MB of Python and libraries on every start. In /tmp
+          # that copy lives in RAM wherever /tmp is a tmpfs (Debian
+          # Trixie-based Pi OS), for as long as the manager runs.
+          # /var/tmp is the standard disk-backed temp dir, so the
+          # copy goes to the SD card instead. The bootloader does no
+          # ~ or $HOME expansion, so the path must be absolute.
           python -m PyInstaller \
             --onefile \
+            --runtime-tmpdir /var/tmp \
             --name openflight-manager \
             --clean \
             --noconfirm \
