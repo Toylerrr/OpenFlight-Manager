@@ -10162,7 +10162,7 @@ def build_ui():
     re-executing the script file itself is impossible
     (sys.argv[0] is the binary).
     """
-    global exit_button, branch_input, branch_select
+    global branch_input, branch_select
     global ops_port_input, ops_port_select
     global trigger_input, iwr_checkbox, ble_checkbox, mock_checkbox
     global web_port_input, extra_args_input
@@ -10968,18 +10968,6 @@ def build_ui():
     # (close / reboot / shut down / cancel), so a stray tap on the
     # touch screen does nothing.
 
-    exit_state = {"armed": False}
-    exit_button = None
-
-    def _exit_button_reset():
-        exit_state["armed"] = False
-
-        exit_button.props(
-            "icon=close text-color=primary"
-        ).tooltip(
-            "Close, reboot or shut down"
-        )
-
     def close_control_center():
         window = app.native.main_window
 
@@ -10996,64 +10984,22 @@ def build_ui():
                 "window.close();"
             )
 
-    async def exit_kiosk():
-        """After a confirming tap, ask: close, reboot or shut down."""
+    async def power_choice(kind):
+        """Close / reboot / shut down from Settings > Power, confirmed."""
 
-        if not exit_state["armed"]:
-            exit_state["armed"] = True
+        question, label = {
+            "close": ("Close the Control Center?", "CLOSE"),
+            "reboot": ("Reboot the Raspberry Pi?", "REBOOT"),
+            "poweroff": ("Shut down the Raspberry Pi?", "SHUT DOWN"),
+        }[kind]
 
-            exit_button.props(
-                "icon=warning text-color=negative"
-            ).tooltip(
-                "Tap again for options"
-            )
-
-            ui.timer(3.0, _exit_button_reset, once=True)
-
+        if not await confirm_action(question, label):
             return
 
-        _exit_button_reset()
-
-        choice_dialog = ui.dialog()
-
-        with choice_dialog, ui.card().classes("of-loc-card of-exit-card"):
-            ui.label("What would you like to do?").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            ui.button(
-                "CLOSE MANAGER",
-                icon="close",
-                on_click=lambda: choice_dialog.submit("close"),
-            ).classes("of-md-btn w-full")
-
-            with ui.row().classes("w-full no-wrap"):
-                ui.button(
-                    "REBOOT",
-                    icon="restart_alt",
-                    on_click=lambda: choice_dialog.submit("reboot"),
-                ).props("outline").classes("of-md-btn flex-grow")
-
-                ui.button(
-                    "SHUT DOWN",
-                    icon="power_settings_new",
-                    on_click=lambda: choice_dialog.submit("poweroff"),
-                ).props("outline color=negative").classes(
-                    "of-md-btn flex-grow"
-                )
-
-            ui.button(
-                "CANCEL",
-                on_click=lambda: choice_dialog.submit(None),
-            ).props("flat").classes("of-md-btn w-full")
-
-        choice = await choice_dialog
-
-        if choice == "close":
+        if kind == "close":
             close_control_center()
-
-        elif choice in ("reboot", "poweroff"):
-            await power_action(choice)
+        else:
+            await power_action(kind)
 
     # ============================================================
     # Header
@@ -11140,15 +11086,6 @@ def build_ui():
             js_handler="""
                 () => window.OFtoggleKeyboard();
             """,
-        )
-
-        exit_button = ui.button(
-            icon="close",
-            on_click=exit_kiosk,
-        ).props(
-            "flat round"
-        ).tooltip(
-            "Close, reboot or shut down"
         )
 
     # The Sessions tab is plain HTML driven by its own script; tell it
@@ -11573,9 +11510,10 @@ def build_ui():
             )
 
             with ui.element("div").classes("of-settings w-full"):
-                with ui.tabs(value="Profiles").props(
+                with ui.tabs(value="Power").props(
                     "vertical inline-label switch-indicator"
                 ).classes("of-settings-rail") as settings_rail:
+                    st_power = ui.tab("Power", icon="power_settings_new")
                     st_profiles = ui.tab("Profiles", icon="style")
                     st_hardware = ui.tab("OPS243", icon="sensors")
                     st_iwr = ui.tab("IWR6843", icon="radar")
@@ -11597,8 +11535,53 @@ def build_ui():
                 )
 
                 with ui.tab_panels(
-                    settings_rail, value=st_profiles,
+                    settings_rail, value=st_power,
                 ).props("vertical").classes("of-settings-pane"):
+
+                    # Landing page: the close / reboot / shut down
+                    # that used to sit behind the header's X.
+                    with ui.tab_panel(st_power):
+                        ui.label("POWER").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.button(
+                            "CLOSE CONTROL CENTER",
+                            icon="close",
+                            on_click=lambda: power_choice("close"),
+                        ).classes("of-md-btn w-full")
+
+                        ui.label(
+                            "Closes this window. Start it again from the "
+                            "desktop launcher."
+                        ).classes("text-caption opacity-60")
+
+                        ui.button(
+                            "REBOOT",
+                            icon="restart_alt",
+                            on_click=lambda: power_choice("reboot"),
+                        ).classes("of-md-btn w-full")
+
+                        ui.label(
+                            "Restarts the Raspberry Pi. OpenFlight stops "
+                            "with it if it is running."
+                        ).classes("text-caption opacity-60")
+
+                        ui.button(
+                            "SHUT DOWN",
+                            icon="power_settings_new",
+                            on_click=lambda: power_choice("poweroff"),
+                        ).props("color=negative").classes("of-md-btn w-full")
+
+                        ui.label(
+                            "Turns the Raspberry Pi off. Wait for the green "
+                            "light to stop before unplugging it."
+                        ).classes("text-caption opacity-60")
+
+                        ui.label(
+                            f"Control Center {APP_VERSION or 'from source'} "
+                            f"· build {APP_STAMP}"
+                        ).classes("text-caption of-footer")
 
                     with ui.tab_panel(st_profiles):
                         ui.label("PROFILES").classes(

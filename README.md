@@ -98,6 +98,7 @@ Settings uses a section rail on the left. Each section opens on its own page, an
 
 | Section | Contents |
 |---|---|
+| **Power** | The landing page: close the Control Center, reboot or shut down the Pi (each confirmed) |
 | **Profiles** | Save, apply and delete profiles, and reset to defaults |
 | **OPS243** | Radar port, trigger mode, IWR6843 on/off, Bluetooth LE, mock mode, trigger and radar flags |
 | **IWR6843** | Angle radar and self-trigger flags |
