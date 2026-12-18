@@ -149,9 +149,16 @@ jobs:
         # whose top level is always an entry named
         # openflight-manager so the tarball-aware updater stays
         # format-stable.
+        #
+        # Each asset gets a .sha256 next to it (sha256sum's own
+        # format). The manager's self-update refuses a release
+        # without one, or a download that does not match it.
         run: |
           cp dist/openflight-manager openflight-manager
           tar -C dist -czf openflight-manager-linux-arm64.tar.gz openflight-manager
+          sha256sum openflight-manager > openflight-manager.sha256
+          sha256sum openflight-manager-linux-arm64.tar.gz > openflight-manager-linux-arm64.tar.gz.sha256
+          cat ./*.sha256
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -160,6 +167,8 @@ jobs:
           path: |
             openflight-manager
             openflight-manager-linux-arm64.tar.gz
+            openflight-manager.sha256
+            openflight-manager-linux-arm64.tar.gz.sha256
           retention-days: 14
 
       - name: Attach to release (tags only)
@@ -173,3 +182,5 @@ jobs:
           files: |
             openflight-manager
             openflight-manager-linux-arm64.tar.gz
+            openflight-manager.sha256
+            openflight-manager-linux-arm64.tar.gz.sha256
