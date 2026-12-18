@@ -25,6 +25,25 @@ On first run the manager sets itself up so it starts the same way every time:
 - It creates a launcher on the Desktop and in the applications menu if either is missing.
 - If **Start the Control Center on boot** is on (Settings → Startup), it points the autostart entry at the installed copy.
 
+### Setup wizard
+
+On a new install (no OpenFlight yet) the **Setup wizard** is the first thing that opens, on every start until it is finished. Closing it with the X never finishes it. **Finish** only unlocks once the OPS243 is confirmed in rolling buffer mode and, on rigs with the camera, the high-speed driver is confirmed loaded; NEXT on those two steps stays locked until their check passes. Reopen it any time from the Install tab.
+
+When a step changes something that only applies after a reboot (serial or I2C fixes, the camera driver, the battery setup), its **NEXT** becomes **REBOOT TO CONTINUE**. The reboot is never forced, but the wizard does not move on without it. Before rebooting it turns on **Start the Control Center on boot**, so after the reboot the Control Center comes back and the wizard resumes at the same step.
+
+1. **System check:** Node.js 22.12 or later, `swig`, `liblgpio-dev`, `python3-dev`, serial login console off, serial hardware on and I2C on. VNC is shown too but is optional, with its own **TURN ON VNC** button. **FIX ALL** runs the same commands as the written install guide (NodeSource, `apt`, `raspi-config`). If `sudo` needs a password, the Manager asks for it. **BYPASS INITIAL INSTALL** (with an "I know what I'm doing" confirm) turns the wizard off for rigs set up by hand.
+2. **Install OpenFlight:** use the main OpenFlight repository or enter another one, then pick the branch from a list of every branch on it.
+3. **Install dependencies** (Run Setup).
+4. **Your hardware:** the OPS243 is required; say whether the rig has the high-speed camera, a Geekworm UPS battery, an IWR6843 and an LIS3DH inclinometer (which needs the IWR6843). The steps below for hardware you don't have are skipped, and the matching launch settings are turned on or off.
+5. **Rolling buffer** wizard for the OPS243.
+6. **Camera:** install the high-speed driver, then check it.
+7. **Battery:** Geekworm UPS setup and check.
+8. **IWR6843:** check that the radar answers.
+9. **Inclinometer:** wiring reminder, read the LIS3DH, calibrate its zero offset against a level reading of the floor and save the IWR6843 antenna tilt.
+10. **Finish** and reboot so serial, I2C and driver changes take effect.
+
+![Setup wizard system check](docs/screenshots/setup-wizard.png)
+
 ## Features
 
 | Tab | What it does |
@@ -79,10 +98,12 @@ Settings uses a section rail on the left. Each section opens on its own page, an
 
 | Section | Contents |
 |---|---|
+| **System** | The landing page: close the Control Center, reboot or shut down the Pi (each confirmed); a Wi-Fi picker (scan, join, forget, on/off, via NetworkManager); brightness for every screen that allows it (Pi Touch Displays and other backlit DSI panels, plus HDMI monitors with DDC/CI when `ddcutil` is installed); and About this Pi (model, OS, IP, CPU temperature, power-supply warnings, storage, memory, uptime) |
 | **Profiles** | Save, apply and delete profiles, and reset to defaults |
 | **OPS243** | Radar port, trigger mode, IWR6843 on/off, Bluetooth LE, mock mode, trigger and radar flags |
 | **IWR6843** | Angle radar and self-trigger flags |
 | **Camera** | High-speed camera capture flags |
+| **Inclinometer** | LIS3DH on/off and zero offset, read the sensor and calibrate |
 | **Hardware** | Read-only checks for the OPS243, battery (UPS), camera driver and IWR6843 |
 | **Advanced** | Every other OpenFlight flag, grouped, plus additional CLI arguments |
 | **Backup & share** | Transfer settings by QR code, or export and import a JSON file |

@@ -17,6 +17,7 @@ import base64
 import io
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -3463,7 +3464,458 @@ async def power_action(kind):
 
     return ok
 
-async def run_privileged_script(title, command, note, why, sudo=True):
+# ============================================================
+# Settings > System: Wi-Fi, screen brightness, system info
+# ============================================================
+
+def _run_quiet(command, timeout=30, input_text=None):
+    """Run a command without logging its arguments (they can hold a
+    Wi-Fi password). Returns (ok, output)."""
+
+    try:
+        result = subprocess.run(
+            [str(part) for part in command],
+            input=input_text,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=None if input_text is not None else subprocess.DEVNULL,
+            timeout=timeout,
+            env=child_environment(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, str(error)
+
+    return result.returncode == 0, (result.stdout or "").strip()
+
+async def run_as_root(command, why, timeout=60, input_text=None):
+    """Run a short command with sudo, asking for the password only
+    when sudo needs one. Returns (ok, output); ok is None if the
+    password prompt was cancelled."""
+
+    if not shutil.which("sudo"):
+        return False, "sudo is not installed"
+
+    if await asyncio.to_thread(_sudo_passwordless):
+        return await asyncio.to_thread(
+            _run_quiet, [_sudo_path(), "-n", *command], timeout, input_text,
+        )
+
+    password = await _ask_sudo_password(why)
+
+    if password is None:
+        return None, ""
+
+    stdin = password + "\n" + (input_text or "")
+    password = None
+
+    return await asyncio.to_thread(
+        _run_quiet, [_sudo_path(), "-S", "-p", "", *command], timeout, stdin,
+    )
+
+def _nmcli_fields(line):
+    """Split one line of `nmcli -t` output (':' separated, '\\:'
+    escaped)."""
+
+    fields, current, escaped = [], "", False
+
+    for char in line:
+        if escaped:
+            current += char
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == ":":
+            fields.append(current)
+            current = ""
+        else:
+            current += char
+
+    fields.append(current)
+    return fields
+
+def wifi_available():
+    return shutil.which("nmcli") is not None
+
+def wifi_status():
+    """{'radio': bool, 'device': 'wlan0'|None, 'ssid': str|None,
+    'state': str} from NetworkManager."""
+
+    status = {"radio": False, "device": None, "ssid": None, "state": ""}
+
+    if not wifi_available():
+        return status
+
+    ok, out = _run_quiet(["nmcli", "-t", "radio", "wifi"], 10)
+    status["radio"] = ok and out.strip() == "enabled"
+
+    ok, out = _run_quiet(
+        ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"], 10,
+    )
+
+    for line in out.splitlines() if ok else []:
+        fields = _nmcli_fields(line)
+
+        if len(fields) >= 4 and fields[1] == "wifi":
+            status["device"] = fields[0]
+            status["state"] = fields[2]
+
+            if fields[2] == "connected":
+                status["ssid"] = _wifi_active_ssid() or fields[3]
+
+            break
+
+    return status
+
+def _wifi_active_ssid():
+    ok, out = _run_quiet(
+        ["nmcli", "-t", "-f", "ACTIVE,SSID", "device", "wifi", "list",
+         "--rescan", "no"], 10,
+    )
+
+    for line in out.splitlines() if ok else []:
+        fields = _nmcli_fields(line)
+
+        if len(fields) >= 2 and fields[0] == "yes":
+            return fields[1]
+
+    return None
+
+def wifi_saved():
+    """Names of the saved Wi-Fi connections."""
+
+    ok, out = _run_quiet(
+        ["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show"], 10,
+    )
+
+    names = set()
+
+    for line in out.splitlines() if ok else []:
+        fields = _nmcli_fields(line)
+
+        if len(fields) >= 2 and fields[1] == "802-11-wireless":
+            names.add(fields[0])
+
+    return names
+
+def wifi_scan():
+    """Visible networks, strongest first: [{'ssid', 'signal',
+    'secure', 'active'}]."""
+
+    ok, out = _run_quiet(
+        ["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY",
+         "device", "wifi", "list", "--rescan", "yes"], 40,
+    )
+
+    networks = {}
+
+    for line in out.splitlines() if ok else []:
+        fields = _nmcli_fields(line)
+
+        if len(fields) < 4 or not fields[1]:
+            continue
+
+        try:
+            signal = int(fields[2])
+        except ValueError:
+            signal = 0
+
+        entry = {
+            "ssid": fields[1],
+            "signal": signal,
+            "secure": fields[3] not in ("", "--"),
+            "active": fields[0] == "yes",
+        }
+
+        known = networks.get(entry["ssid"])
+
+        if known is None or entry["signal"] > known["signal"] \
+                or entry["active"]:
+            entry["active"] = entry["active"] or bool(
+                known and known["active"]
+            )
+            networks[entry["ssid"]] = entry
+
+    return sorted(
+        networks.values(), key=lambda n: (not n["active"], -n["signal"]),
+    )
+
+def _nm_denied(output):
+    text = output.lower()
+    return "not authorized" in text or "insufficient privileges" in text
+
+async def wifi_connect(ssid, password=None, saved=False):
+    """Join a network (a saved one by name). Returns (ok, message)."""
+
+    if saved and not password:
+        command = ["nmcli", "connection", "up", "id", ssid]
+    else:
+        command = ["nmcli", "device", "wifi", "connect", ssid]
+
+        if password:
+            command += ["password", password]
+
+    log(f"Wi-Fi: connecting to {ssid}.")
+
+    ok, out = await asyncio.to_thread(_run_quiet, command, 60)
+
+    if not ok and _nm_denied(out):
+        ok, out = await run_as_root(
+            command, "Joining a Wi-Fi network needs sudo here.",
+        )
+
+    password = None
+    command = None
+
+    if ok is None:
+        return False, "Cancelled."
+
+    if ok:
+        log(f"Wi-Fi: connected to {ssid}.")
+        return True, f"Connected to {ssid}."
+
+    log(f"Wi-Fi: could not connect to {ssid}: {out[-200:]}")
+
+    if "secrets were required" in out.lower() or "password" in out.lower():
+        return False, f"Wrong password for {ssid}?"
+
+    return False, out.splitlines()[-1] if out else "Could not connect."
+
+async def wifi_forget(ssid):
+    command = ["nmcli", "connection", "delete", "id", ssid]
+    ok, out = await asyncio.to_thread(_run_quiet, command, 20)
+
+    if not ok and _nm_denied(out):
+        ok, out = await run_as_root(command, "Forgetting a network needs sudo.")
+
+    log(f"Wi-Fi: forget {ssid}: {'ok' if ok else out}")
+    return bool(ok)
+
+async def wifi_set_radio(on):
+    command = ["nmcli", "radio", "wifi", "on" if on else "off"]
+    ok, out = await asyncio.to_thread(_run_quiet, command, 20)
+
+    if not ok and _nm_denied(out):
+        ok, out = await run_as_root(command, "Turning Wi-Fi on or off needs sudo.")
+
+    return bool(ok)
+
+BACKLIGHT_ROOT = Path(
+    os.environ.get("OF_BACKLIGHT_ROOT") or "/sys/class/backlight"
+)
+
+def _backlight_label(name):
+    """A friendly name for a /sys/class/backlight device."""
+
+    try:
+        device = (BACKLIGHT_ROOT / name / "device").resolve().as_posix()
+    except OSError:
+        device = ""
+
+    text = (name + " " + device).lower()
+
+    if "rpi_backlight" in text or "-0045" in text or "dsi" in text:
+        return "Raspberry Pi Touch Display"
+
+    return f"Built-in display ({name})"
+
+def list_screens():
+    """Screens whose brightness can be set from here.
+
+    Kernel backlights (the Pi Touch Displays and most DSI panels)
+    first, then HDMI monitors that answer DDC/CI through ddcutil.
+    [{'id', 'kind': 'backlight'|'ddc', 'label', 'value', 'max'}]
+    """
+
+    screens = []
+
+    if BACKLIGHT_ROOT.is_dir():
+        for entry in sorted(BACKLIGHT_ROOT.iterdir()):
+            try:
+                value = int((entry / "brightness").read_text().strip())
+                top = int((entry / "max_brightness").read_text().strip())
+            except (OSError, ValueError):
+                continue
+
+            if top <= 0:
+                continue
+
+            screens.append({
+                "id": entry.name,
+                "kind": "backlight",
+                "label": _backlight_label(entry.name),
+                "value": value,
+                "max": top,
+            })
+
+    if shutil.which("ddcutil"):
+        ok, out = _run_quiet(["ddcutil", "detect", "--brief"], 20)
+        display, model = None, None
+
+        for line in (out.splitlines() if ok else []) + ["Display end"]:
+            line = line.strip()
+
+            if line.startswith("Display ") or line.startswith("Invalid display"):
+                if display:
+                    screens.append(_ddc_screen(display, model))
+
+                display, model = None, None
+
+                if line.startswith("Display ") and line != "Display end":
+                    display = line.split()[1]
+
+            elif line.startswith("Monitor:") and display:
+                parts = line.split(":", 1)[1].strip().split(":")
+                model = parts[1] if len(parts) > 1 and parts[1] else None
+
+    return [screen for screen in screens if screen]
+
+def _ddc_screen(display, model):
+    ok, out = _run_quiet(
+        ["ddcutil", "--display", display, "getvcp", "10", "--brief"], 20,
+    )
+
+    # "VCP 10 C 50 100"
+    parts = out.split() if ok else []
+
+    if len(parts) < 5 or parts[0] != "VCP":
+        return None
+
+    try:
+        value, top = int(parts[3]), int(parts[4])
+    except ValueError:
+        return None
+
+    return {
+        "id": display,
+        "kind": "ddc",
+        "label": f"HDMI monitor{' ' + model if model else ''}",
+        "value": value,
+        "max": top or 100,
+    }
+
+async def set_screen_brightness(screen, value):
+    """Set one screen's brightness (0..max). Returns True on success."""
+
+    value = max(0, min(int(value), int(screen["max"])))
+
+    if screen["kind"] == "ddc":
+        ok, out = await asyncio.to_thread(
+            _run_quiet,
+            ["ddcutil", "--display", screen["id"], "setvcp", "10", value],
+            20,
+        )
+        return ok
+
+    path = BACKLIGHT_ROOT / screen["id"] / "brightness"
+
+    try:
+        path.write_text(f"{value}\n")
+        return True
+    except OSError:
+        pass
+
+    ok, _ = await run_as_root(
+        ["tee", str(path)],
+        "Changing the screen brightness needs sudo on this Pi.",
+        input_text=f"{value}\n",
+    )
+    return bool(ok)
+
+def _read_first(path, default=""):
+    try:
+        return Path(path).read_text(errors="replace").strip("\x00\n ")
+    except OSError:
+        return default
+
+def _human_bytes(count):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if count < 1024 or unit == "TB":
+            return f"{count:.0f} {unit}" if unit == "B" else f"{count:.1f} {unit}"
+        count /= 1024
+
+def system_info():
+    """[(label, value, warning)] for the About this Pi panel."""
+
+    rows = []
+
+    model = _read_first("/proc/device-tree/model") or platform.machine()
+    rows.append(("Model", model, False))
+
+    pretty = ""
+    for line in _read_first("/etc/os-release").splitlines():
+        if line.startswith("PRETTY_NAME="):
+            pretty = line.split("=", 1)[1].strip('"')
+    rows.append(("OS", pretty or platform.platform(), False))
+
+    rows.append(("Hostname", socket.gethostname(), False))
+
+    ok, out = _run_quiet(["hostname", "-I"], 5)
+    addresses = [a for a in out.split() if ok and ":" not in a]
+    rows.append(("IP address", ", ".join(addresses) or "not connected",
+                 not addresses))
+
+    temp = _read_first("/sys/class/thermal/thermal_zone0/temp")
+    if temp.isdigit():
+        celsius = int(temp) / 1000
+        rows.append(("CPU temperature", f"{celsius:.1f} °C", celsius >= 80))
+
+    if shutil.which("vcgencmd"):
+        ok, out = _run_quiet(["vcgencmd", "get_throttled"], 5)
+        if ok and "=" in out:
+            try:
+                flags = int(out.split("=", 1)[1], 16)
+            except ValueError:
+                flags = None
+
+            if flags is not None:
+                if flags & 0x1:
+                    text, warn = "Under-voltage now: check the power supply", True
+                elif flags & 0x4:
+                    text, warn = "Throttled now (heat or power)", True
+                elif flags & 0x50000:
+                    text, warn = "Under-voltage or throttling since boot", True
+                else:
+                    text, warn = "OK", False
+                rows.append(("Power supply", text, warn))
+
+    try:
+        usage = shutil.disk_usage(str(Path.home()))
+        free_pct = usage.free / usage.total * 100 if usage.total else 0
+        rows.append((
+            "Storage free",
+            f"{_human_bytes(usage.free)} of {_human_bytes(usage.total)}",
+            free_pct < 10,
+        ))
+    except OSError:
+        pass
+
+    meminfo = {}
+    for line in _read_first("/proc/meminfo").splitlines():
+        key, _, rest = line.partition(":")
+        if rest.strip().split():
+            meminfo[key] = int(rest.strip().split()[0]) * 1024
+    if "MemTotal" in meminfo and "MemAvailable" in meminfo:
+        rows.append((
+            "Memory free",
+            f"{_human_bytes(meminfo['MemAvailable'])} of "
+            f"{_human_bytes(meminfo['MemTotal'])}",
+            False,
+        ))
+
+    uptime = _read_first("/proc/uptime").split()
+    if uptime:
+        seconds = int(float(uptime[0]))
+        days, rest = divmod(seconds, 86400)
+        hours, rest = divmod(rest, 3600)
+        minutes = rest // 60
+        text = (f"{days}d " if days else "") + f"{hours}h {minutes}m"
+        rows.append(("Up for", text, False))
+
+    return rows
+
+async def run_privileged_script(title, command, note, why, sudo=True,
+                                cwd=None):
     """Run an OpenFlight setup script that calls sudo itself.
 
     Asks for the password when sudo needs one (None if cancelled),
@@ -3508,7 +3960,7 @@ async def run_privileged_script(title, command, note, why, sudo=True):
     def run_script():
         proc = subprocess.Popen(
             [str(part) for part in command],
-            cwd=SOURCE,
+            cwd=cwd or SOURCE,
             env=env,
             text=True,
             stdout=subprocess.PIPE,
@@ -3602,8 +4054,12 @@ async def _ask_sudo_password(why="This step needs sudo."):
 
         error["text"] = "That password was not accepted. Try again."
 
-async def install_camera_driver():
-    """Build and install the high-speed OV9281 driver with sudo."""
+async def install_camera_driver(offer=True):
+    """Build and install the high-speed OV9281 driver with sudo.
+
+    True once installed. offer=False leaves the reboot to the caller
+    (the setup wizard gates its next step on it).
+    """
 
     if os.name == "nt" or not sys.platform.startswith("linux"):
         notify("The camera driver installs on the Raspberry Pi only.",
@@ -3683,11 +4139,16 @@ async def install_camera_driver():
 
     log("Camera driver installed. A reboot is needed.")
 
+    if not offer:
+        return True
+
     await offer_reboot(
         "Camera driver installed",
         "Reboot the Pi to load the new driver, then run "
         "CHECK CAMERA DRIVER.",
     )
+
+    return True
 
 # ============================================================
 # Geekworm X1202/X1206 battery setup (elevated) + verify
@@ -3782,8 +4243,13 @@ async def verify_geekworm_battery():
         ok,
     )
 
-async def setup_geekworm_battery():
-    """Run the Geekworm battery setup with sudo, then offer a reboot."""
+async def setup_geekworm_battery(offer=True):
+    """Run the Geekworm battery setup with sudo, then offer a reboot.
+
+    Returns "reboot" when the setup needs one, True when it already
+    verified, None otherwise. offer=False leaves the reboot to the
+    caller.
+    """
 
     if not _geekworm_ready():
         return
@@ -3814,16 +4280,20 @@ async def setup_geekworm_battery():
         except OSError as error:
             log(f"Could not remember the post-reboot verify: {error}")
 
+        if not offer:
+            return "reboot"
+
         await offer_reboot(
             "Battery setup done",
             "Reboot the Pi to apply the boot and EEPROM settings. The "
             "Manager checks the setup automatically after the reboot "
             "(or tap VERIFY next to the battery setup on the Install tab).",
         )
-        return
+        return "reboot"
 
     # Nothing needed a reboot, so the script already verified.
     _report_dialog("Battery setup verified", lines, True)
+    return True
 
 async def run_pending_verify():
     """After the reboot a setup asked for, run its verify once."""
@@ -3848,6 +4318,26 @@ async def run_pending_verify():
 # ============================================================
 # Git branch discovery
 # ============================================================
+
+async def list_remote_branches(url):
+    """Branch names of a repository (main first), None if unreachable."""
+
+    success, output = await run_command(
+        ["git", "ls-remote", "--heads", url], cwd=ROOT, timeout=30,
+    )
+
+    if not success:
+        return None
+
+    branches = {
+        parts[1][len("refs/heads/"):]
+        for parts in (line.split() for line in output)
+        if len(parts) == 2 and parts[1].startswith("refs/heads/")
+    }
+
+    return sorted(
+        branches, key=lambda name: (name != "main", name.lower()),
+    ) or None
 
 async def get_git_branches():
     """Retrieve available remote branches."""
@@ -4217,6 +4707,15 @@ async def update_openflight():
         cwd=SOURCE,
     )
 
+    # Installs clone with --single-branch, which limits the fetch
+    # refspec to that one branch: without widening it, `git fetch`
+    # never sees any other branch and a switch always failed.
+    await run_command(
+        ["git", "config", "remote.origin.fetch",
+         "+refs/heads/*:refs/remotes/origin/*"],
+        cwd=SOURCE,
+    )
+
     # Fetch remote branches and tags.
     success, _ = await run_command(
         [
@@ -4231,6 +4730,8 @@ async def update_openflight():
 
     if not success:
         log("Git fetch failed.")
+        notify("Could not reach the repository. Check logs.",
+               type="negative")
         refresh_status()
         return
 
@@ -4247,6 +4748,8 @@ async def update_openflight():
 
     if not success:
         log(f"Remote branch does not exist: {branch}")
+        notify(f"Branch '{branch}' does not exist on the repository.",
+               type="negative")
         refresh_status()
         return
 
@@ -4289,8 +4792,17 @@ async def update_openflight():
 
         if not success:
             log("Could not switch branches.")
+            notify(
+                f"Could not switch to '{branch}': the checkout has local "
+                "changes in the way. Check logs.",
+                type="negative",
+                timeout=0,
+                close_button="Dismiss",
+            )
             refresh_status()
             return
+
+        log(f"Switched branch: {current_branch} -> {branch}")
 
     # Fast-forward only. Never force-overwrite local commits.
     success, _ = await run_command(
@@ -4312,10 +4824,26 @@ async def update_openflight():
         log(f"Commit: {info['commit']}")
         log(f"Tag: {info['tag']}")
 
-        notify(
-            f"Updated to {info['short_commit']}",
-            type="positive",
-        )
+        if info["branch"] != branch:
+            notify(
+                f"Still on '{info['branch']}', not '{branch}'. "
+                "Check logs.",
+                type="negative",
+            )
+        elif current_branch != branch:
+            # Each branch can pin different Python/Node packages.
+            notify(
+                f"Switched to {branch} ({info['short_commit']}). Run "
+                "RUN SETUP (DEPS) so the dependencies match it.",
+                type="positive",
+                timeout=0,
+                close_button="OK",
+            )
+        else:
+            notify(
+                f"Updated {branch} to {info['short_commit']}",
+                type="positive",
+            )
     else:
         log("Update failed or could not fast-forward.")
 
@@ -4398,6 +4926,52 @@ def save_widget_values():
 
     return values
 
+def open_in_terminal(command, cwd=None):
+    """Run a command in its own terminal window; True when one opened.
+
+    For steps that need a real terminal: interactive prompts, or a
+    sudo password the manager has no way to ask for.
+    """
+
+    if os.name == "nt":
+        try:
+            subprocess.Popen(
+                command,
+                cwd=cwd,
+                env=child_environment(),
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+            )
+
+            return True
+        except Exception as error:
+            log(f"Could not open a console window: {error}")
+            return False
+
+    for prefix in (
+        ["x-terminal-emulator", "-e"],
+        ["gnome-terminal", "--"],
+        ["konsole", "--hold", "-e"],
+        ["lxterminal", "-e"],
+        ["xterm", "-e"],
+    ):
+        if not shutil.which(prefix[0]):
+            continue
+
+        try:
+            subprocess.Popen(
+                prefix + command,
+                cwd=cwd,
+                env=child_environment(),
+            )
+
+            log(f"Terminal window opened via {prefix[0]}.")
+            return True
+
+        except Exception as error:
+            log(f"Could not launch {prefix[0]}: {error}")
+
+    return False
+
 async def run_full_setup():
     """Launch the full interactive setup in a terminal window.
 
@@ -4440,43 +5014,7 @@ async def run_full_setup():
         + shlex.join(script_args)
     )
 
-    launched = False
-
-    if os.name == "nt":
-        try:
-            subprocess.Popen(
-                command,
-                cwd=SOURCE,
-                env=child_environment(),
-                creationflags=subprocess.CREATE_NEW_CONSOLE,
-            )
-
-            launched = True
-        except Exception as error:
-            log(f"Could not open a console window: {error}")
-    else:
-        for prefix in (
-            ["x-terminal-emulator", "-e"],
-            ["gnome-terminal", "--"],
-            ["konsole", "--hold", "-e"],
-            ["xterm", "-e"],
-        ):
-            if not shutil.which(prefix[0]):
-                continue
-
-            try:
-                subprocess.Popen(
-                    prefix + command,
-                    cwd=SOURCE,
-                    env=child_environment(),
-                )
-
-                log(f"Setup window opened via {prefix[0]}.")
-                launched = True
-                break
-
-            except Exception as error:
-                log(f"Could not launch {prefix[0]}: {error}")
+    launched = open_in_terminal(command, cwd=SOURCE)
 
     if launched:
         log("Answer the prompts in the setup window.")
@@ -4628,6 +5166,1884 @@ def setup_stage_from_log(line):
             return stage
 
     return None
+
+# ============================================================
+# System prerequisites (first-run dependency check)
+# ============================================================
+#
+# What a fresh Raspberry Pi OS image needs before OpenFlight's own
+# setup script can succeed: Node.js 22.12+ (NodeSource), the apt
+# build packages, the GPIO UART freed from the login console, I2C
+# for the UPS fuel gauge, and VNC for remote help. Each check reads
+# the system directly (no sudo); FIX runs the same commands as the
+# written install guide.
+
+NODE_MIN_VERSION = (22, 12, 0)
+
+SYSTEM_APT_PACKAGES = ("swig", "liblgpio-dev", "python3-dev")
+
+# No Chromium check: the release build shows the Control Center
+# itself in Chromium, so a rig that can run this wizard has it.
+
+NODESOURCE_SETUP_URL = "https://deb.nodesource.com/setup_22.x"
+
+def _boot_file(name):
+    """The firmware config file: /boot/firmware on Bookworm+."""
+
+    for folder in (Path("/boot/firmware"), Path("/boot")):
+        candidate = folder / name
+
+        if candidate.is_file():
+            return candidate
+
+    return None
+
+def _config_txt_value(key):
+    """Last uncommented `key=value` in config.txt, or None."""
+
+    path = _boot_file("config.txt")
+
+    if path is None:
+        return None
+
+    value = None
+
+    try:
+        for raw in path.read_text(errors="replace").splitlines():
+            line = raw.split("#", 1)[0].strip()
+
+            if line.startswith(key + "="):
+                value = line.split("=", 1)[1].strip()
+
+    except OSError:
+        return None
+
+    return value
+
+# The GPIO header UARTs the OPS243 can sit on. A Pi 5's debug
+# connector (ttyAMA10) is not one of them, so a console there is fine.
+GPIO_UART_TTYS = ("ttyAMA0", "ttyS0")
+
+def _serial_console_state(cmdline_path):
+    """(ok, detail): is the radar UART free of a login console?
+
+    The running kernel decides first: /proc/cmdline names the real
+    tty behind "serial0" (on a Pi 5 that is usually the separate
+    debug connector, not the GPIO pins), and a serial getty on a
+    GPIO UART is a login shell there. cmdline.txt then says what
+    the next boot does.
+    """
+
+    def gpio_consoles(text):
+        return [
+            name for name in re.findall(r"console=([^,\s]+)", text)
+            if name in GPIO_UART_TTYS
+        ]
+
+    try:
+        configured = re.findall(
+            r"console=(serial0|ttyAMA0|ttyS0)\b",
+            cmdline_path.read_text(errors="replace"),
+        )
+    except OSError:
+        configured = None
+
+    try:
+        running = gpio_consoles(Path("/proc/cmdline").read_text())
+    except OSError:
+        running = None
+
+    for tty in GPIO_UART_TTYS:
+        if _unit_active(f"serial-getty@{tty}.service") and tty not in (running or []):
+            running = (running or []) + [tty]
+
+    if running is None:
+        if configured is None:
+            return None, "could not read cmdline.txt"
+
+        if configured:
+            return False, f"console={configured[0]} in cmdline.txt"
+
+        return True, "radar UART is free"
+
+    if not running:
+        return True, "radar UART is free"
+
+    if not configured:
+        return True, "free after reboot"
+
+    return False, f"login console on /dev/{running[0]}"
+
+def _unit_active(unit):
+    if not shutil.which("systemctl"):
+        return False
+
+    try:
+        return subprocess.run(
+            ["systemctl", "is-active", "--quiet", unit],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        ).returncode == 0
+    except Exception:
+        return False
+
+def _config_dtparams():
+    """Every dtparam name=value in config.txt, later lines winning."""
+
+    params = {}
+    path = _boot_file("config.txt")
+
+    if path is None:
+        return params
+
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return params
+
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip()
+
+        for prefix in ("dtparam=", "device_tree_param="):
+            if line.startswith(prefix):
+                for part in line[len(prefix):].split(","):
+                    name, _, value = part.strip().partition("=")
+                    params[name] = value.strip().lower()
+
+    return params
+
+def _serial_hw_state():
+    """(on, detail) for the GPIO UART the OPS243 radar uses.
+
+    The running system wins: if the radar port from Settings,
+    /dev/ttyAMA0 or /dev/serial0 exists the port is on, whatever config.txt says. Otherwise the boot
+    config decides: enable_uart=1 (Pi 4 and older) or
+    dtparam=uart0=on (what raspi-config writes on a Pi 5).
+    """
+
+    devices = ["/dev/ttyAMA0", "/dev/serial0"]
+    port = str(settings.get("ops_port") or "")
+
+    # The radar port set in Settings, if it is a GPIO UART name.
+    if re.match(r"^/dev/(ttyAMA\d+|serial\d|ttyS\d)$", port):
+        devices.insert(0, port)
+
+    for device in devices:
+        if os.path.exists(device):
+            return True, f"on ({device})"
+
+    if _config_txt_value("enable_uart") == "1":
+        return True, "on after reboot (enable_uart=1)"
+
+    if _config_dtparams().get("uart0") in ("", "on", "true", "yes", "1"):
+        return True, "on after reboot (dtparam=uart0)"
+
+    return False, "off (no /dev/serial0 or ttyAMA0)"
+
+def _config_i2c_enabled():
+    """True when config.txt turns on the header I2C (i2c_arm).
+
+    Same rule as raspi-config's get_i2c: a dtparam line may list
+    several parameters (dtparam=i2c_arm=on,spi=on), and a bare
+    `i2c_arm` means on.
+    """
+
+    path = _boot_file("config.txt")
+
+    if path is None:
+        return False
+
+    enabled = False
+
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return False
+
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip()
+
+        for prefix in ("dtparam=", "device_tree_param="):
+            if not line.startswith(prefix):
+                continue
+
+            for part in line[len(prefix):].split(","):
+                name, _, value = part.strip().partition("=")
+
+                if name in ("i2c_arm", "i2c"):
+                    enabled = value.strip().lower() in (
+                        "", "on", "true", "yes", "1",
+                    )
+
+    return enabled
+
+def _dpkg_installed(package):
+    """True/False when dpkg can tell, None without dpkg."""
+
+    if not shutil.which("dpkg-query"):
+        return None
+
+    try:
+        result = subprocess.run(
+            ["dpkg-query", "-W", "-f=${Status}", package],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except Exception:
+        return None
+
+    return result.returncode == 0 and "install ok installed" in result.stdout
+
+def _node_version():
+    """(version tuple, text) of `node -v`, or (None, reason)."""
+
+    node = shutil.which("node")
+
+    if not node:
+        return None, "not installed"
+
+    try:
+        result = subprocess.run(
+            [node, "-v"],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except Exception as error:
+        return None, f"could not run node: {error}"
+
+    text = (result.stdout or "").strip()
+    match = re.match(r"v?(\d+)\.(\d+)\.(\d+)", text)
+
+    if not match:
+        return None, text or "no version reported"
+
+    return tuple(int(part) for part in match.groups()), text
+
+def _service_enabled(*units):
+    """True when any of the systemd units is enabled."""
+
+    if not shutil.which("systemctl"):
+        return None
+
+    for unit in units:
+        try:
+            result = subprocess.run(
+                ["systemctl", "is-enabled", unit],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
+                timeout=10,
+            )
+        except Exception:
+            continue
+
+        if result.stdout.strip() in ("enabled", "enabled-runtime", "static"):
+            return True
+
+    return False
+
+VNC_UNITS = (
+    "wayvnc.service",                 # Bookworm+ Wayland desktops
+    "wayvnc-control.service",
+    "vncserver-x11-serviced.service",  # RealVNC on X11
+    "vncserver-virtuald.service",
+)
+
+VNC_PROCESSES = ("wayvnc", "vncserver-x11-core", "vncserver-x11", "Xvnc",
+                 "x11vnc")
+
+def _vnc_listening(port=5900):
+    """True when something accepts connections on the VNC port."""
+
+    for host in ("127.0.0.1", "::1"):
+        try:
+            with socket.create_connection((host, port), timeout=0.5):
+                return True
+        except OSError:
+            continue
+
+    return False
+
+def _vnc_process_running():
+    """True when a known VNC server process runs (reads /proc)."""
+
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return False
+
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+
+        try:
+            with open(f"/proc/{entry}/comm") as handle:
+                name = handle.read().strip()
+        except OSError:
+            continue
+
+        if name in VNC_PROCESSES:
+            return True
+
+    return False
+
+def _vnc_state():
+    """(on, detail) for remote desktop access.
+
+    Running beats configured: a VNC server listening on 5900 or a
+    VNC process means on, whichever desktop or VNC flavour put it
+    there. Otherwise an enabled systemd unit (system or user) means
+    it comes up after the reboot.
+    """
+
+    if _vnc_listening():
+        return True, "on (port 5900)"
+
+    if _vnc_process_running():
+        return True, "on (server running)"
+
+    enabled = _service_enabled(*VNC_UNITS)
+
+    if not enabled and shutil.which("systemctl"):
+        for unit in VNC_UNITS:
+            try:
+                result = subprocess.run(
+                    ["systemctl", "--user", "is-enabled", unit],
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    timeout=10,
+                )
+            except Exception:
+                continue
+
+            if result.stdout.strip() in ("enabled", "static"):
+                enabled = True
+                break
+
+    if enabled:
+        return True, "on after reboot (service enabled)"
+
+    if enabled is None:
+        return None, "not checked (no systemd)"
+
+    return False, "off"
+
+def system_checks():
+    """Check every system prerequisite. Blocking; run in a thread.
+
+    Returns a list of dicts: key, label, ok (True, False, or None
+    when the check does not apply on this machine), detail.
+    """
+
+    checks = []
+
+    def add(key, label, ok, detail, optional=False):
+        checks.append({
+            "key": key, "label": label, "ok": ok, "detail": detail,
+            "optional": optional,
+        })
+
+    on_linux = sys.platform.startswith("linux")
+
+    # Node.js
+    version, text = _node_version()
+    minimum = ".".join(str(part) for part in NODE_MIN_VERSION)
+
+    if version is None:
+        add("node", "Node.js", False, f"{text} (needs v{minimum} or later)")
+    elif version < NODE_MIN_VERSION:
+        add("node", "Node.js", False, f"{text} is too old (needs v{minimum}+)")
+    else:
+        add("node", "Node.js", True, text)
+
+    # apt packages
+    for package in SYSTEM_APT_PACKAGES:
+        state = _dpkg_installed(package) if on_linux else None
+
+        add(
+            f"apt:{package}", package, state,
+            {True: "installed", False: "missing",
+             None: "not checked (no dpkg)"}[state],
+        )
+
+
+    # Raspberry Pi interfaces (read straight from the boot files)
+    cmdline = _boot_file("cmdline.txt")
+
+    if cmdline is None:
+        add("serial_cons", "Serial login console off", None,
+            "not a Raspberry Pi (no cmdline.txt)")
+    else:
+        console_ok, console_how = _serial_console_state(cmdline)
+        add("serial_cons", "Serial login console off", console_ok, console_how)
+
+    if _boot_file("config.txt") is None:
+        add("serial_hw", "Serial port hardware on", None,
+            "not a Raspberry Pi (no config.txt)")
+        add("i2c", "I2C interface on", None,
+            "not a Raspberry Pi (no config.txt)")
+    else:
+        uart_on, uart_how = _serial_hw_state()
+        add(
+            "serial_hw", "Serial port hardware on", uart_on, uart_how,
+        )
+
+        i2c = _config_i2c_enabled()
+        add(
+            "i2c", "I2C interface on", i2c,
+            "on" if i2c else "off (needed for the UPS battery)",
+        )
+
+    if shutil.which("raspi-config") or cmdline is not None:
+        vnc, vnc_how = _vnc_state()
+        add("vnc", "VNC on (optional)", vnc, vnc_how, optional=True)
+    else:
+        add("vnc", "VNC on (optional)", None, "not a Raspberry Pi",
+            optional=True)
+
+    return checks
+
+def system_checks_failing(checks):
+    """Failing required checks. Optional ones (VNC) never count."""
+
+    return [
+        check for check in checks
+        if check["ok"] is False and not check.get("optional")
+    ]
+
+# Interface changes only apply after a reboot.
+REBOOT_CHECK_KEYS = ("serial_cons", "serial_hw", "i2c")
+
+def system_fix_script(checks, keys=None):
+    """Bash that fixes the failing checks, the install guide's way.
+
+    keys limits the fix to those checks (e.g. just the optional VNC).
+    """
+
+    failing = {
+        check["key"] for check in checks
+        if check["ok"] is False
+        and (check["key"] in keys if keys else not check.get("optional"))
+    }
+
+    lines = ["set -e"]
+
+    if "node" in failing:
+        lines.append(
+            f"curl -fsSL {NODESOURCE_SETUP_URL} | sudo -E bash -"
+        )
+
+    packages = [
+        package for package in SYSTEM_APT_PACKAGES
+        if f"apt:{package}" in failing
+    ]
+
+    if "node" in failing:
+        packages.append("nodejs")
+
+    if packages:
+        lines.append("sudo apt-get update")
+        lines.append(
+            "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "
+            + " ".join(packages)
+        )
+
+    if "node" in failing:
+        lines.append("node -v")
+
+    raspi = {
+        "serial_cons": "do_serial_cons 1",
+        "serial_hw": "do_serial_hw 0",
+        "vnc": "do_vnc 0",
+        "i2c": "do_i2c 0",
+    }
+
+    for key, command in raspi.items():
+        if key in failing:
+            lines.append(f"sudo raspi-config nonint {command}")
+
+    lines.append('echo "System prerequisites done."')
+
+    return "\n".join(lines)
+
+async def fix_system_prerequisites(checks, keys=None):
+    """Fix the failing checks. Returns "done", "failed" or "cancelled".
+
+    Runs in-app like the camera and battery setups: passwordless
+    sudo goes straight through, otherwise the password prompt asks.
+    """
+
+    script = system_fix_script(checks, keys)
+
+    code, _last, lines = await run_privileged_script(
+        "Installing system prerequisites",
+        [bash_executable(), "-c", script],
+        "apt downloads can take several minutes. Please leave this "
+        "window open.",
+        "Installing system packages needs sudo.",
+        cwd=Path.home(),
+    )
+
+    if code is None:
+        return "cancelled"
+
+    if code == 0:
+        notify("System prerequisites installed.", type="positive")
+        return "done"
+
+    _report_dialog("Fixing the system failed", lines, False)
+    return "failed"
+
+# ============================================================
+# First-run setup wizard
+# ============================================================
+#
+# Walks a fresh rig through the written install guide in order:
+# system check, install, setup (deps), rolling buffer, camera,
+# battery, reboot. It opens by itself on the first launch of a rig
+# without OpenFlight, and any time from the Install tab. Its state
+# lives in its own file so it stays per rig (exports, QR shares and
+# profiles never carry it).
+
+# Progress survives the reboots the wizard asks for: the step, and
+# the step waiting on a reboot with the time it was asked for (a boot
+# after that time means the reboot happened).
+SETUP_WIZARD_STATE = CONFIG / "setup_wizard.json"
+
+# Earlier betas only wrote this marker once the wizard was closed.
+SETUP_WIZARD_MARKER = CONFIG / "setup_wizard_done"
+
+SETUP_WIZARD_STEPS = (
+    "System check",
+    "Install OpenFlight",
+    "Install dependencies",
+    "Your hardware",
+    "Rolling buffer",
+    "Camera",
+    "Battery",
+    "IWR6843",
+    "Inclinometer",
+    "Finish",
+)
+
+# Steps that only apply to optional hardware; the "Your hardware"
+# answers skip the ones a rig does not have. The OPS243 is required.
+SETUP_WIZARD_HARDWARE_STEPS = {
+    "Camera": "camera",
+    "Battery": "battery",
+    "IWR6843": "iwr",
+    "Inclinometer": "inclinometer",
+}
+
+def rig_hardware_from_settings():
+    flags = settings.get("flags") or {}
+
+    return {
+        "camera": bool(flags.get("camera_capture")),
+        "battery": flags.get("battery") == "geekworm",
+        "iwr": bool(settings.get("iwr6843")),
+        "inclinometer": bool(flags.get("inclinometer")),
+    }
+
+def apply_rig_hardware(hardware):
+    """Turn the matching launch settings on or off for the rig."""
+
+    flags = settings.setdefault("flags", {})
+
+    if hardware.get("camera"):
+        flags["camera_capture"] = True
+    else:
+        flags.pop("camera_capture", None)
+        flags.pop("camera_shot_analysis", None)
+
+    if hardware.get("battery"):
+        flags["battery"] = "geekworm"
+    elif flags.get("battery") == "geekworm":
+        flags.pop("battery", None)
+
+    settings["iwr6843"] = bool(hardware.get("iwr"))
+
+    # --inclinometer only works together with --iwr6843.
+    if hardware.get("inclinometer") and hardware.get("iwr"):
+        flags["inclinometer"] = True
+    else:
+        flags.pop("inclinometer", None)
+
+    save_settings()
+
+    # The widgets feed the autosave, so they must agree or the next
+    # autosave would put the old values back.
+    try:
+        _apply_settings_to_widgets()
+        update_config_summary()
+    except Exception as error:
+        log(f"Could not refresh Settings after the hardware step: {error}")
+
+    log(
+        "Setup wizard hardware: "
+        + ", ".join(
+            f"{name} {'yes' if hardware.get(key) else 'no'}"
+            for name, key in (
+                ("camera", "camera"), ("battery", "battery"),
+                ("IWR6843", "iwr"), ("inclinometer", "inclinometer"),
+            )
+        )
+    )
+
+def set_rig_flag(key, value):
+    """Set one launch flag and its Settings widget (autosave reads it)."""
+
+    flags = settings.setdefault("flags", {})
+
+    if value is None:
+        flags.pop(key, None)
+    else:
+        flags[key] = value
+
+    save_settings()
+
+    widget = flag_controls.get(key)
+
+    if widget is not None:
+        try:
+            widget.set_value(value)
+        except Exception as error:
+            log(f"Could not update the {key} field: {error}")
+
+LIS3DH_SCRIPTS = SOURCE / "scripts" / "hardware-test"
+
+# Shown next to CALIBRATE in the wizard and in Settings.
+CALIBRATE_HELP = (
+    "Calibrating teaches the sensor what level is. Set the rig on a "
+    "firm spot and keep it still. Measure how much that floor tilts "
+    "front to back with a level: a bubble level, or a level app on "
+    "your phone laid on the floor pointing at the target (the iPhone "
+    "Measure app has one). Enter that angle: positive if the floor "
+    "rises toward the target, negative if it drops, 0 if it is flat. "
+    "Then tap CALIBRATE."
+)
+
+async def run_lis3dh_script(name, *arguments, timeout=60):
+    """Run one of OpenFlight's LIS3DH tools: (exit code, output lines).
+
+    Exit code None when the tool or the venv is missing.
+    """
+
+    script = LIS3DH_SCRIPTS / name
+    python = await asyncio.to_thread(server_python)
+
+    if python is None or not script.exists():
+        return None, [
+            "OpenFlight's LIS3DH tools were not found. Update OpenFlight "
+            "and run RUN SETUP (DEPS) first."
+        ]
+
+    log("$ " + shlex.join([str(python), str(script), *arguments]))
+
+    try:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [str(python), str(script), *arguments],
+            cwd=SOURCE,
+            env=child_environment(),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return 1, ["The sensor tool timed out."]
+
+    lines = [line for line in (result.stdout or "").splitlines() if line.strip()]
+
+    for line in lines:
+        log(line)
+
+    return result.returncode, lines
+
+async def inclinometer_read():
+    """Read 10 LIS3DH samples: (ok, report, needs_i2c_permission)."""
+
+    code, lines = await run_lis3dh_script(
+        "read_lis3dh.py", "--count", "10", timeout=30,
+    )
+    text = "\n".join(lines[-8:])
+
+    if code == 0:
+        return True, "Sensor read OK.\n" + text, False
+
+    return False, text or "No reply.", "permission denied" in text.lower()
+
+async def inclinometer_calibrate(reference):
+    """Run the zero-offset calibration and save the offset it gives.
+
+    Returns (offset or None, report).
+    """
+
+    code, lines = await run_lis3dh_script(
+        "calibrate_lis3dh.py", "--reference-pitch", f"{reference:g}",
+        timeout=90,
+    )
+    text = "\n".join(lines)
+
+    match = re.search(
+        r"--inclinometer-zero-offset[=\s]+([-+]?\d+(?:\.\d+)?)", text,
+    ) or re.search(
+        r"zero[\s_-]*offset[^\d+-]*([-+]?\d+(?:\.\d+)?)",
+        text, re.IGNORECASE,
+    )
+
+    if code != 0 or not match:
+        return None, ("Calibration did not give a zero offset.\n"
+                      + "\n".join(lines[-8:]))
+
+    offset = float(match.group(1))
+    set_rig_flag("inclinometer_zero_offset", offset)
+    log(f"Inclinometer zero offset set to {offset:+g}.")
+
+    return offset, (f"Zero offset {offset:+g} saved to the launch "
+                    "settings.\n" + "\n".join(lines[-4:]))
+
+async def inclinometer_allow_i2c():
+    """Add the user to the i2c group (applies after a reboot)."""
+
+    code, _last, _lines = await run_privileged_script(
+        "Adding you to the i2c group",
+        [bash_executable(), "-c", 'sudo usermod -aG i2c "$USER"'],
+        "Lets OpenFlight read the I2C bus without sudo.",
+        "Changing group membership needs sudo.",
+        cwd=Path.home(),
+    )
+
+    return code == 0
+
+def load_setup_wizard_state():
+    try:
+        data = json.loads(SETUP_WIZARD_STATE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+
+    if SETUP_WIZARD_MARKER.exists():
+        data.setdefault("done", True)
+
+    return data
+
+def save_setup_wizard_state(**changes):
+    data = load_setup_wizard_state()
+    data.update(changes)
+
+    try:
+        SETUP_WIZARD_STATE.parent.mkdir(parents=True, exist_ok=True)
+        SETUP_WIZARD_STATE.write_text(
+            json.dumps(data, indent=2), encoding="utf-8",
+        )
+    except OSError as error:
+        log(f"Could not save the setup wizard state: {error}")
+
+    return data
+
+def mark_setup_wizard_done():
+    save_setup_wizard_state(done=True, reboot_step=None)
+
+async def maybe_open_setup_wizard():
+    """Open the wizard first thing on a new install, and resume it.
+
+    A rig without OpenFlight, or one whose wizard was started and not
+    finished, gets it on every start until the wizard is finished. A wizard that asked for a reboot picks up again at
+    the step that asked, on the first start after the reboot.
+    """
+
+    data = load_setup_wizard_state()
+
+    if data.get("done"):
+        return
+
+    if data.get("reboot_step") is not None:
+        log("Resuming the setup wizard after its reboot.")
+    elif not is_installed():
+        log("New install: opening the setup wizard.")
+    elif data.get("started"):
+        # Started but not finished (closed with X): keep asking until
+        # the radar and camera are verified.
+        log("Setup wizard not finished: opening it again.")
+    else:
+        return
+
+    await open_setup_wizard(start_step=None)
+
+async def verify_rolling_buffer():
+    """(ok, report): is the OPS243 answering in rolling buffer mode?"""
+
+    port = (settings.get("ops_port") or "").strip()
+    data = await _run_hw_check(OPS_CHECK_SCRIPT, [port], 60)
+
+    if not (data and data.get("ok")) and port:
+        data = await _run_hw_check(OPS_CHECK_SCRIPT, [""], 60)
+
+    if data is None:
+        return False, "Could not run the radar check (dependencies missing?)."
+
+    if not data.get("ok"):
+        return False, f"OPS243 not found: {str(data.get('error'))[:120]}"
+
+    mode = str(data.get("mode_raw", ""))
+    ok = "continuous" in mode.lower()
+
+    return ok, "\n".join([
+        f"Port: {data.get('port')} @ {data.get('baud')} baud",
+        "Mode: rolling buffer (GC) - ready" if ok else
+        "Mode: NOT rolling buffer - run the rolling buffer wizard, "
+        "power cycle the radar, then check again",
+        f"Raw reply: {mode[:120]}" if mode else "",
+    ]).strip()
+
+async def verify_camera_driver():
+    """(ok, report): high-speed driver installed, loaded, sensor seen?"""
+
+    data = await _run_hw_check(CAMERA_CHECK_SCRIPT, [], 60)
+
+    if data is None:
+        return False, "Could not run the camera check (dependencies missing?)."
+
+    if not data.get("ok"):
+        return False, f"Camera check: {str(data.get('error'))[:120]}"
+
+    cameras = data.get("cameras") or []
+
+    if data.get("stock_backup") and data.get("loaded"):
+        driver = "high-speed driver installed and loaded"
+    elif data.get("stock_backup"):
+        driver = "high-speed driver installed, NOT loaded - reboot"
+    elif data.get("module_found"):
+        driver = "stock driver - install the high-speed driver"
+    else:
+        driver = "no ov9282 driver found"
+
+    ok = bool(cameras) and bool(data.get("stock_backup")) \
+        and bool(data.get("loaded"))
+
+    return ok, "\n".join([
+        f"Driver: {driver}",
+        "Camera: " + (
+            ", ".join(f"{c.get('model')} (id {c.get('id')})" for c in cameras)
+            if cameras else "none detected"
+        ),
+    ])
+
+async def open_setup_wizard(start_step=0):
+    """The first-run setup wizard dialog.
+
+    start_step=None resumes where the saved progress left off.
+    """
+
+    saved = load_setup_wizard_state()
+    resumed = False
+
+    state = {
+        "step": start_step if start_step is not None
+        else int(saved.get("step") or 0),
+        "checks": None,
+        "busy": False,
+        "reboot_needed": bool(saved.get("reboot_needed")),
+        # The step that changed something needing a reboot; NEXT on it
+        # becomes REBOOT TO CONTINUE until the Pi has rebooted.
+        "reboot_step": saved.get("reboot_step"),
+        "results": {},
+        "hardware": saved.get("hardware") or rig_hardware_from_settings(),
+        # Checks the wizard can't finish without: rolling buffer on
+        # the OPS243 and, with a camera, the loaded high-speed driver.
+        "verified": dict(saved.get("verified") or {}),
+    }
+
+    save_setup_wizard_state(started=True)
+
+    if state["reboot_step"] is not None:
+        booted = _boot_time()
+        asked = float(saved.get("reboot_at") or 0)
+
+        if booted is not None and booted > asked:
+            # Rebooted since: pick up at the step that asked for it.
+            state["step"] = int(state["reboot_step"])
+            state["reboot_step"] = None
+            resumed = True
+            save_setup_wizard_state(
+                reboot_step=None, step=state["step"],
+            )
+            log(f"Setup wizard: rebooted, resuming at "
+                f"{SETUP_WIZARD_STEPS[state['step']]}.")
+
+    dialog = ui.dialog().props("persistent maximized")
+
+    with dialog, ui.card().classes("of-wizard w-full h-full column no-wrap"):
+        with ui.row().classes("w-full items-center no-wrap"):
+            ui.icon("rocket_launch").classes("text-primary text-h5")
+
+            title = ui.label("").classes(
+                "of-section text-subtitle1 font-bold flex-grow"
+            )
+
+            ui.button(
+                icon="close",
+                on_click=lambda: close(),
+            ).props("flat round").tooltip(
+                "Close for now. On a new install it opens again at the "
+                "next start; reopen it any time from the Install tab."
+            )
+
+        progress = ui.linear_progress(
+            value=0, show_value=False,
+        ).props("rounded color=primary")
+
+        body_host = ui.column().classes("w-full gap-2 no-wrap").style(
+            "overflow-y: auto; flex: 1 1 0; min-height: 0"
+        )
+
+        # Nested dialogs (install progress, rolling buffer wizard)
+        # are created here, outside the body that is rebuilt on
+        # every step, so a rebuild never deletes an open one.
+        action_host = ui.element("div").classes("hidden")
+
+        with ui.row().classes("w-full no-wrap"):
+            back_button = ui.button(
+                "BACK", icon="chevron_left",
+                on_click=lambda: go(state["step"] - 1, -1),
+            ).props("outline").classes("of-md-btn")
+
+            # Step-specific actions sit in the footer so they never
+            # scroll out of reach on the 7-inch screen.
+            footer_host = ui.row().classes(
+                "flex-grow justify-center no-wrap gap-2"
+            )
+
+            next_button = ui.button(
+                "NEXT",
+                on_click=lambda: on_next(),
+            ).props("color=primary icon-right=chevron_right").classes(
+                "of-md-btn"
+            )
+
+    def close():
+        # Closing never finishes the wizard: it opens again on the next
+        # start until the radar and camera are verified and Finish is
+        # tapped (or the operator bypasses it).
+        save_setup_wizard_state(step=state["step"])
+        dialog.close()
+
+    def step_applies(step):
+        needs = SETUP_WIZARD_HARDWARE_STEPS.get(SETUP_WIZARD_STEPS[step])
+        return needs is None or bool(state["hardware"].get(needs))
+
+    def go(step, direction=1):
+        if state["busy"]:
+            return
+
+        last = len(SETUP_WIZARD_STEPS) - 1
+        step = max(0, min(step, last))
+
+        # Skip steps for hardware this rig does not have.
+        while 0 < step < last and not step_applies(step):
+            step += direction
+
+        state["step"] = max(0, min(step, last))
+        save_setup_wizard_state(step=state["step"], done=False)
+        render()
+
+    def verify_needed(step):
+        """What this step still has to verify before NEXT, or None."""
+
+        name = SETUP_WIZARD_STEPS[step]
+
+        if name == "Rolling buffer" and not state["verified"].get("ops"):
+            return "Check the radar: it has to be in rolling buffer mode."
+
+        if name == "Camera" and state["hardware"].get("camera") \
+                and not state["verified"].get("camera"):
+            return "Check the camera: the high-speed driver has to be loaded."
+
+        return None
+
+    async def run_verify(key, check):
+        ok, report = await check()
+        state["verified"][key] = ok
+        state["results"][state["step"]] = report
+        save_setup_wizard_state(verified=state["verified"])
+
+        notify(
+            report.splitlines()[0] if not ok else
+            ("Rolling buffer confirmed." if key == "ops"
+             else "Camera driver confirmed."),
+            type="positive" if ok else "warning",
+        )
+
+    def reboot_gated():
+        return state["reboot_step"] is not None \
+            and state["step"] >= int(state["reboot_step"])
+
+    def on_next():
+        if reboot_gated():
+            return run_action(reboot_and_resume)
+
+        go(state["step"] + 1)
+
+    def require_reboot():
+        """This step changed something that only applies after a reboot."""
+
+        state["reboot_step"] = state["step"]
+        state["reboot_needed"] = True
+
+        save_setup_wizard_state(
+            step=state["step"],
+            reboot_step=state["step"],
+            reboot_at=time.time(),
+            reboot_needed=True,
+            done=False,
+        )
+
+    async def ensure_start_on_boot():
+        """Start the Manager on boot so the wizard can resume."""
+
+        if await asyncio.to_thread(manager_autostart_enabled):
+            return True
+
+        if await set_manager_autostart(True):
+            notify("The Control Center now starts on boot.", type="info")
+            return True
+
+        notify(
+            "Could not turn on start on boot. After the reboot, open "
+            "the Control Center from the desktop to continue.",
+            type="warning",
+        )
+        return False
+
+    async def reboot_and_resume():
+        if not await confirm_action(
+            "Reboot the Raspberry Pi now? The Control Center starts "
+            "again after the reboot and the setup wizard continues "
+            "from this step.",
+            "REBOOT",
+        ):
+            return
+
+        await ensure_start_on_boot()
+
+        save_setup_wizard_state(step=state["step"], done=False)
+        log("Setup wizard: rebooting to continue.")
+
+        await power_action("reboot")
+
+    async def run_action(action):
+        """Run a step action without letting the operator move on."""
+
+        if state["busy"]:
+            return None
+
+        state["busy"] = True
+        back_button.disable()
+        next_button.disable()
+
+        try:
+            with action_host:
+                return await action()
+        finally:
+            state["busy"] = False
+            back_button.enable()
+            next_button.enable()
+            render()
+
+    def status_row(ok, text, detail=""):
+        icon, color = {
+            True: ("check_circle", "text-positive"),
+            False: ("error", "text-negative"),
+            None: ("remove_circle_outline", "opacity-50"),
+            "optional": ("radio_button_unchecked", "opacity-50"),
+        }[ok]
+
+        with ui.row().classes("w-full items-center no-wrap gap-2"):
+            ui.icon(icon, size="sm").classes(color)
+            ui.label(text).classes("text-body2")
+
+            if detail:
+                ui.label(detail).classes(
+                    "text-caption opacity-60 flex-grow text-right"
+                )
+
+    def caption(text):
+        ui.label(text).classes("text-caption opacity-60")
+
+    def result_text(text):
+        if text:
+            ui.label(text).classes("text-caption of-footer").style(
+                "white-space: pre-wrap; width: 100%;"
+            )
+
+    async def recheck():
+        state["checks"] = await asyncio.to_thread(system_checks)
+
+        failing = system_checks_failing(state["checks"])
+
+        log(
+            "System check: "
+            + (", ".join(c["label"] for c in failing) + " need attention"
+               if failing else "all prerequisites found")
+        )
+
+    async def fix_all():
+        checks = state["checks"] or []
+
+        needs_reboot = any(
+            check["key"] in REBOOT_CHECK_KEYS
+            for check in system_checks_failing(checks)
+        )
+
+        outcome = await fix_system_prerequisites(checks)
+
+        if outcome == "done" and needs_reboot:
+            require_reboot()
+
+        await recheck()
+
+    async def enable_vnc():
+        """Optional: remote desktop for help from someone else."""
+
+        await fix_system_prerequisites(state["checks"] or [], keys={"vnc"})
+        await recheck()
+
+    async def run_check(action, label):
+        """Run one hardware check and keep its report for the step."""
+
+        label.set_text("")
+        await action()
+        state["results"][state["step"]] = (
+            label.text or "No report. See the notification or Logs."
+        )
+
+    # --------------------------------------------------------
+    # Steps
+    # --------------------------------------------------------
+
+    def step_system():
+        caption(
+            "These are what the OpenFlight install needs from the "
+            "Raspberry Pi itself. FIX ALL runs the same commands as "
+            "the install guide (apt, NodeSource, raspi-config)."
+        )
+
+        checks = state["checks"]
+
+        if checks is None:
+            with ui.row().classes("w-full justify-center"):
+                ui.spinner("dots", size="lg")
+
+            return
+
+        with ui.element("div").classes("w-full").style(
+            "display: grid; grid-template-columns: 1fr 1fr; "
+            "column-gap: 24px; row-gap: 2px"
+        ):
+            for check in checks:
+                status_row(
+                    "optional"
+                    if check.get("optional") and check["ok"] is False
+                    else check["ok"],
+                    check["label"], check["detail"],
+                )
+
+        failing = system_checks_failing(checks)
+
+        with footer_host:
+            ui.button(
+                "RECHECK", icon="refresh",
+                on_click=lambda: run_action(recheck),
+            ).props("outline").classes("of-md-btn")
+
+            if failing:
+                ui.button(
+                    f"FIX ALL ({len(failing)})", icon="build",
+                    on_click=lambda: run_action(fix_all),
+                ).props("color=warning").classes("of-md-btn")
+
+            if any(
+                c["key"] == "vnc" and c["ok"] is False for c in checks
+            ):
+                ui.button(
+                    "TURN ON VNC", icon="cast",
+                    on_click=lambda: run_action(enable_vnc),
+                ).props("outline").classes("of-md-btn")
+
+        if failing:
+            caption(
+                "FIX ALL changes to serial or I2C need a reboot "
+                "before the wizard can go on."
+            )
+        else:
+            status_row(True, "Everything the install needs is here.")
+
+        ui.button(
+            "BYPASS INITIAL INSTALL", icon="fast_forward",
+            on_click=lambda: run_action(bypass),
+        ).props("flat").classes("of-md-btn")
+
+    async def bypass():
+        """Skip the wizard for good on a rig someone sets up by hand."""
+
+        confirm = ui.dialog().props("persistent")
+
+        with confirm, ui.card().classes("of-loc-card"):
+            ui.label("Bypass the initial install?").classes(
+                "of-section text-subtitle1 font-bold"
+            )
+
+            ui.label(
+                "The setup wizard closes and won't open by itself "
+                "again. Install OpenFlight, its dependencies and the "
+                "hardware setup yourself from the Install tab. You can "
+                "still reopen the wizard from there."
+            ).classes("text-caption opacity-60")
+
+            sure = ui.checkbox("I know what I'm doing")
+
+            with ui.row().classes("w-full no-wrap"):
+                ui.button(
+                    "CANCEL",
+                    on_click=lambda: confirm.submit(False),
+                ).props("flat").classes("of-md-btn flex-grow")
+
+                go_button = ui.button(
+                    "BYPASS", icon="fast_forward",
+                    on_click=lambda: confirm.submit(True),
+                ).props("color=warning").classes("of-md-btn flex-grow")
+
+            go_button.bind_enabled_from(sure, "value")
+
+        if await confirm is not True:
+            return
+
+        log("Setup wizard bypassed by the operator.")
+        mark_setup_wizard_done()
+        dialog.close()
+
+    def step_install():
+        if is_installed():
+            info = git_info()
+            branch = info.get("branch") if isinstance(info, dict) else None
+
+            status_row(
+                True, "OpenFlight is installed",
+                f"branch {branch}" if branch else str(SOURCE),
+            )
+            caption(
+                "To switch branches or update, use the Install tab "
+                "after the wizard."
+            )
+            return
+
+        repo_now = (settings.get("openflight_repo") or "").strip()
+
+        if "repo_choice" not in state:
+            custom = repo_now and repo_now.rstrip("/") \
+                != _OPENFLIGHT_REPO_DEFAULT.rstrip("/")
+            state["repo_choice"] = "custom" if custom else "main"
+            state["custom_repo"] = repo_now if custom else ""
+            state["branches"] = None
+            state["branch"] = settings.get("branch") or "main"
+            state["branch_error"] = ""
+
+        def chosen_repo():
+            if state["repo_choice"] == "main":
+                return _OPENFLIGHT_REPO_DEFAULT
+            return (state["custom_repo"] or "").strip()
+
+        async def load_branches():
+            url = chosen_repo()
+
+            if not url.startswith(("http://", "https://", "git@")):
+                state["branches"] = None
+                state["branch_error"] = "Enter the repository URL first."
+                return
+
+            state["branch_error"] = ""
+            branches = await list_remote_branches(url)
+
+            if branches is None:
+                state["branches"] = None
+                state["branch_error"] = (
+                    "Could not reach that repository. Check the URL "
+                    "and the network, then tap FIND BRANCHES."
+                )
+                return
+
+            state["branches"] = branches
+            state["branch_url"] = url
+
+            if state["branch"] not in branches:
+                state["branch"] = "main" if "main" in branches \
+                    else branches[0]
+
+        def set_choice(value):
+            state["repo_choice"] = value
+            state["branches"] = None
+            render()
+
+        ui.label("Use the main OpenFlight repository?").classes(
+            "text-body2"
+        )
+
+        ui.toggle(
+            {"main": "YES, MAIN REPO", "custom": "NO, ANOTHER REPO"},
+            value=state["repo_choice"],
+            on_change=lambda event: set_choice(event.value),
+        ).props("spread").classes("w-full")
+
+        if state["repo_choice"] == "main":
+            caption(_OPENFLIGHT_REPO_DEFAULT)
+        else:
+            with ui.row().classes("w-full items-end no-wrap gap-2"):
+                repo_field = ui.input(
+                    "Repository URL",
+                    value=state["custom_repo"],
+                    placeholder="https://github.com/you/openflight",
+                ).classes("flex-grow")
+
+                def remember(event):
+                    state["custom_repo"] = event.value or ""
+
+                repo_field.on_value_change(remember)
+
+                ui.button(
+                    "FIND BRANCHES", icon="cloud",
+                    on_click=lambda: run_action(load_branches),
+                ).props("outline").classes("of-md-btn")
+
+        if state["branch_error"]:
+            status_row(False, state["branch_error"])
+
+        branches = state["branches"]
+
+        if branches is None:
+            if state["repo_choice"] == "main" and not state["branch_error"]:
+                with ui.row().classes("w-full items-center gap-2"):
+                    ui.spinner("dots")
+                    caption("Finding branches...")
+
+                if not state.get("branch_loading"):
+                    state["branch_loading"] = True
+
+                    async def first_load():
+                        try:
+                            await load_branches()
+                        finally:
+                            state["branch_loading"] = False
+
+                    with action_host:
+                        ui.timer(0.1, lambda: run_action(first_load),
+                                 once=True)
+            return
+
+        ui.select(
+            branches,
+            label=f"Branch ({len(branches)} found)",
+            value=state["branch"],
+            on_change=lambda event: state.update(branch=event.value),
+        ).classes("w-full")
+
+        caption(
+            f"Downloads OpenFlight into {SOURCE}. Use main unless you "
+            "were told otherwise."
+        )
+
+        async def install():
+            url = state.get("branch_url") or chosen_repo()
+            stored = "" if url == _OPENFLIGHT_REPO_DEFAULT else url
+
+            # Same place as Settings > Developer, so updates and the
+            # Install tab follow the repository picked here.
+            settings["openflight_repo"] = stored
+            openflight_repo_input.set_value(stored)
+            settings["branch"] = state["branch"] or "main"
+            save_settings()
+
+            branch_input.set_value(state["branch"] or "main")
+            await install_openflight()
+
+        ui.button(
+            "INSTALL", icon="download",
+            on_click=lambda: run_action(install),
+        ).props("color=positive").classes("of-md-btn w-full")
+
+    def step_deps():
+        if not is_installed():
+            status_row(False, "Install OpenFlight first (previous step).")
+            return
+
+        has_venv = server_python() is not None
+
+        status_row(
+            has_venv,
+            "Python environment found" if has_venv
+            else "Dependencies not installed yet",
+        )
+
+        node_check = next(
+            (c for c in state["checks"] or [] if c["key"] == "node"),
+            None,
+        )
+
+        if node_check and node_check["ok"] is False:
+            status_row(
+                False, "Node.js is missing or too old",
+                "fix it on the System check step first",
+            )
+
+        caption(
+            "Runs OpenFlight's setup script (dependencies only): "
+            "Python packages, the web UI build and a test run. It "
+            "takes several minutes."
+        )
+
+        ui.button(
+            "RUN SETUP (DEPS)" if not has_venv else "RUN SETUP AGAIN",
+            icon="inventory",
+            on_click=lambda: run_action(install_dependencies),
+        ).props(
+            "color=positive" if not has_venv else "outline"
+        ).classes("of-md-btn w-full")
+
+    def step_hardware():
+        caption(
+            "Which hardware does this rig have? The wizard skips the "
+            "steps for anything you don't have, and OpenFlight's "
+            "launch settings follow your answers (you can change them "
+            "later in Settings)."
+        )
+
+        status_row(True, "OPS243 radar", "required")
+
+        def toggle(key, value):
+            hardware = state["hardware"]
+            hardware[key] = bool(value)
+
+            # The inclinometer corrects the IWR6843's tilt, so one
+            # can't be on without the other.
+            relinked = False
+
+            if key == "inclinometer" and value and not hardware.get("iwr"):
+                hardware["iwr"] = True
+                relinked = True
+            elif key == "iwr" and not value and hardware.get("inclinometer"):
+                hardware["inclinometer"] = False
+                relinked = True
+
+            save_setup_wizard_state(hardware=hardware)
+            apply_rig_hardware(hardware)
+
+            if relinked:
+                render()
+
+        for key, label, hint in (
+            ("camera", "High-speed camera",
+             "OV9281 global-shutter camera for shot replays"),
+            ("battery", "Geekworm UPS battery",
+             "X1202 / X1206 battery board"),
+            ("iwr", "IWR6843 radar",
+             "TI mmWave radar for launch angle"),
+            ("inclinometer", "Inclinometer (LIS3DH)",
+             "levels the IWR6843 tilt; needs the IWR6843"),
+        ):
+            with ui.row().classes("w-full items-center no-wrap gap-2"):
+                ui.switch(
+                    label,
+                    value=bool(state["hardware"].get(key)),
+                    on_change=lambda event, key=key: toggle(key, event.value),
+                ).classes("text-body2")
+
+                ui.label(hint).classes(
+                    "text-caption opacity-60 flex-grow text-right"
+                )
+
+    def step_iwr():
+        caption(
+            "Checks that the IWR6843 answers on its USB serial port "
+            "(ttyUSB*). Stop OpenFlight first, it owns the radar "
+            "while it runs."
+        )
+
+        ui.button(
+            "CHECK IWR6843", icon="radar",
+            on_click=lambda: run_action(
+                lambda: run_check(run_iwr_check, iwr_result_label)
+            ),
+        ).props("color=primary").classes("of-md-btn w-full")
+
+        result_text(state["results"].get(state["step"]))
+
+    def step_inclinometer():
+        caption(
+            "Adafruit LIS3DH on the Pi header: red 3.3V pin 17, black "
+            "GND pin 20, blue SDA pin 3, yellow SCL pin 5 (never 5 V). "
+            "Mount it flat with the Y arrow pointing at the ball. It "
+            "answers on I2C 0x18."
+        )
+
+        async def read_sensor():
+            ok, report, permission = await inclinometer_read()
+            state["results"][state["step"]] = report
+            state["i2c_permission"] = permission
+
+        async def fix_i2c_permission():
+            if await inclinometer_allow_i2c():
+                state["i2c_permission"] = False
+                state["results"][state["step"]] = (
+                    "Added to the i2c group. It applies after a reboot."
+                )
+                require_reboot()
+
+        async def calibrate():
+            try:
+                reference = float(reference_field.value or 0)
+            except (TypeError, ValueError):
+                notify("Enter the phone level reading in degrees.",
+                       type="warning")
+                return
+
+            _offset, report = await inclinometer_calibrate(reference)
+            state["results"][state["step"]] = report
+
+        ui.button(
+            "READ SENSOR", icon="screen_rotation",
+            on_click=lambda: run_action(read_sensor),
+        ).props("color=primary").classes("of-md-btn w-full")
+
+        if state.get("i2c_permission"):
+            ui.button(
+                "ALLOW I2C ACCESS", icon="lock_open",
+                on_click=lambda: run_action(fix_i2c_permission),
+            ).props("color=warning").classes("of-md-btn w-full")
+
+        flags = settings.get("flags") or {}
+
+        with ui.row().classes("w-full items-end no-wrap gap-2"):
+            reference_field = ui.number(
+                "Floor tilt under the rig (°)",
+                value=0.0, step=0.1, format="%.1f",
+            ).classes("flex-grow")
+
+            ui.button(
+                "CALIBRATE", icon="straighten",
+                on_click=lambda: run_action(calibrate),
+            ).props("outline").classes("of-md-btn")
+
+        with ui.row().classes("w-full items-end no-wrap gap-2"):
+            tilt_field = ui.number(
+                "IWR6843 antenna tilt vs enclosure base (°)",
+                value=flags.get("iwr6843_tilt_deg"), step=0.1,
+                format="%.1f",
+            ).classes("flex-grow")
+
+            def save_tilt():
+                value = tilt_field.value
+                set_rig_flag(
+                    "iwr6843_tilt_deg",
+                    None if value in (None, "") else float(value),
+                )
+                notify("IWR6843 tilt saved.", type="positive", timeout=3)
+
+            ui.button(
+                "SAVE", icon="save", on_click=save_tilt,
+            ).props("outline").classes("of-md-btn")
+
+        caption(
+            CALIBRATE_HELP + " Antenna tilt: the angle of the TI "
+            "antenna face against the enclosure base, not the floor."
+        )
+
+        result_text(state["results"].get(state["step"]))
+
+    def step_rolling_buffer():
+        caption(
+            "Saves rolling buffer mode to the OPS243 radar's memory "
+            "and verifies hardware triggers. Power cycle the radar "
+            "board when the wizard asks."
+        )
+
+        ui.button(
+            "OPEN ROLLING BUFFER WIZARD", icon="auto_fix_high",
+            on_click=lambda: run_action(start_ops_wizard),
+        ).props("color=primary").classes("of-md-btn w-full")
+
+        ui.button(
+            "CHECK RADAR", icon="sensors",
+            on_click=lambda: run_action(
+                lambda: run_verify("ops", verify_rolling_buffer)
+            ),
+        ).props("outline").classes("of-md-btn w-full")
+
+        status_row(
+            bool(state["verified"].get("ops")),
+            "Rolling buffer confirmed" if state["verified"].get("ops")
+            else "Rolling buffer not confirmed yet",
+        )
+
+        result_text(state["results"].get(state["step"]))
+
+    def step_camera():
+        caption(
+            "Installs OpenFlight's high-speed OV9281 driver for the "
+            "running kernel (asks for your password if sudo needs "
+            "one), then checks the driver and sensor. A new driver "
+            "needs a reboot before the wizard can go on."
+        )
+
+        async def install_driver():
+            if await install_camera_driver(offer=False):
+                state["verified"]["camera"] = False
+                save_setup_wizard_state(verified=state["verified"])
+                state["results"][state["step"]] = (
+                    "Driver installed. Reboot to load it; the wizard "
+                    "checks it again right after."
+                )
+                require_reboot()
+
+        ui.button(
+            "INSTALL CAMERA DRIVER", icon="memory",
+            on_click=lambda: run_action(install_driver),
+        ).props("color=primary").classes("of-md-btn w-full")
+
+        ui.button(
+            "CHECK CAMERA DRIVER", icon="camera",
+            on_click=lambda: run_action(
+                lambda: run_verify("camera", verify_camera_driver)
+            ),
+        ).props("outline").classes("of-md-btn w-full")
+
+        status_row(
+            bool(state["verified"].get("camera")),
+            "Camera driver confirmed" if state["verified"].get("camera")
+            else "Camera driver not confirmed yet",
+        )
+
+        result_text(state["results"].get(state["step"]))
+
+    def step_battery():
+        caption(
+            "Only for a Geekworm X1202/X1206 UPS: configures I2C, the "
+            "battery overlay and the Pi 5 power settings. Skip this "
+            "step if your rig has no UPS. If the setup needs a reboot "
+            "the wizard asks for it and is verified after."
+        )
+
+        async def setup_battery():
+            outcome = await setup_geekworm_battery(offer=False)
+
+            if outcome == "reboot":
+                state["results"][state["step"]] = (
+                    "Battery set up. Reboot to apply it; the setup is "
+                    "verified automatically after the reboot."
+                )
+                require_reboot()
+            elif outcome:
+                state["results"][state["step"]] = "Battery set up and verified."
+
+        ui.button(
+            "SET UP GEEKWORM BATTERY", icon="battery_charging_full",
+            on_click=lambda: run_action(setup_battery),
+        ).props("color=primary").classes("of-md-btn w-full")
+
+        ui.button(
+            "CHECK BATTERY", icon="fact_check",
+            on_click=lambda: run_action(
+                lambda: run_check(run_battery_check, battery_result_label)
+            ),
+        ).props("outline").classes("of-md-btn w-full")
+
+        result_text(state["results"].get(state["step"]))
+
+    def step_finish():
+        checks = state["checks"] or []
+        failing = system_checks_failing(checks)
+
+        status_row(
+            not failing if checks else None,
+            "System prerequisites",
+            f"{len(failing)} need attention" if failing
+            else ("ready" if checks else "not checked"),
+        )
+        status_row(is_installed(), "OpenFlight installed")
+        status_row(
+            server_python() is not None if is_installed() else False,
+            "Dependencies installed",
+        )
+
+        status_row(
+            bool(state["verified"].get("ops")),
+            "OPS243 in rolling buffer mode",
+        )
+
+        if state["hardware"].get("camera"):
+            status_row(
+                bool(state["verified"].get("camera")),
+                "Camera driver loaded",
+            )
+
+        missing = [
+            name for name, ok in (
+                ("Rolling buffer", state["verified"].get("ops")),
+                ("Camera", not state["hardware"].get("camera")
+                 or state["verified"].get("camera")),
+            ) if not ok
+        ]
+
+        if missing:
+            caption(
+                "Finish unlocks once these are confirmed: "
+                + ", ".join(missing)
+                + ". Go back to those steps and run their checks."
+            )
+
+        hardware = state["hardware"]
+        status_row(
+            True, "Hardware",
+            ", ".join(["OPS243"] + [
+                name for name, key in (
+                    ("camera", "camera"), ("battery", "battery"),
+                    ("IWR6843", "iwr"), ("inclinometer", "inclinometer"),
+                ) if hardware.get(key)
+            ]),
+        )
+
+        caption(
+            "Reboot so the serial, I2C and driver changes "
+            "take effect. After the reboot, start OpenFlight from the "
+            "Dashboard."
+            if state["reboot_needed"] else
+            "A reboot is recommended after a first install so every "
+            "driver and interface change takes effect."
+        )
+
+        async def reboot():
+            if not await confirm_action(
+                "Reboot the Raspberry Pi now?", "REBOOT",
+            ):
+                return
+
+            await ensure_start_on_boot()
+            mark_setup_wizard_done()
+            log("Rebooting after the setup wizard.")
+
+            await power_action("reboot")
+
+        with footer_host:
+            def done():
+                mark_setup_wizard_done()
+                dialog.close()
+
+            done_button = ui.button(
+                "DONE", icon="check",
+                on_click=done,
+            ).props("outline").classes("of-md-btn")
+
+            reboot_button = ui.button(
+                "REBOOT NOW", icon="restart_alt",
+                on_click=lambda: run_action(reboot),
+            ).props("color=warning").classes("of-md-btn")
+
+            if missing:
+                done_button.disable()
+                reboot_button.disable()
+
+    STEP_BUILDERS = (
+        step_system, step_install, step_deps, step_hardware,
+        step_rolling_buffer, step_camera, step_battery, step_iwr,
+        step_inclinometer, step_finish,
+    )
+
+    def render():
+        step = state["step"]
+        total = len(SETUP_WIZARD_STEPS)
+
+        _safe_set(
+            title,
+            f"Setup wizard · {step + 1} of {total}: "
+            f"{SETUP_WIZARD_STEPS[step]}",
+        )
+        progress.set_value((step + 1) / total)
+
+        back_button.set_visibility(step > 0)
+        next_button.set_visibility(step < total - 1)
+
+        pending_check = None if reboot_gated() else verify_needed(step)
+
+        if pending_check:
+            next_button.disable()
+        elif not state["busy"]:
+            next_button.enable()
+
+        if reboot_gated():
+            next_button.set_text("REBOOT TO CONTINUE")
+            next_button.props("color=warning icon-right=restart_alt")
+        else:
+            next_button.props("color=primary icon-right=chevron_right")
+
+            if SETUP_WIZARD_STEPS[step] in (
+                "Battery", "IWR6843", "Inclinometer",
+            ):
+                next_button.set_text(
+                    "NEXT" if state["results"].get(step) else "SKIP"
+                )
+            else:
+                next_button.set_text("NEXT")
+
+        body_host.clear()
+        footer_host.clear()
+
+        with body_host:
+            if reboot_gated():
+                with ui.row().classes("w-full items-center no-wrap gap-2"):
+                    ui.icon("restart_alt", size="sm").classes("text-warning")
+                    ui.label(
+                        "Reboot to continue. The changes on this step "
+                        "only apply after a reboot; the Control Center "
+                        "starts again on boot and the wizard picks up here."
+                    ).classes("text-body2")
+
+            STEP_BUILDERS[step]()
+
+            if pending_check:
+                caption(pending_check + " NEXT unlocks once it passes.")
+
+    render()
+    dialog.open()
+
+    # First check runs once the dialog is up; the timer lives in
+    # action_host so a body rebuild cannot delete it mid-check.
+    if state["checks"] is None:
+        with action_host:
+            ui.timer(0.1, lambda: run_action(recheck), once=True)
+
+    # Back from the camera driver's reboot: check it straight away.
+    if resumed and SETUP_WIZARD_STEPS[state["step"]] == "Camera":
+        with action_host:
+            ui.timer(
+                1.0,
+                lambda: run_action(
+                    lambda: run_verify("camera", verify_camera_driver)
+                ),
+                once=True,
+            )
 
 # ============================================================
 # OpenFlight configuration
@@ -6620,17 +9036,17 @@ async def apply_profile_by_name(name):
 
     confirm = ui.dialog().props("persistent")
 
-    with confirm, ui.card().classes("of-qr-card"):
+    with confirm, ui.card().classes("of-loc-card"):
         ui.label(
             f"Applying {name} changes "
             f"{len(changes)} setting"
             + ("" if len(changes) == 1 else "s") + ":"
-        ).classes("of-section text-caption")
+        ).classes("of-section text-subtitle2 font-bold")
 
         with ui.scroll_area().classes("of-diff-scroll"):
             for line in changes:
                 ui.label(line).classes(
-                    "text-caption font-mono of-diff-line"
+                    "text-body2 font-mono of-diff-line"
                 )
 
         with ui.row().classes("w-full"):
@@ -8197,7 +10613,7 @@ def build_ui():
     re-executing the script file itself is impossible
     (sys.argv[0] is the binary).
     """
-    global exit_button, branch_input, branch_select
+    global branch_input, branch_select
     global ops_port_input, ops_port_select
     global trigger_input, iwr_checkbox, ble_checkbox, mock_checkbox
     global web_port_input, extra_args_input
@@ -8514,8 +10930,17 @@ def build_ui():
     .of-diff-line {
         font-family: ui-monospace, SFMono-Regular,
             Menlo, Consolas, monospace;
-        font-size: 0.78rem;
-        white-space: nowrap;
+        font-size: 0.88rem;
+        line-height: 1.35;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+
+    .of-diff-scroll .q-scrollarea__content {
+        width: 100%;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
     }
 
     .of-preview-wrap {
@@ -8845,13 +11270,116 @@ def build_ui():
         min-height: 40px;
     }
 
-    .of-swap-list {
-        width: min(420px, 80vw);
-        height: min(260px, 50vh);
+    .of-sys-head {
+        font-size: 15px;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: var(--of-accent);
+        margin-top: 14px;
     }
 
-    .of-swap-list .q-btn {
-        margin-bottom: 6px;
+    .of-sys-headrow .of-sys-head {
+        margin-top: 0;
+    }
+
+    .of-sys-headrow {
+        margin-top: 14px;
+    }
+
+    .of-sys-power {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 8px;
+        width: 100%;
+    }
+
+    .of-sys-screen {
+        width: 100%;
+        padding: 8px 14px;
+        border: 1px solid var(--of-border);
+        border-radius: var(--of-radius);
+        background: var(--of-bg);
+    }
+
+    .of-sys-info {
+        display: grid;
+        grid-template-columns: max-content 1fr;
+        column-gap: 18px;
+        row-gap: 6px;
+        width: 100%;
+        padding: 10px 14px;
+        border: 1px solid var(--of-border);
+        border-radius: var(--of-radius);
+        background: var(--of-bg);
+    }
+
+    .of-sys-key {
+        color: var(--of-text-muted);
+        font-size: 14px;
+    }
+
+    .of-sys-val {
+        color: var(--of-text);
+        font-size: 14px;
+        font-weight: 600;
+        overflow-wrap: anywhere;
+    }
+
+    .of-sys-warn {
+        color: var(--q-negative, #e43a3a);
+    }
+
+    .of-swap-card {
+        width: min(560px, 86vw);
+    }
+
+    .of-swap-list {
+        width: 100%;
+        max-height: min(300px, 50vh);
+        overflow-y: auto;
+        flex-wrap: nowrap;
+    }
+
+    .of-swap-item {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        width: 100%;
+        box-sizing: border-box;
+        min-height: 52px;
+        padding: 8px 14px;
+        margin-bottom: 8px;
+        border: 1px solid var(--of-border);
+        border-radius: var(--of-radius);
+        background: var(--of-bg);
+        color: var(--of-text);
+        cursor: pointer;
+    }
+
+    .of-swap-item:active {
+        border-color: var(--of-accent);
+    }
+
+    .of-swap-active {
+        border-color: var(--of-accent);
+    }
+
+    .of-swap-icon {
+        font-size: 22px;
+        color: var(--of-text-muted);
+    }
+
+    .of-swap-active .of-swap-icon {
+        color: var(--of-accent);
+    }
+
+    .of-swap-name {
+        flex: 1 1 auto;
+        font-size: 17px;
+        font-weight: 600;
+        color: var(--of-text);
+        overflow-wrap: anywhere;
     }
 
     @media (max-width: 600px) {
@@ -9003,18 +11531,6 @@ def build_ui():
     # (close / reboot / shut down / cancel), so a stray tap on the
     # touch screen does nothing.
 
-    exit_state = {"armed": False}
-    exit_button = None
-
-    def _exit_button_reset():
-        exit_state["armed"] = False
-
-        exit_button.props(
-            "icon=close text-color=primary"
-        ).tooltip(
-            "Close, reboot or shut down"
-        )
-
     def close_control_center():
         window = app.native.main_window
 
@@ -9031,64 +11547,277 @@ def build_ui():
                 "window.close();"
             )
 
-    async def exit_kiosk():
-        """After a confirming tap, ask: close, reboot or shut down."""
+    async def power_choice(kind):
+        """Close / reboot / shut down from Settings > System, confirmed."""
 
-        if not exit_state["armed"]:
-            exit_state["armed"] = True
+        question, label = {
+            "close": ("Close the Control Center?", "CLOSE"),
+            "reboot": ("Reboot the Raspberry Pi?", "REBOOT"),
+            "poweroff": ("Shut down the Raspberry Pi?", "SHUT DOWN"),
+        }[kind]
 
-            exit_button.props(
-                "icon=warning text-color=negative"
-            ).tooltip(
-                "Tap again for options"
-            )
-
-            ui.timer(3.0, _exit_button_reset, once=True)
-
+        if not await confirm_action(question, label):
             return
 
-        _exit_button_reset()
+        if kind == "close":
+            close_control_center()
+        else:
+            await power_action(kind)
 
-        choice_dialog = ui.dialog()
+    # ------------------------------------------------------------
+    # Settings > System helpers (Wi-Fi, brightness, About this Pi)
+    # ------------------------------------------------------------
 
-        with choice_dialog, ui.card().classes("of-loc-card of-exit-card"):
-            ui.label("What would you like to do?").classes(
-                "of-section text-subtitle1 font-bold"
+    system_ui = {}
+
+    def _wifi_icon(signal):
+        if signal >= 70:
+            return "signal_wifi_4_bar"
+        if signal >= 45:
+            return "network_wifi_3_bar"
+        if signal >= 20:
+            return "network_wifi_2_bar"
+        return "network_wifi_1_bar"
+
+    async def refresh_wifi(scan=False):
+        label = system_ui.get("wifi_label")
+        box = system_ui.get("wifi_list")
+        switch = system_ui.get("wifi_switch")
+
+        if label is None:
+            return
+
+        if not wifi_available():
+            _safe_set(
+                label,
+                "Wi-Fi settings need NetworkManager (Raspberry Pi OS "
+                "Bookworm or newer).",
             )
+            switch.visible = False
+            system_ui["scan_btn"].visible = False
+            return
 
-            ui.button(
-                "CLOSE MANAGER",
-                icon="close",
-                on_click=lambda: choice_dialog.submit("close"),
-            ).classes("of-md-btn w-full")
+        status = await asyncio.to_thread(wifi_status)
+
+        # Remember the state first, so the switch's change handler can
+        # tell this refresh apart from a tap.
+        system_ui["radio"] = status["radio"]
+        switch.set_value(status["radio"])
+
+        if status["device"] is None:
+            text = "No Wi-Fi adapter found."
+        elif not status["radio"]:
+            text = "Wi-Fi is off."
+        elif status["ssid"]:
+            text = f"Connected to {status['ssid']}"
+        else:
+            text = "Not connected."
+
+        _safe_set(label, text)
+
+        if not scan or not status["radio"] or status["device"] is None:
+            if not status["radio"]:
+                box.clear()
+            return
+
+        box.clear()
+
+        with box:
+            with ui.row().classes("items-center gap-2"):
+                ui.spinner("dots")
+                ui.label("Looking for networks...").classes(
+                    "text-caption opacity-60"
+                )
+
+        networks, saved = await asyncio.gather(
+            asyncio.to_thread(wifi_scan),
+            asyncio.to_thread(wifi_saved),
+        )
+
+        box.clear()
+
+        with box:
+            if not networks:
+                ui.label("No networks found. Try SCAN again.").classes(
+                    "text-caption opacity-60"
+                )
+
+            for network in networks[:15]:
+                known = network["ssid"] in saved
+
+                with ui.element("div").classes(
+                    "of-swap-item"
+                    + (" of-swap-active" if network["active"] else "")
+                ).on(
+                    "click",
+                    lambda _e, n=network, k=known: open_wifi_join(n, k),
+                ):
+                    ui.icon(_wifi_icon(network["signal"])).classes(
+                        "of-swap-icon"
+                    )
+
+                    ui.label(network["ssid"]).classes("of-swap-name")
+
+                    if network["active"]:
+                        ui.label("CONNECTED").classes("of-badge")
+                    elif known:
+                        ui.label("SAVED").classes("of-badge")
+
+                    if network["secure"]:
+                        ui.icon("lock").classes("of-swap-icon")
+
+    async def open_wifi_join(network, known):
+        ssid = network["ssid"]
+        dialog = ui.dialog()
+
+        with dialog, ui.card().classes("of-loc-card of-swap-card"):
+            ui.label(ssid).classes("of-section text-subtitle1 font-bold")
+
+            password = None
+
+            if network["active"]:
+                ui.label("This Pi is connected to this network.").classes(
+                    "text-body2"
+                )
+            elif network["secure"] and not known:
+                password = ui.input(
+                    "Password", password=True, password_toggle_button=True,
+                ).props("outlined autofocus").classes("w-full")
 
             with ui.row().classes("w-full no-wrap"):
                 ui.button(
-                    "REBOOT",
-                    icon="restart_alt",
-                    on_click=lambda: choice_dialog.submit("reboot"),
-                ).props("outline").classes("of-md-btn flex-grow")
+                    "CANCEL", icon="close",
+                    on_click=lambda: dialog.submit(None),
+                ).props("flat").classes("of-md-btn flex-grow")
 
-                ui.button(
-                    "SHUT DOWN",
-                    icon="power_settings_new",
-                    on_click=lambda: choice_dialog.submit("poweroff"),
-                ).props("outline color=negative").classes(
-                    "of-md-btn flex-grow"
+                if known:
+                    ui.button(
+                        "FORGET", icon="delete",
+                        on_click=lambda: dialog.submit("forget"),
+                    ).props("color=negative").classes("of-md-btn flex-grow")
+
+                if not network["active"]:
+                    ui.button(
+                        "CONNECT", icon="wifi",
+                        on_click=lambda: dialog.submit("connect"),
+                    ).props("color=primary").classes("of-md-btn flex-grow")
+
+        choice = await dialog
+        secret = password.value if password is not None else None
+
+        if choice == "forget":
+            if await wifi_forget(ssid):
+                notify(f"Forgot {ssid}.", type="positive")
+            else:
+                notify(f"Could not forget {ssid}.", type="warning")
+
+        elif choice == "connect":
+            if network["secure"] and not known and not secret:
+                notify("Enter the network's password.", type="warning")
+                return
+
+            _safe_set(system_ui["wifi_label"], f"Connecting to {ssid}...")
+            ok, message = await wifi_connect(ssid, secret, saved=known)
+            notify(message, type="positive" if ok else "warning")
+
+        secret = None
+
+        if choice:
+            await refresh_wifi(scan=True)
+
+    async def on_wifi_switch(event):
+        if bool(event.value) == system_ui.get("radio"):
+            return
+
+        system_ui["radio"] = bool(event.value)
+
+        if not await wifi_set_radio(bool(event.value)):
+            notify("Could not change Wi-Fi.", type="warning")
+
+        await asyncio.sleep(1)
+        await refresh_wifi(scan=bool(event.value))
+
+    async def refresh_screens():
+        box = system_ui.get("screen_box")
+
+        if box is None:
+            return
+
+        screens = await asyncio.to_thread(list_screens)
+        box.clear()
+
+        with box:
+            if not screens:
+                ui.label(
+                    "No screen here lets software set its brightness. Use "
+                    "the screen's own buttons. HDMI monitors that support "
+                    "DDC/CI show up here once ddcutil is installed "
+                    "(sudo apt install ddcutil)."
+                ).classes("text-caption opacity-60")
+                return
+
+            for screen in screens:
+                top = screen["max"]
+                # Never all the way down: a black touch screen can't be
+                # turned back up.
+                floor = max(1, round(top * 0.1))
+
+                with ui.element("div").classes("of-sys-screen"):
+                    with ui.row().classes("w-full items-center no-wrap"):
+                        ui.icon(
+                            "tablet" if screen["kind"] == "backlight"
+                            else "desktop_windows"
+                        ).classes("of-swap-icon")
+
+                        ui.label(screen["label"]).classes(
+                            "of-swap-name"
+                        )
+
+                        percent = ui.label(
+                            f"{round(screen['value'] * 100 / top)}%"
+                        ).classes("of-badge")
+
+                    slider = ui.slider(
+                        min=floor, max=top, step=1,
+                        value=max(floor, screen["value"]),
+                    ).classes("w-full")
+
+                    async def on_release(event, s=screen, sl=slider,
+                                         pct=percent):
+                        value = event.args if isinstance(
+                            event.args, (int, float)
+                        ) else sl.value
+
+                        _safe_set(pct, f"{round(value * 100 / s['max'])}%")
+
+                        if not await set_screen_brightness(s, value):
+                            notify(
+                                f"Could not set {s['label']} brightness.",
+                                type="warning",
+                            )
+
+                    slider.on("change", on_release)
+
+    async def refresh_info():
+        box = system_ui.get("info_box")
+
+        if box is None:
+            return
+
+        rows = await asyncio.to_thread(system_info)
+        box.clear()
+
+        with box:
+            for label, value, warn in rows:
+                ui.label(label).classes("of-sys-key")
+                ui.label(value).classes(
+                    "of-sys-val" + (" of-sys-warn" if warn else "")
                 )
 
-            ui.button(
-                "CANCEL",
-                on_click=lambda: choice_dialog.submit(None),
-            ).props("flat").classes("of-md-btn w-full")
-
-        choice = await choice_dialog
-
-        if choice == "close":
-            close_control_center()
-
-        elif choice in ("reboot", "poweroff"):
-            await power_action(choice)
+    async def refresh_system():
+        await asyncio.gather(
+            refresh_wifi(scan=True), refresh_screens(), refresh_info(),
+        )
 
     # ============================================================
     # Header
@@ -9177,15 +11906,6 @@ def build_ui():
             """,
         )
 
-        exit_button = ui.button(
-            icon="close",
-            on_click=exit_kiosk,
-        ).props(
-            "flat round"
-        ).tooltip(
-            "Close, reboot or shut down"
-        )
-
     # The Sessions tab is plain HTML driven by its own script; tell it
     # when it is shown (load / refresh) and hidden (pause playback).
     def on_tab_change(event):
@@ -9268,23 +11988,34 @@ def build_ui():
                 picker = ui.dialog()
                 current = settings.get("active_profile") or ""
 
-                with picker, ui.card().classes("of-qr-card"):
+                # Themed card (not the cream QR card): gold text on
+                # cream was hard to read on the rig screen.
+                with picker, ui.card().classes("of-loc-card of-swap-card"):
                     ui.label("Switch profile").classes(
                         "of-section text-subtitle1 font-bold"
                     )
 
-                    with ui.scroll_area().classes("of-swap-list"):
+                    with ui.column().classes("of-swap-list gap-0"):
                         for profile_name in names:
-                            ui.button(
-                                profile_name,
-                                icon=(
-                                    "check" if profile_name == current
-                                    else "style"
-                                ),
-                                on_click=lambda _e, n=profile_name: picker.submit(n),
-                            ).props(
-                                "outline align=left no-caps"
-                            ).classes("of-md-btn w-full")
+                            active = profile_name == current
+
+                            with ui.element("div").classes(
+                                "of-swap-item"
+                                + (" of-swap-active" if active else "")
+                            ).on(
+                                "click",
+                                lambda _e, n=profile_name: picker.submit(n),
+                            ):
+                                ui.icon(
+                                    "check_circle" if active else "style"
+                                ).classes("of-swap-icon")
+
+                                ui.label(profile_name).classes(
+                                    "of-swap-name"
+                                )
+
+                                if active:
+                                    ui.label("ACTIVE").classes("of-badge")
 
                     ui.button(
                         "CANCEL",
@@ -9345,6 +12076,7 @@ def build_ui():
             ui.timer(900.0, check_update)
             ui.timer(3.0, refresh_battery_icon, once=True)
             ui.timer(6.0, run_pending_verify, once=True)
+            ui.timer(1.5, maybe_open_setup_wizard, once=True)
             ui.timer(120.0, refresh_battery_icon)
 
 
@@ -9372,19 +12104,22 @@ def build_ui():
 
             ui.label("OpenFlight Installation").classes("text-h6")
 
-            ui.label(
-                "Configured repository (Settings → Developer):"
-            )
+            # Repository and folder as one tight block instead of three
+            # loosely spaced lines.
+            with ui.column().classes("w-full gap-1"):
+                with ui.row().classes("items-baseline gap-2 no-wrap"):
+                    ui.label("Repository:").classes("text-caption opacity-60")
 
-            ui.link(
-                openflight_repo_url(),
-                openflight_repo_url(),
-                new_tab=True,
-            )
+                    ui.link(
+                        openflight_repo_url(),
+                        openflight_repo_url(),
+                        new_tab=True,
+                    ).classes("text-body2")
 
-            ui.label(
-                f"Installation directory: {SOURCE}"
-            ).classes("text-caption")
+                ui.label(
+                    f"Installed in {SOURCE} · change the repository "
+                    "in Settings → Developer"
+                ).classes("text-caption opacity-60")
 
             async def fetch_branches():
                 """List remote branches and let the user pick one."""
@@ -9432,7 +12167,10 @@ def build_ui():
                 ),
             ).classes("w-full").set_visibility(False)
 
-            with ui.row().classes("w-full"):
+            # One 2x2 grid so both rows share column widths and gaps.
+            with ui.element("div").classes("w-full").style(
+                "display: grid; grid-template-columns: 1fr 1fr; gap: 12px"
+            ):
                 ui.button(
                     "INSTALL",
                     icon="download",
@@ -9440,7 +12178,7 @@ def build_ui():
                 ).props(
                     "color=positive"
                 ).classes(
-                    "of-md-btn flex-grow"
+                    "of-md-btn w-full"
                 )
 
                 ui.button(
@@ -9448,99 +12186,109 @@ def build_ui():
                     icon="system_update",
                     on_click=update_openflight,
                 ).classes(
-                    "of-md-btn flex-grow"
+                    "of-md-btn w-full"
                 )
 
-            with ui.row().classes("w-full"):
                 ui.button(
                     "RUN SETUP (DEPS)",
                     icon="inventory",
                     on_click=install_dependencies,
                 ).classes(
-                    "of-md-btn flex-grow"
+                    "of-md-btn w-full"
                 )
 
                 ui.button(
                     "FULL SETUP (INTERACTIVE)",
                     icon="construction",
                     on_click=run_full_setup,
-                ).props(
-                    "color=warning"
                 ).classes(
-                    "of-md-btn flex-grow"
+                    "of-md-btn w-full"
                 )
-
-            ui.separator()
-
-            ui.label("FIRST-TIME SETUP ORDER").classes(
-                "of-section text-subtitle1 font-bold"
-            )
-
-            ui.label(
-                "1) INSTALL the repo and 2) RUN SETUP (DEPS) above, "
-                "then finish with the steps below."
-            ).classes("text-caption opacity-60")
-
-            ui.button(
-                "3. OPS ROLLING BUFFER WIZARD",
-                icon="auto_fix_high",
-                on_click=start_ops_wizard,
-            ).classes("of-md-btn w-full")
-
-            ui.label(
-                "Saves rolling buffer mode to the radar's persistent "
-                "memory (power cycle the board when prompted), then "
-                "verifies hardware triggers with live I/Q checks. "
-                "Talks to the radar directly over serial - stop "
-                "OpenFlight first, it owns the radar."
-            ).classes("text-caption opacity-60")
-
-            ui.button(
-                "4. INSTALL CAMERA DRIVER",
-                icon="memory",
-                on_click=install_camera_driver,
-            ).classes("of-md-btn w-full")
-
-            ui.label(
-                "Builds and installs OpenFlight's high-speed OV9281 "
-                "driver for the running kernel. Asks for your password "
-                "(sudo) and needs a reboot afterwards."
-            ).classes("text-caption opacity-60")
-
-            ui.button(
-                "5. CHECK CAMERA DRIVER",
-                icon="camera",
-                on_click=run_camera_check,
-            ).classes("of-md-btn w-full")
-
-            ui.label(
-                "Confirms the high-speed camera driver and sensor are "
-                "ready for capture."
-            ).classes("text-caption opacity-60")
-
-            with ui.row().classes("w-full no-wrap"):
-                ui.button(
-                    "6. SET UP GEEKWORM BATTERY",
-                    icon="battery_charging_full",
-                    on_click=setup_geekworm_battery,
-                ).classes("of-md-btn flex-grow")
-
-                ui.button(
-                    "VERIFY",
-                    icon="fact_check",
-                    on_click=verify_geekworm_battery,
-                ).props("outline").classes("of-md-btn")
-
-            ui.label(
-                "Only for a Geekworm X1202/X1206 UPS. Configures I2C, the "
-                "battery overlay and the Pi 5 power settings (asks for "
-                "your password if sudo needs one), then checks the setup "
-                "automatically after the reboot."
-            ).classes("text-caption opacity-60")
 
             install_version_widgets.update(
                 create_version_panel()
             )
+
+            # Set-once steps, folded away below the installed
+            # version so the everyday controls stay in view.
+            with ui.expansion(
+                "First-time setup order", icon="checklist", value=False,
+            ).classes("w-full"):
+
+                ui.button(
+                    "SETUP WIZARD",
+                    icon="rocket_launch",
+                    on_click=lambda: open_setup_wizard(),
+                ).props("color=primary").classes("of-md-btn w-full")
+
+                ui.label(
+                    "Walks a new rig through every step below in order, "
+                    "starting with a check of the system dependencies "
+                    "(Node.js, apt packages, serial, I2C) and ending "
+                    "with a reboot."
+                ).classes("text-caption opacity-60")
+
+                ui.label(
+                    "1) INSTALL the repo and 2) RUN SETUP (DEPS) above, "
+                    "then finish with the steps below."
+                ).classes("text-caption opacity-60")
+
+                ui.button(
+                    "3. OPS ROLLING BUFFER WIZARD",
+                    icon="auto_fix_high",
+                    on_click=start_ops_wizard,
+                ).classes("of-md-btn w-full")
+
+                ui.label(
+                    "Saves rolling buffer mode to the radar's persistent "
+                    "memory (power cycle the board when prompted), then "
+                    "verifies hardware triggers with live I/Q checks. "
+                    "Talks to the radar directly over serial - stop "
+                    "OpenFlight first, it owns the radar."
+                ).classes("text-caption opacity-60")
+
+                ui.button(
+                    "4. INSTALL CAMERA DRIVER",
+                    icon="memory",
+                    on_click=install_camera_driver,
+                ).classes("of-md-btn w-full")
+
+                ui.label(
+                    "Builds and installs OpenFlight's high-speed OV9281 "
+                    "driver for the running kernel. Asks for your password "
+                    "(sudo) and needs a reboot afterwards."
+                ).classes("text-caption opacity-60")
+
+                ui.button(
+                    "5. CHECK CAMERA DRIVER",
+                    icon="camera",
+                    on_click=run_camera_check,
+                ).classes("of-md-btn w-full")
+
+                ui.label(
+                    "Confirms the high-speed camera driver and sensor are "
+                    "ready for capture."
+                ).classes("text-caption opacity-60")
+
+                with ui.row().classes("w-full no-wrap"):
+                    ui.button(
+                        "6. SET UP GEEKWORM BATTERY",
+                        icon="battery_charging_full",
+                        on_click=setup_geekworm_battery,
+                    ).classes("of-md-btn flex-grow")
+
+                    ui.button(
+                        "VERIFY",
+                        icon="fact_check",
+                        on_click=verify_geekworm_battery,
+                    ).props("outline").classes("of-md-btn")
+
+                ui.label(
+                    "Only for a Geekworm X1202/X1206 UPS. Configures I2C, the "
+                    "battery overlay and the Pi 5 power settings (asks for "
+                    "your password if sudo needs one), then checks the setup "
+                    "automatically after the reboot."
+                ).classes("text-caption opacity-60")
 
             # Upstream freshness check shortly after the tab first
             # paints, then every 15 minutes.
@@ -9584,16 +12332,22 @@ def build_ui():
                 if name.startswith("IWR6843")
             )
             CAMERA_GROUPS = ("High-speed camera",)
-            SECTIONED = HARDWARE_GROUPS + IWR_GROUPS + CAMERA_GROUPS
+            INCLINOMETER_GROUPS = ("Inclinometer",)
+            SECTIONED = (
+                HARDWARE_GROUPS + IWR_GROUPS + CAMERA_GROUPS
+                + INCLINOMETER_GROUPS
+            )
 
             with ui.element("div").classes("of-settings w-full"):
-                with ui.tabs(value="Profiles").props(
+                with ui.tabs(value="System").props(
                     "vertical inline-label switch-indicator"
                 ).classes("of-settings-rail") as settings_rail:
+                    st_system = ui.tab("System", icon="settings_suggest")
                     st_profiles = ui.tab("Profiles", icon="style")
                     st_hardware = ui.tab("OPS243", icon="sensors")
                     st_iwr = ui.tab("IWR6843", icon="radar")
                     st_camera = ui.tab("Camera", icon="videocam")
+                    st_incl = ui.tab("Inclinometer", icon="screen_rotation")
                     st_checks = ui.tab("Hardware", icon="build")
                     st_advanced = ui.tab("Advanced", icon="tune")
                     st_backup = ui.tab("Backup & share", icon="swap_horiz")
@@ -9610,8 +12364,105 @@ def build_ui():
                 )
 
                 with ui.tab_panels(
-                    settings_rail, value=st_profiles,
+                    settings_rail, value=st_system,
                 ).props("vertical").classes("of-settings-pane"):
+
+                    # Landing page: power (what used to sit behind
+                    # the header's X), Wi-Fi, screens, About this Pi.
+                    with ui.tab_panel(st_system):
+                        ui.label("SYSTEM").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.label("Power").classes("of-sys-head")
+
+                        with ui.element("div").classes("of-sys-power"):
+                            ui.button(
+                                "CLOSE",
+                                icon="close",
+                                on_click=lambda: power_choice("close"),
+                            ).classes("of-md-btn")
+
+                            ui.button(
+                                "REBOOT",
+                                icon="restart_alt",
+                                on_click=lambda: power_choice("reboot"),
+                            ).classes("of-md-btn")
+
+                            ui.button(
+                                "SHUT DOWN",
+                                icon="power_settings_new",
+                                on_click=lambda: power_choice("poweroff"),
+                            ).props("color=negative").classes("of-md-btn")
+
+                        ui.label(
+                            "CLOSE shuts this window (start it again from "
+                            "the desktop launcher). REBOOT and SHUT DOWN "
+                            "stop OpenFlight too. After a shut down, wait "
+                            "for the green light to stop before unplugging."
+                        ).classes("text-caption opacity-60")
+
+                        with ui.row().classes(
+                            "w-full items-center no-wrap of-sys-headrow"
+                        ):
+                            ui.label("Wi-Fi").classes("of-sys-head")
+                            ui.space()
+
+                            system_ui["wifi_switch"] = ui.switch(
+                                "On", on_change=on_wifi_switch,
+                            )
+
+                            system_ui["scan_btn"] = ui.button(
+                                "SCAN", icon="wifi_find",
+                                on_click=lambda: refresh_wifi(scan=True),
+                            ).props("flat").classes("of-md-btn")
+
+                        system_ui["wifi_label"] = ui.label(
+                            "Checking Wi-Fi..."
+                        ).classes("text-body2")
+
+                        system_ui["wifi_list"] = ui.column().classes(
+                            "w-full gap-0"
+                        )
+
+                        with ui.row().classes(
+                            "w-full items-center no-wrap of-sys-headrow"
+                        ):
+                            ui.label("Screen brightness").classes(
+                                "of-sys-head"
+                            )
+                            ui.space()
+
+                            ui.button(
+                                "RESCAN", icon="refresh",
+                                on_click=refresh_screens,
+                            ).props("flat").classes("of-md-btn")
+
+                        system_ui["screen_box"] = ui.column().classes(
+                            "w-full gap-2"
+                        )
+
+                        with ui.row().classes(
+                            "w-full items-center no-wrap of-sys-headrow"
+                        ):
+                            ui.label("About this Pi").classes("of-sys-head")
+                            ui.space()
+
+                            ui.button(
+                                "REFRESH", icon="refresh",
+                                on_click=refresh_info,
+                            ).props("flat").classes("of-md-btn")
+
+                        system_ui["info_box"] = ui.element("div").classes(
+                            "of-sys-info"
+                        )
+
+                        ui.label(
+                            f"Control Center {APP_VERSION or 'from source'} "
+                            f"· build {APP_STAMP}"
+                        ).classes("text-caption of-footer")
+
+                        ui.timer(0.3, refresh_system, once=True)
 
                     with ui.tab_panel(st_profiles):
                         ui.label("PROFILES").classes(
@@ -9778,6 +12629,93 @@ def build_ui():
 
                         for name in CAMERA_GROUPS:
                             flag_group(name)
+
+                    with ui.tab_panel(st_incl):
+                        ui.label("INCLINOMETER").classes(
+                            "of-section text-subtitle1 font-bold"
+                        )
+
+                        ui.label(
+                            "Adafruit LIS3DH on the Pi header (I2C 0x18) that "
+                            "measures the enclosure's pitch so the IWR6843 "
+                            "tilt follows the floor. Needs the IWR6843 on. "
+                            "Wiring: red 3.3V pin 17, black GND pin 20, blue "
+                            "SDA pin 3, yellow SCL pin 5; Y arrow toward the ball."
+                        ).classes("text-caption opacity-60")
+
+                        for name in INCLINOMETER_GROUPS:
+                            flag_group(name)
+
+                        ui.label("Check and calibrate").classes(
+                            "of-settings-sub"
+                        )
+
+                        incl_result = ui.label("").classes(
+                            "text-caption of-footer"
+                        ).style("white-space: pre-wrap; width: 100%;")
+
+                        async def on_incl_read():
+                            ok, report, permission = await inclinometer_read()
+                            incl_result.set_text(report)
+                            incl_i2c_button.set_visibility(permission)
+                            notify(
+                                "Inclinometer read OK." if ok
+                                else "Inclinometer did not answer. See details.",
+                                type="positive" if ok else "warning",
+                                timeout=4,
+                            )
+
+                        async def on_incl_calibrate():
+                            try:
+                                reference = float(incl_reference.value or 0)
+                            except (TypeError, ValueError):
+                                notify("Enter the phone level reading in degrees.",
+                                       type="warning")
+                                return
+
+                            offset, report = await inclinometer_calibrate(reference)
+                            incl_result.set_text(report)
+                            notify(
+                                f"Zero offset {offset:+g} saved." if offset is not None
+                                else "Calibration failed. See details.",
+                                type="positive" if offset is not None else "warning",
+                                timeout=4,
+                            )
+
+                        async def on_incl_i2c():
+                            if await inclinometer_allow_i2c():
+                                incl_i2c_button.set_visibility(False)
+                                incl_result.set_text(
+                                    "Added to the i2c group. Reboot to apply it."
+                                )
+
+                        ui.button(
+                            "READ SENSOR", icon="screen_rotation",
+                            on_click=on_incl_read,
+                        ).classes("of-md-btn w-full")
+
+                        incl_i2c_button = ui.button(
+                            "ALLOW I2C ACCESS", icon="lock_open",
+                            on_click=on_incl_i2c,
+                        ).props("color=warning").classes("of-md-btn w-full")
+                        incl_i2c_button.set_visibility(False)
+
+                        with ui.row().classes("w-full items-end no-wrap gap-2"):
+                            incl_reference = ui.number(
+                                "Floor tilt under the rig (°)",
+                                value=0.0, step=0.1, format="%.1f",
+                            ).classes("flex-grow")
+
+                            ui.button(
+                                "CALIBRATE", icon="straighten",
+                                on_click=on_incl_calibrate,
+                            ).props("outline").classes("of-md-btn")
+
+                        ui.label(
+                            CALIBRATE_HELP + " The zero offset it finds is saved "
+                            "above. The IWR6843 antenna tilt is set in the "
+                            "IWR6843 section."
+                        ).classes("text-caption opacity-60")
 
                     with ui.tab_panel(st_checks):
                         ui.label("HARDWARE CHECKS").classes(
@@ -10090,6 +13028,64 @@ def build_ui():
                                 )
 
                             beta_switch.on_value_change(on_beta_change)
+
+                            async def on_check_update():
+                                """Ask GitHub now instead of waiting for the poll."""
+
+                                if not APP_VERSION:
+                                    notify(
+                                        "This copy runs from source; only "
+                                        "release builds update themselves.",
+                                        type="info",
+                                    )
+                                    return
+
+                                if update_ui.get("downloaded"):
+                                    notify(
+                                        "An update is already downloaded. "
+                                        "Close the Control Center to finish it.",
+                                        type="info",
+                                    )
+                                    return
+
+                                update_ui["tag"] = None
+                                await check_update()
+
+                                channel = update_channel()
+                                tag = update_ui.get("tag")
+
+                                if tag:
+                                    log(f"Manual update check: {tag} available.")
+                                    notify(
+                                        f"{tag} is available. Install it from "
+                                        "the banner on the Dashboard.",
+                                        type="positive",
+                                    )
+                                elif _update_check_failed:
+                                    notify(
+                                        "Could not reach GitHub to check for "
+                                        "updates. Check the network.",
+                                        type="warning",
+                                    )
+                                else:
+                                    log("Manual update check: up to date.")
+                                    notify(
+                                        f"Up to date: {APP_VERSION} is the "
+                                        f"newest {channel} build.",
+                                        type="positive",
+                                    )
+
+                            ui.button(
+                                "CHECK FOR UPDATE",
+                                icon="update",
+                                on_click=on_check_update,
+                            ).props("outline").classes("of-md-btn w-full")
+
+                            ui.label(
+                                f"Running {APP_VERSION or 'from source (' + APP_STAMP + ')'}. "
+                                "The Control Center also checks by itself "
+                                "every 15 minutes."
+                            ).classes("text-caption opacity-60")
 
                             logs_switch = ui.switch(
                                 "Show Logs tab",
@@ -10762,6 +13758,14 @@ KEYBOARD_JS = """
 
     var WIDE = ['SHIFT', 'SPACE', 'ENTER', 'DEL', 'HIDE'];
 
+    // SHIFT turns the number and punctuation keys into symbols, for
+    // things like Wi-Fi passwords.
+    var SHIFTED = {
+        '1': '!', '2': '@', '3': '#', '4': '$', '5': '%', '6': '^',
+        '7': '&', '8': '*', '9': '(', '0': ')', '-': '=', '_': '+',
+        '@': '~', '.': '"', '/': '\\\\', ':': ';', ',': "'", '?': '|',
+    };
+
     function isEditable(el) {
         if (!el || !el.tagName) {
             return false;
@@ -10882,6 +13886,9 @@ KEYBOARD_JS = """
             case 'HIDE': return 'HIDE';
             case 'SHIFT': return shifted ? 'SHIFT ▲' : 'SHIFT';
             default:
+                if (shifted && SHIFTED[key]) {
+                    return SHIFTED[key];
+                }
                 return shifted && /^[a-z]$/.test(key)
                     ? key.toUpperCase() : key;
         }
@@ -11076,10 +14083,10 @@ KEYBOARD_JS = """
                 return;
 
             default:
-                insert(key);
+                insert(shifted && SHIFTED[key] ? SHIFTED[key] : key);
         }
 
-        if (shifted && /^[a-z]$/.test(key)) {
+        if (shifted && (/^[a-z]$/.test(key) || SHIFTED[key])) {
             shifted = false;
             relabel();
         }
