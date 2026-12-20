@@ -85,3 +85,17 @@ def _find_logo():
     return None
 
 LOGO_FILE = _find_logo()
+
+# ============================================================
+# Assets (CSS, JS and probe scripts kept as real files)
+# ============================================================
+#
+# Shipped inside the package; the PyInstaller build adds the folder
+# with --add-data so frozen builds find it at the same relative path.
+
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+
+def asset_text(name):
+    """Contents of a file under openflight_manager/assets/."""
+
+    return (ASSETS_DIR / name).read_text(encoding="utf-8")

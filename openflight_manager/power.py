@@ -6,7 +6,7 @@ import subprocess
 from nicegui import ui
 
 from . import execution, openflight, ops243, profiles, shared
-from .paths import SOURCE
+from .paths import SOURCE, asset_text
 from .config import settings
 from .logs import _safe_set, log, notify
 
@@ -208,51 +208,7 @@ async def run_ops_check():
 # at I2C 0x36 + GPIO6 AC-detect) through the same OpenFlight
 # power reader the --battery flag uses. Read-only probe.
 
-BATTERY_CHECK_SCRIPT = r'''
-import json
-import sys
-
-try:
-    from openflight.power.factory import create_power_reader
-except Exception as error:
-    print(json.dumps(
-        {"ok": False, "available": False,
-         "error": f"power module unavailable: {error}"}))
-    raise SystemExit(0)
-
-provider = sys.argv[1] if len(sys.argv) > 1 else "geekworm"
-
-result = {"ok": False, "provider": provider,
-          "available": False}
-
-reader = None
-
-try:
-    reader = create_power_reader(provider)
-    sample = reader.read()
-
-    result = {
-        "ok": True,
-        "available": True,
-        "provider": provider,
-        "battery_percent": round(sample.battery_percent, 1),
-        "battery_voltage_v": round(sample.battery_voltage_v, 3),
-        "external_power": sample.external_power,
-    }
-
-except Exception as error:
-    result["error"] = str(error)
-
-finally:
-    try:
-        if reader is not None:
-            reader.close()
-
-    except Exception:
-        pass
-
-print(json.dumps(result))
-'''
+BATTERY_CHECK_SCRIPT = asset_text("scripts/battery_check.py")
 
 async def run_battery_check():
     """Probe for a Geekworm UPS via OpenFlight's power reader."""
