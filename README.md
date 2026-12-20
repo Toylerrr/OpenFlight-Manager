@@ -144,6 +144,18 @@ When OpenFlight starts, the manager minimizes itself and returns when OpenFlight
 
 Everything runs locally on the Raspberry Pi. An internet connection is only needed for downloads and updates.
 
+## Development
+
+Run the unit tests before pushing; CI runs the same suite, plus pyflakes, before it builds a release:
+
+```bash
+pip install -r requirements.txt pytest pyflakes
+python -m pytest -q
+python -m pyflakes app.py sessions_viewer.py
+```
+
+The tests run against a throwaway home folder, so they never touch a rig's real settings.
+
 ## Releasing
 
 Push a `vX.Y.Z` tag to build and publish a stable release that every manager is offered.

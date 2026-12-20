@@ -8916,6 +8916,11 @@ def settings_diff_lines(incoming):
         if kind == "bool":
             return "on" if value else "off"
 
+        # Imports store numbers as floats; 35 and 35.0 are the same
+        # setting and must not show up as a change.
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+
         return str(value)
 
     lines = []
