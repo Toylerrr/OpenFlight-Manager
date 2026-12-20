@@ -1,0 +1,25 @@
+# Lint and unit tests on every pull request and push to main.
+#
+# The release build (build-rpi.yml) only runs on tags, so without
+# this a broken refactor would first surface when a release is cut.
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: pip install -r requirements.txt pyflakes pytest
+      - name: Pyflakes
+        run: python -m pyflakes app.py sessions_viewer.py tests
+      - name: Unit tests
+        run: python -m pytest -q
