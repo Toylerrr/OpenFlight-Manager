@@ -355,143 +355,104 @@ async def verify_camera_driver():
         ),
     ])
 
-async def open_setup_wizard(start_step=0):
-    """The first-run setup wizard dialog.
+class SetupWizard:
+    """The first-run setup wizard dialog and its steps.
 
-    start_step=None resumes where the saved progress left off.
+    One instance per opening. Steps and helpers are methods; the
+    dialog's widgets and the wizard's progress (self.state) are
+    attributes, where they used to be closure variables.
     """
 
-    saved = load_setup_wizard_state()
-    resumed = False
+    def __init__(self, start_step=0):
+        saved = load_setup_wizard_state()
+        self.resumed = False
 
-    state = {
-        "step": start_step if start_step is not None
-        else int(saved.get("step") or 0),
-        "checks": None,
-        "busy": False,
-        "reboot_needed": bool(saved.get("reboot_needed")),
-        # The step that changed something needing a reboot; NEXT on it
-        # becomes REBOOT TO CONTINUE until the Pi has rebooted.
-        "reboot_step": saved.get("reboot_step"),
-        "results": {},
-        "hardware": saved.get("hardware") or rig_hardware_from_settings(),
-        # Checks the wizard can't finish without: rolling buffer on
-        # the OPS243 and, with a camera, the loaded high-speed driver.
-        "verified": dict(saved.get("verified") or {}),
-    }
+        self.state = {
+            "step": start_step if start_step is not None
+            else int(saved.get("step") or 0),
+            "checks": None,
+            "busy": False,
+            "reboot_needed": bool(saved.get("reboot_needed")),
+            # The step that changed something needing a reboot; NEXT on it
+            # becomes REBOOT TO CONTINUE until the Pi has rebooted.
+            "reboot_step": saved.get("reboot_step"),
+            "results": {},
+            "hardware": saved.get("hardware") or rig_hardware_from_settings(),
+            # Checks the wizard can't finish without: rolling buffer on
+            # the OPS243 and, with a camera, the loaded high-speed driver.
+            "verified": dict(saved.get("verified") or {}),
+        }
 
-    save_setup_wizard_state(started=True)
+        save_setup_wizard_state(started=True)
 
-    if state["reboot_step"] is not None:
-        booted = geekworm._boot_time()
-        asked = float(saved.get("reboot_at") or 0)
+        if self.state["reboot_step"] is not None:
+            booted = geekworm._boot_time()
+            asked = float(saved.get("reboot_at") or 0)
 
-        if booted is not None and booted > asked:
-            # Rebooted since: pick up at the step that asked for it.
-            state["step"] = int(state["reboot_step"])
-            state["reboot_step"] = None
-            resumed = True
-            save_setup_wizard_state(
-                reboot_step=None, step=state["step"],
-            )
-            log(f"Setup wizard: rebooted, resuming at "
-                f"{SETUP_WIZARD_STEPS[state['step']]}.")
+            if booted is not None and booted > asked:
+                # Rebooted since: pick up at the step that asked for it.
+                self.state["step"] = int(self.state["reboot_step"])
+                self.state["reboot_step"] = None
+                self.resumed = True
+                save_setup_wizard_state(
+                    reboot_step=None, step=self.state["step"],
+                )
+                log(f"Setup wizard: rebooted, resuming at "
+                    f"{SETUP_WIZARD_STEPS[self.state['step']]}.")
 
-    dialog = ui.dialog().props("persistent maximized")
-
-    with dialog, ui.card().classes("of-wizard w-full h-full column no-wrap"):
-        with ui.row().classes("w-full items-center no-wrap"):
-            ui.icon("rocket_launch").classes("text-primary text-h5")
-
-            title = ui.label("").classes(
-                "of-section text-subtitle1 font-bold flex-grow"
-            )
-
-            ui.button(
-                icon="close",
-                on_click=lambda: close(),
-            ).props("flat round").tooltip(
-                "Close for now. On a new install it opens again at the "
-                "next start; reopen it any time from the Install tab."
-            )
-
-        progress = ui.linear_progress(
-            value=0, show_value=False,
-        ).props("rounded color=primary")
-
-        body_host = ui.column().classes("w-full gap-2 no-wrap").style(
-            "overflow-y: auto; flex: 1 1 0; min-height: 0"
+        # One builder per entry of SETUP_WIZARD_STEPS, in order.
+        self.STEP_BUILDERS = (
+            self.step_system, self.step_install, self.step_deps,
+            self.step_hardware, self.step_rolling_buffer, self.step_camera,
+            self.step_battery, self.step_iwr, self.step_inclinometer,
+            self.step_finish,
         )
 
-        # Nested dialogs (install progress, rolling buffer wizard)
-        # are created here, outside the body that is rebuilt on
-        # every step, so a rebuild never deletes an open one.
-        action_host = ui.element("div").classes("hidden")
-
-        with ui.row().classes("w-full no-wrap"):
-            back_button = ui.button(
-                "BACK", icon="chevron_left",
-                on_click=lambda: go(state["step"] - 1, -1),
-            ).props("outline").classes("of-md-btn")
-
-            # Step-specific actions sit in the footer so they never
-            # scroll out of reach on the 7-inch screen.
-            footer_host = ui.row().classes(
-                "flex-grow justify-center no-wrap gap-2"
-            )
-
-            next_button = ui.button(
-                "NEXT",
-                on_click=lambda: on_next(),
-            ).props("color=primary icon-right=chevron_right").classes(
-                "of-md-btn"
-            )
-
-    def close():
+    def close(self):
         # Closing never finishes the wizard: it opens again on the next
         # start until the radar and camera are verified and Finish is
         # tapped (or the operator bypasses it).
-        save_setup_wizard_state(step=state["step"])
-        dialog.close()
+        save_setup_wizard_state(step=self.state["step"])
+        self.dialog.close()
 
-    def step_applies(step):
+    def step_applies(self, step):
         needs = SETUP_WIZARD_HARDWARE_STEPS.get(SETUP_WIZARD_STEPS[step])
-        return needs is None or bool(state["hardware"].get(needs))
+        return needs is None or bool(self.state["hardware"].get(needs))
 
-    def go(step, direction=1):
-        if state["busy"]:
+    def go(self, step, direction=1):
+        if self.state["busy"]:
             return
 
         last = len(SETUP_WIZARD_STEPS) - 1
         step = max(0, min(step, last))
 
         # Skip steps for hardware this rig does not have.
-        while 0 < step < last and not step_applies(step):
+        while 0 < step < last and not self.step_applies(step):
             step += direction
 
-        state["step"] = max(0, min(step, last))
-        save_setup_wizard_state(step=state["step"], done=False)
-        render()
+        self.state["step"] = max(0, min(step, last))
+        save_setup_wizard_state(step=self.state["step"], done=False)
+        self.render()
 
-    def verify_needed(step):
+    def verify_needed(self, step):
         """What this step still has to verify before NEXT, or None."""
 
         name = SETUP_WIZARD_STEPS[step]
 
-        if name == "Rolling buffer" and not state["verified"].get("ops"):
+        if name == "Rolling buffer" and not self.state["verified"].get("ops"):
             return "Check the radar: it has to be in rolling buffer mode."
 
-        if name == "Camera" and state["hardware"].get("camera") \
-                and not state["verified"].get("camera"):
+        if name == "Camera" and self.state["hardware"].get("camera") \
+                and not self.state["verified"].get("camera"):
             return "Check the camera: the high-speed driver has to be loaded."
 
         return None
 
-    async def run_verify(key, check):
+    async def run_verify(self, key, check):
         ok, report = await check()
-        state["verified"][key] = ok
-        state["results"][state["step"]] = report
-        save_setup_wizard_state(verified=state["verified"])
+        self.state["verified"][key] = ok
+        self.state["results"][self.state["step"]] = report
+        save_setup_wizard_state(verified=self.state["verified"])
 
         notify(
             report.splitlines()[0] if not ok else
@@ -500,31 +461,31 @@ async def open_setup_wizard(start_step=0):
             type="positive" if ok else "warning",
         )
 
-    def reboot_gated():
-        return state["reboot_step"] is not None \
-            and state["step"] >= int(state["reboot_step"])
+    def reboot_gated(self):
+        return self.state["reboot_step"] is not None \
+            and self.state["step"] >= int(self.state["reboot_step"])
 
-    def on_next():
-        if reboot_gated():
-            return run_action(reboot_and_resume)
+    def on_next(self):
+        if self.reboot_gated():
+            return self.run_action(self.reboot_and_resume)
 
-        go(state["step"] + 1)
+        self.go(self.state["step"] + 1)
 
-    def require_reboot():
+    def require_reboot(self):
         """This step changed something that only applies after a reboot."""
 
-        state["reboot_step"] = state["step"]
-        state["reboot_needed"] = True
+        self.state["reboot_step"] = self.state["step"]
+        self.state["reboot_needed"] = True
 
         save_setup_wizard_state(
-            step=state["step"],
-            reboot_step=state["step"],
+            step=self.state["step"],
+            reboot_step=self.state["step"],
             reboot_at=time.time(),
             reboot_needed=True,
             done=False,
         )
 
-    async def ensure_start_on_boot():
+    async def ensure_start_on_boot(self):
         """Start the Manager on boot so the wizard can resume."""
 
         if await asyncio.to_thread(autostart.manager_autostart_enabled):
@@ -541,7 +502,7 @@ async def open_setup_wizard(start_step=0):
         )
         return False
 
-    async def reboot_and_resume():
+    async def reboot_and_resume(self):
         if not await cloud.confirm_action(
             "Reboot the Raspberry Pi now? The Control Center starts "
             "again after the reboot and the setup wizard continues "
@@ -550,33 +511,33 @@ async def open_setup_wizard(start_step=0):
         ):
             return
 
-        await ensure_start_on_boot()
+        await self.ensure_start_on_boot()
 
-        save_setup_wizard_state(step=state["step"], done=False)
+        save_setup_wizard_state(step=self.state["step"], done=False)
         log("Setup wizard: rebooting to continue.")
 
         await camera_driver.power_action("reboot")
 
-    async def run_action(action):
+    async def run_action(self, action):
         """Run a step action without letting the operator move on."""
 
-        if state["busy"]:
+        if self.state["busy"]:
             return None
 
-        state["busy"] = True
-        back_button.disable()
-        next_button.disable()
+        self.state["busy"] = True
+        self.back_button.disable()
+        self.next_button.disable()
 
         try:
-            with action_host:
+            with self.action_host:
                 return await action()
         finally:
-            state["busy"] = False
-            back_button.enable()
-            next_button.enable()
-            render()
+            self.state["busy"] = False
+            self.back_button.enable()
+            self.next_button.enable()
+            self.render()
 
-    def status_row(ok, text, detail=""):
+    def status_row(self, ok, text, detail=""):
         icon, color = {
             True: ("check_circle", "text-positive"),
             False: ("error", "text-negative"),
@@ -593,19 +554,19 @@ async def open_setup_wizard(start_step=0):
                     "text-caption opacity-60 flex-grow text-right"
                 )
 
-    def caption(text):
+    def caption(self, text):
         ui.label(text).classes("text-caption opacity-60")
 
-    def result_text(text):
+    def result_text(self, text):
         if text:
             ui.label(text).classes("text-caption of-footer").style(
                 "white-space: pre-wrap; width: 100%;"
             )
 
-    async def recheck():
-        state["checks"] = await asyncio.to_thread(system_checks.system_checks)
+    async def recheck(self):
+        self.state["checks"] = await asyncio.to_thread(system_checks.system_checks)
 
-        failing = system_checks.system_checks_failing(state["checks"])
+        failing = system_checks.system_checks_failing(self.state["checks"])
 
         log(
             "System check: "
@@ -613,8 +574,8 @@ async def open_setup_wizard(start_step=0):
                if failing else "all prerequisites found")
         )
 
-    async def fix_all():
-        checks = state["checks"] or []
+    async def fix_all(self):
+        checks = self.state["checks"] or []
 
         needs_reboot = any(
             check["key"] in system_checks.REBOOT_CHECK_KEYS
@@ -624,22 +585,22 @@ async def open_setup_wizard(start_step=0):
         outcome = await system_checks.fix_system_prerequisites(checks)
 
         if outcome == "done" and needs_reboot:
-            require_reboot()
+            self.require_reboot()
 
-        await recheck()
+        await self.recheck()
 
-    async def enable_vnc():
+    async def enable_vnc(self):
         """Optional: remote desktop for help from someone else."""
 
-        await system_checks.fix_system_prerequisites(state["checks"] or [], keys={"vnc"})
-        await recheck()
+        await system_checks.fix_system_prerequisites(self.state["checks"] or [], keys={"vnc"})
+        await self.recheck()
 
-    async def run_check(action, label):
+    async def run_check(self, action, label):
         """Run one hardware check and keep its report for the step."""
 
         label.set_text("")
         await action()
-        state["results"][state["step"]] = (
+        self.state["results"][self.state["step"]] = (
             label.text or "No report. See the notification or Logs."
         )
 
@@ -647,14 +608,14 @@ async def open_setup_wizard(start_step=0):
     # Steps
     # --------------------------------------------------------
 
-    def step_system():
-        caption(
+    def step_system(self):
+        self.caption(
             "These are what the OpenFlight install needs from the "
             "Raspberry Pi itself. FIX ALL runs the same commands as "
             "the install guide (apt, NodeSource, raspi-config)."
         )
 
-        checks = state["checks"]
+        checks = self.state["checks"]
 
         if checks is None:
             with ui.row().classes("w-full justify-center"):
@@ -667,7 +628,7 @@ async def open_setup_wizard(start_step=0):
             "column-gap: 24px; row-gap: 2px"
         ):
             for check in checks:
-                status_row(
+                self.status_row(
                     "optional"
                     if check.get("optional") and check["ok"] is False
                     else check["ok"],
@@ -676,16 +637,16 @@ async def open_setup_wizard(start_step=0):
 
         failing = system_checks.system_checks_failing(checks)
 
-        with footer_host:
+        with self.footer_host:
             ui.button(
                 "RECHECK", icon="refresh",
-                on_click=lambda: run_action(recheck),
+                on_click=lambda: self.run_action(self.recheck),
             ).props("outline").classes("of-md-btn")
 
             if failing:
                 ui.button(
                     f"FIX ALL ({len(failing)})", icon="build",
-                    on_click=lambda: run_action(fix_all),
+                    on_click=lambda: self.run_action(self.fix_all),
                 ).props("color=warning").classes("of-md-btn")
 
             if any(
@@ -693,23 +654,23 @@ async def open_setup_wizard(start_step=0):
             ):
                 ui.button(
                     "TURN ON VNC", icon="cast",
-                    on_click=lambda: run_action(enable_vnc),
+                    on_click=lambda: self.run_action(self.enable_vnc),
                 ).props("outline").classes("of-md-btn")
 
         if failing:
-            caption(
+            self.caption(
                 "FIX ALL changes to serial or I2C need a reboot "
                 "before the wizard can go on."
             )
         else:
-            status_row(True, "Everything the install needs is here.")
+            self.status_row(True, "Everything the install needs is here.")
 
         ui.button(
             "BYPASS INITIAL INSTALL", icon="fast_forward",
-            on_click=lambda: run_action(bypass),
+            on_click=lambda: self.run_action(self.bypass),
         ).props("flat").classes("of-md-btn")
 
-    async def bypass():
+    async def bypass(self):
         """Skip the wizard for good on a rig someone sets up by hand."""
 
         confirm = ui.dialog().props("persistent")
@@ -746,18 +707,18 @@ async def open_setup_wizard(start_step=0):
 
         log("Setup wizard bypassed by the operator.")
         mark_setup_wizard_done()
-        dialog.close()
+        self.dialog.close()
 
-    def step_install():
+    def step_install(self):
         if openflight.is_installed():
             info = openflight.git_info()
             branch = info.get("branch") if isinstance(info, dict) else None
 
-            status_row(
+            self.status_row(
                 True, "OpenFlight is installed",
                 f"branch {branch}" if branch else str(SOURCE),
             )
-            caption(
+            self.caption(
                 "To switch branches or update, use the Install tab "
                 "after the wizard."
             )
@@ -765,50 +726,50 @@ async def open_setup_wizard(start_step=0):
 
         repo_now = (settings.get("openflight_repo") or "").strip()
 
-        if "repo_choice" not in state:
+        if "repo_choice" not in self.state:
             custom = repo_now and repo_now.rstrip("/") \
                 != _OPENFLIGHT_REPO_DEFAULT.rstrip("/")
-            state["repo_choice"] = "custom" if custom else "main"
-            state["custom_repo"] = repo_now if custom else ""
-            state["branches"] = None
-            state["branch"] = settings.get("branch") or "main"
-            state["branch_error"] = ""
+            self.state["repo_choice"] = "custom" if custom else "main"
+            self.state["custom_repo"] = repo_now if custom else ""
+            self.state["branches"] = None
+            self.state["branch"] = settings.get("branch") or "main"
+            self.state["branch_error"] = ""
 
         def chosen_repo():
-            if state["repo_choice"] == "main":
+            if self.state["repo_choice"] == "main":
                 return _OPENFLIGHT_REPO_DEFAULT
-            return (state["custom_repo"] or "").strip()
+            return (self.state["custom_repo"] or "").strip()
 
         async def load_branches():
             url = chosen_repo()
 
             if not url.startswith(("http://", "https://", "git@")):
-                state["branches"] = None
-                state["branch_error"] = "Enter the repository URL first."
+                self.state["branches"] = None
+                self.state["branch_error"] = "Enter the repository URL first."
                 return
 
-            state["branch_error"] = ""
+            self.state["branch_error"] = ""
             branches = await openflight.list_remote_branches(url)
 
             if branches is None:
-                state["branches"] = None
-                state["branch_error"] = (
+                self.state["branches"] = None
+                self.state["branch_error"] = (
                     "Could not reach that repository. Check the URL "
                     "and the network, then tap FIND BRANCHES."
                 )
                 return
 
-            state["branches"] = branches
-            state["branch_url"] = url
+            self.state["branches"] = branches
+            self.state["branch_url"] = url
 
-            if state["branch"] not in branches:
-                state["branch"] = "main" if "main" in branches \
+            if self.state["branch"] not in branches:
+                self.state["branch"] = "main" if "main" in branches \
                     else branches[0]
 
         def set_choice(value):
-            state["repo_choice"] = value
-            state["branches"] = None
-            render()
+            self.state["repo_choice"] = value
+            self.state["branches"] = None
+            self.render()
 
         ui.label("Use the main OpenFlight repository?").classes(
             "text-body2"
@@ -816,111 +777,111 @@ async def open_setup_wizard(start_step=0):
 
         ui.toggle(
             {"main": "YES, MAIN REPO", "custom": "NO, ANOTHER REPO"},
-            value=state["repo_choice"],
+            value=self.state["repo_choice"],
             on_change=lambda event: set_choice(event.value),
         ).props("spread").classes("w-full")
 
-        if state["repo_choice"] == "main":
-            caption(_OPENFLIGHT_REPO_DEFAULT)
+        if self.state["repo_choice"] == "main":
+            self.caption(_OPENFLIGHT_REPO_DEFAULT)
         else:
             with ui.row().classes("w-full items-end no-wrap gap-2"):
                 repo_field = ui.input(
                     "Repository URL",
-                    value=state["custom_repo"],
+                    value=self.state["custom_repo"],
                     placeholder="https://github.com/you/openflight",
                 ).classes("flex-grow")
 
                 def remember(event):
-                    state["custom_repo"] = event.value or ""
+                    self.state["custom_repo"] = event.value or ""
 
                 repo_field.on_value_change(remember)
 
                 ui.button(
                     "FIND BRANCHES", icon="cloud",
-                    on_click=lambda: run_action(load_branches),
+                    on_click=lambda: self.run_action(load_branches),
                 ).props("outline").classes("of-md-btn")
 
-        if state["branch_error"]:
-            status_row(False, state["branch_error"])
+        if self.state["branch_error"]:
+            self.status_row(False, self.state["branch_error"])
 
-        branches = state["branches"]
+        branches = self.state["branches"]
 
         if branches is None:
-            if state["repo_choice"] == "main" and not state["branch_error"]:
+            if self.state["repo_choice"] == "main" and not self.state["branch_error"]:
                 with ui.row().classes("w-full items-center gap-2"):
                     ui.spinner("dots")
-                    caption("Finding branches...")
+                    self.caption("Finding branches...")
 
-                if not state.get("branch_loading"):
-                    state["branch_loading"] = True
+                if not self.state.get("branch_loading"):
+                    self.state["branch_loading"] = True
 
                     async def first_load():
                         try:
                             await load_branches()
                         finally:
-                            state["branch_loading"] = False
+                            self.state["branch_loading"] = False
 
-                    with action_host:
-                        ui.timer(0.1, lambda: run_action(first_load),
+                    with self.action_host:
+                        ui.timer(0.1, lambda: self.run_action(first_load),
                                  once=True)
             return
 
         ui.select(
             branches,
             label=f"Branch ({len(branches)} found)",
-            value=state["branch"],
-            on_change=lambda event: state.update(branch=event.value),
+            value=self.state["branch"],
+            on_change=lambda event: self.state.update(branch=event.value),
         ).classes("w-full")
 
-        caption(
+        self.caption(
             f"Downloads OpenFlight into {SOURCE}. Use main unless you "
             "were told otherwise."
         )
 
         async def install():
-            url = state.get("branch_url") or chosen_repo()
+            url = self.state.get("branch_url") or chosen_repo()
             stored = "" if url == _OPENFLIGHT_REPO_DEFAULT else url
 
             # Same place as Settings > Developer, so updates and the
             # Install tab follow the repository picked here.
             settings["openflight_repo"] = stored
             shared.openflight_repo_input.set_value(stored)
-            settings["branch"] = state["branch"] or "main"
+            settings["branch"] = self.state["branch"] or "main"
             save_settings()
 
-            shared.branch_input.set_value(state["branch"] or "main")
+            shared.branch_input.set_value(self.state["branch"] or "main")
             await installer.install_openflight()
 
         ui.button(
             "INSTALL", icon="download",
-            on_click=lambda: run_action(install),
+            on_click=lambda: self.run_action(install),
         ).props("color=positive").classes("of-md-btn w-full")
 
-    def step_deps():
+    def step_deps(self):
         if not openflight.is_installed():
-            status_row(False, "Install OpenFlight first (previous step).")
+            self.status_row(False, "Install OpenFlight first (previous step).")
             return
 
         has_venv = ops243.server_python() is not None
 
-        status_row(
+        self.status_row(
             has_venv,
             "Python environment found" if has_venv
             else "Dependencies not installed yet",
         )
 
         node_check = next(
-            (c for c in state["checks"] or [] if c["key"] == "node"),
+            (c for c in self.state["checks"] or [] if c["key"] == "node"),
             None,
         )
 
         if node_check and node_check["ok"] is False:
-            status_row(
+            self.status_row(
                 False, "Node.js is missing or too old",
                 "fix it on the System check step first",
             )
 
-        caption(
+        self.caption(
             "Runs OpenFlight's setup script (dependencies only): "
             "Python packages, the web UI build and a test run. It "
             "takes several minutes."
@@ -929,23 +890,23 @@ async def open_setup_wizard(start_step=0):
         ui.button(
             "RUN SETUP (DEPS)" if not has_venv else "RUN SETUP AGAIN",
             icon="inventory",
-            on_click=lambda: run_action(dependencies.install_dependencies),
+            on_click=lambda: self.run_action(dependencies.install_dependencies),
         ).props(
             "color=positive" if not has_venv else "outline"
         ).classes("of-md-btn w-full")
 
-    def step_hardware():
-        caption(
+    def step_hardware(self):
+        self.caption(
             "Which hardware does this rig have? The wizard skips the "
             "steps for anything you don't have, and OpenFlight's "
             "launch settings follow your answers (you can change them "
             "later in Settings)."
         )
 
-        status_row(True, "OPS243 radar", "required")
+        self.status_row(True, "OPS243 radar", "required")
 
         def toggle(key, value):
-            hardware = state["hardware"]
+            hardware = self.state["hardware"]
             hardware[key] = bool(value)
 
             # The inclinometer corrects the IWR6843's tilt, so one
@@ -963,7 +924,7 @@ async def open_setup_wizard(start_step=0):
             apply_rig_hardware(hardware)
 
             if relinked:
-                render()
+                self.render()
 
         for key, label, hint in (
             ("camera", "High-speed camera",
@@ -978,7 +939,7 @@ async def open_setup_wizard(start_step=0):
             with ui.row().classes("w-full items-center no-wrap gap-2"):
                 ui.switch(
                     label,
-                    value=bool(state["hardware"].get(key)),
+                    value=bool(self.state["hardware"].get(key)),
                     on_change=lambda event, key=key: toggle(key, event.value),
                 ).classes("text-body2")
 
@@ -986,8 +947,8 @@ async def open_setup_wizard(start_step=0):
                     "text-caption opacity-60 flex-grow text-right"
                 )
 
-    def step_iwr():
-        caption(
+    def step_iwr(self):
+        self.caption(
             "Checks that the IWR6843 answers on its USB serial port "
             "(ttyUSB*). Stop OpenFlight first, it owns the radar "
             "while it runs."
@@ -995,15 +956,15 @@ async def open_setup_wizard(start_step=0):
 
         ui.button(
             "CHECK IWR6843", icon="radar",
-            on_click=lambda: run_action(
-                lambda: run_check(iwr6843.run_iwr_check, shared.iwr_result_label)
+            on_click=lambda: self.run_action(
+                lambda: self.run_check(iwr6843.run_iwr_check, shared.iwr_result_label)
             ),
         ).props("color=primary").classes("of-md-btn w-full")
 
-        result_text(state["results"].get(state["step"]))
+        self.result_text(self.state["results"].get(self.state["step"]))
 
-    def step_inclinometer():
-        caption(
+    def step_inclinometer(self):
+        self.caption(
             "Adafruit LIS3DH on the Pi header: red 3.3V pin 17, black "
             "GND pin 20, blue SDA pin 3, yellow SCL pin 5 (never 5 V). "
             "Mount it flat with the Y arrow pointing at the ball. It "
@@ -1012,16 +973,16 @@ async def open_setup_wizard(start_step=0):
 
         async def read_sensor():
             ok, report, permission = await inclinometer_read()
-            state["results"][state["step"]] = report
-            state["i2c_permission"] = permission
+            self.state["results"][self.state["step"]] = report
+            self.state["i2c_permission"] = permission
 
         async def fix_i2c_permission():
             if await inclinometer_allow_i2c():
-                state["i2c_permission"] = False
-                state["results"][state["step"]] = (
+                self.state["i2c_permission"] = False
+                self.state["results"][self.state["step"]] = (
                     "Added to the i2c group. It applies after a reboot."
                 )
-                require_reboot()
+                self.require_reboot()
 
         async def calibrate():
             try:
@@ -1032,17 +993,17 @@ async def open_setup_wizard(start_step=0):
                 return
 
             _offset, report = await inclinometer_calibrate(reference)
-            state["results"][state["step"]] = report
+            self.state["results"][self.state["step"]] = report
 
         ui.button(
             "READ SENSOR", icon="screen_rotation",
-            on_click=lambda: run_action(read_sensor),
+            on_click=lambda: self.run_action(read_sensor),
         ).props("color=primary").classes("of-md-btn w-full")
 
-        if state.get("i2c_permission"):
+        if self.state.get("i2c_permission"):
             ui.button(
                 "ALLOW I2C ACCESS", icon="lock_open",
-                on_click=lambda: run_action(fix_i2c_permission),
+                on_click=lambda: self.run_action(fix_i2c_permission),
             ).props("color=warning").classes("of-md-btn w-full")
 
         flags = settings.get("flags") or {}
@@ -1055,7 +1016,7 @@ async def open_setup_wizard(start_step=0):
 
             ui.button(
                 "CALIBRATE", icon="straighten",
-                on_click=lambda: run_action(calibrate),
+                on_click=lambda: self.run_action(calibrate),
             ).props("outline").classes("of-md-btn")
 
         with ui.row().classes("w-full items-end no-wrap gap-2"):
@@ -1077,15 +1038,15 @@ async def open_setup_wizard(start_step=0):
                 "SAVE", icon="save", on_click=save_tilt,
             ).props("outline").classes("of-md-btn")
 
-        caption(
+        self.caption(
             CALIBRATE_HELP + " Antenna tilt: the angle of the TI "
             "antenna face against the enclosure base, not the floor."
         )
 
-        result_text(state["results"].get(state["step"]))
+        self.result_text(self.state["results"].get(self.state["step"]))
 
-    def step_rolling_buffer():
-        caption(
+    def step_rolling_buffer(self):
+        self.caption(
             "Saves rolling buffer mode to the OPS243 radar's memory "
             "and verifies hardware triggers. Power cycle the radar "
             "board when the wizard asks."
@@ -1093,26 +1054,26 @@ async def open_setup_wizard(start_step=0):
 
         ui.button(
             "OPEN ROLLING BUFFER WIZARD", icon="auto_fix_high",
-            on_click=lambda: run_action(ops243_wizard.start_ops_wizard),
+            on_click=lambda: self.run_action(ops243_wizard.start_ops_wizard),
         ).props("color=primary").classes("of-md-btn w-full")
 
         ui.button(
             "CHECK RADAR", icon="sensors",
-            on_click=lambda: run_action(
-                lambda: run_verify("ops", verify_rolling_buffer)
+            on_click=lambda: self.run_action(
+                lambda: self.run_verify("ops", verify_rolling_buffer)
             ),
         ).props("outline").classes("of-md-btn w-full")
 
-        status_row(
-            bool(state["verified"].get("ops")),
-            "Rolling buffer confirmed" if state["verified"].get("ops")
+        self.status_row(
+            bool(self.state["verified"].get("ops")),
+            "Rolling buffer confirmed" if self.state["verified"].get("ops")
             else "Rolling buffer not confirmed yet",
         )
 
-        result_text(state["results"].get(state["step"]))
+        self.result_text(self.state["results"].get(self.state["step"]))
 
-    def step_camera():
-        caption(
+    def step_camera(self):
+        self.caption(
             "Installs OpenFlight's high-speed OV9281 driver for the "
             "running kernel (asks for your password if sudo needs "
             "one), then checks the driver and sensor. A new driver "
@@ -1121,36 +1082,36 @@ async def open_setup_wizard(start_step=0):
 
         async def install_driver():
             if await system_settings.install_camera_driver(offer=False):
-                state["verified"]["camera"] = False
-                save_setup_wizard_state(verified=state["verified"])
-                state["results"][state["step"]] = (
+                self.state["verified"]["camera"] = False
+                save_setup_wizard_state(verified=self.state["verified"])
+                self.state["results"][self.state["step"]] = (
                     "Driver installed. Reboot to load it; the wizard "
                     "checks it again right after."
                 )
-                require_reboot()
+                self.require_reboot()
 
         ui.button(
             "INSTALL CAMERA DRIVER", icon="memory",
-            on_click=lambda: run_action(install_driver),
+            on_click=lambda: self.run_action(install_driver),
         ).props("color=primary").classes("of-md-btn w-full")
 
         ui.button(
             "CHECK CAMERA DRIVER", icon="camera",
-            on_click=lambda: run_action(
-                lambda: run_verify("camera", verify_camera_driver)
+            on_click=lambda: self.run_action(
+                lambda: self.run_verify("camera", verify_camera_driver)
             ),
         ).props("outline").classes("of-md-btn w-full")
 
-        status_row(
-            bool(state["verified"].get("camera")),
-            "Camera driver confirmed" if state["verified"].get("camera")
+        self.status_row(
+            bool(self.state["verified"].get("camera")),
+            "Camera driver confirmed" if self.state["verified"].get("camera")
             else "Camera driver not confirmed yet",
         )
 
-        result_text(state["results"].get(state["step"]))
+        self.result_text(self.state["results"].get(self.state["step"]))
 
-    def step_battery():
-        caption(
+    def step_battery(self):
+        self.caption(
             "Only for a Geekworm X1202/X1206 UPS: configures I2C, the "
             "battery overlay and the Pi 5 power settings. Skip this "
             "step if your rig has no UPS. If the setup needs a reboot "
@@ -1161,72 +1122,72 @@ async def open_setup_wizard(start_step=0):
             outcome = await geekworm.setup_geekworm_battery(offer=False)
 
             if outcome == "reboot":
-                state["results"][state["step"]] = (
+                self.state["results"][self.state["step"]] = (
                     "Battery set up. Reboot to apply it; the setup is "
                     "verified automatically after the reboot."
                 )
-                require_reboot()
+                self.require_reboot()
             elif outcome:
-                state["results"][state["step"]] = "Battery set up and verified."
+                self.state["results"][self.state["step"]] = "Battery set up and verified."
 
         ui.button(
             "SET UP GEEKWORM BATTERY", icon="battery_charging_full",
-            on_click=lambda: run_action(setup_battery),
+            on_click=lambda: self.run_action(setup_battery),
         ).props("color=primary").classes("of-md-btn w-full")
 
         ui.button(
             "CHECK BATTERY", icon="fact_check",
-            on_click=lambda: run_action(
-                lambda: run_check(power.run_battery_check, shared.battery_result_label)
+            on_click=lambda: self.run_action(
+                lambda: self.run_check(power.run_battery_check, shared.battery_result_label)
             ),
         ).props("outline").classes("of-md-btn w-full")
 
-        result_text(state["results"].get(state["step"]))
+        self.result_text(self.state["results"].get(self.state["step"]))
 
-    def step_finish():
-        checks = state["checks"] or []
+    def step_finish(self):
+        checks = self.state["checks"] or []
         failing = system_checks.system_checks_failing(checks)
 
-        status_row(
+        self.status_row(
             not failing if checks else None,
             "System prerequisites",
             f"{len(failing)} need attention" if failing
             else ("ready" if checks else "not checked"),
         )
-        status_row(openflight.is_installed(), "OpenFlight installed")
-        status_row(
+        self.status_row(openflight.is_installed(), "OpenFlight installed")
+        self.status_row(
             ops243.server_python() is not None if openflight.is_installed() else False,
             "Dependencies installed",
         )
 
-        status_row(
-            bool(state["verified"].get("ops")),
+        self.status_row(
+            bool(self.state["verified"].get("ops")),
             "OPS243 in rolling buffer mode",
         )
 
-        if state["hardware"].get("camera"):
-            status_row(
-                bool(state["verified"].get("camera")),
+        if self.state["hardware"].get("camera"):
+            self.status_row(
+                bool(self.state["verified"].get("camera")),
                 "Camera driver loaded",
             )
 
         missing = [
             name for name, ok in (
-                ("Rolling buffer", state["verified"].get("ops")),
-                ("Camera", not state["hardware"].get("camera")
-                 or state["verified"].get("camera")),
+                ("Rolling buffer", self.state["verified"].get("ops")),
+                ("Camera", not self.state["hardware"].get("camera")
+                 or self.state["verified"].get("camera")),
             ) if not ok
         ]
 
         if missing:
-            caption(
+            self.caption(
                 "Finish unlocks once these are confirmed: "
                 + ", ".join(missing)
                 + ". Go back to those steps and run their checks."
             )
 
-        hardware = state["hardware"]
-        status_row(
+        hardware = self.state["hardware"]
+        self.status_row(
             True, "Hardware",
             ", ".join(["OPS243"] + [
                 name for name, key in (
@@ -1236,11 +1197,11 @@ async def open_setup_wizard(start_step=0):
             ]),
         )
 
-        caption(
+        self.caption(
             "Reboot so the serial, I2C and driver changes "
             "take effect. After the reboot, start OpenFlight from the "
             "Dashboard."
-            if state["reboot_needed"] else
+            if self.state["reboot_needed"] else
             "A reboot is recommended after a first install so every "
             "driver and interface change takes effect."
         )
@@ -1251,16 +1212,16 @@ async def open_setup_wizard(start_step=0):
             ):
                 return
 
-            await ensure_start_on_boot()
+            await self.ensure_start_on_boot()
             mark_setup_wizard_done()
             log("Rebooting after the setup wizard.")
 
             await camera_driver.power_action("reboot")
 
-        with footer_host:
+        with self.footer_host:
             def done():
                 mark_setup_wizard_done()
-                dialog.close()
+                self.dialog.close()
 
             done_button = ui.button(
                 "DONE", icon="check",
@@ -1269,60 +1230,54 @@ async def open_setup_wizard(start_step=0):
 
             reboot_button = ui.button(
                 "REBOOT NOW", icon="restart_alt",
-                on_click=lambda: run_action(reboot),
+                on_click=lambda: self.run_action(reboot),
             ).props("color=warning").classes("of-md-btn")
 
             if missing:
                 done_button.disable()
                 reboot_button.disable()
 
-    STEP_BUILDERS = (
-        step_system, step_install, step_deps, step_hardware,
-        step_rolling_buffer, step_camera, step_battery, step_iwr,
-        step_inclinometer, step_finish,
-    )
-
-    def render():
-        step = state["step"]
+    def render(self):
+        step = self.state["step"]
         total = len(SETUP_WIZARD_STEPS)
 
         _safe_set(
-            title,
+            self.title,
             f"Setup wizard · {step + 1} of {total}: "
             f"{SETUP_WIZARD_STEPS[step]}",
         )
-        progress.set_value((step + 1) / total)
+        self.progress.set_value((step + 1) / total)
 
-        back_button.set_visibility(step > 0)
-        next_button.set_visibility(step < total - 1)
+        self.back_button.set_visibility(step > 0)
+        self.next_button.set_visibility(step < total - 1)
 
-        pending_check = None if reboot_gated() else verify_needed(step)
+        pending_check = None if self.reboot_gated() else self.verify_needed(step)
 
         if pending_check:
-            next_button.disable()
-        elif not state["busy"]:
-            next_button.enable()
+            self.next_button.disable()
+        elif not self.state["busy"]:
+            self.next_button.enable()
 
-        if reboot_gated():
-            next_button.set_text("REBOOT TO CONTINUE")
-            next_button.props("color=warning icon-right=restart_alt")
+        if self.reboot_gated():
+            self.next_button.set_text("REBOOT TO CONTINUE")
+            self.next_button.props("color=warning icon-right=restart_alt")
         else:
-            next_button.props("color=primary icon-right=chevron_right")
+            self.next_button.props("color=primary icon-right=chevron_right")
 
             if SETUP_WIZARD_STEPS[step] in (
                 "Battery", "IWR6843", "Inclinometer",
             ):
-                next_button.set_text(
-                    "NEXT" if state["results"].get(step) else "SKIP"
+                self.next_button.set_text(
+                    "NEXT" if self.state["results"].get(step) else "SKIP"
                 )
             else:
-                next_button.set_text("NEXT")
+                self.next_button.set_text("NEXT")
 
-        body_host.clear()
-        footer_host.clear()
+        self.body_host.clear()
+        self.footer_host.clear()
 
-        with body_host:
-            if reboot_gated():
+        with self.body_host:
+            if self.reboot_gated():
                 with ui.row().classes("w-full items-center no-wrap gap-2"):
                     ui.icon("restart_alt", size="sm").classes("text-warning")
                     ui.label(
@@ -1331,27 +1286,90 @@ async def open_setup_wizard(start_step=0):
                         "starts again on boot and the wizard picks up here."
                     ).classes("text-body2")
 
-            STEP_BUILDERS[step]()
+            self.STEP_BUILDERS[step]()
 
             if pending_check:
-                caption(pending_check + " NEXT unlocks once it passes.")
+                self.caption(pending_check + " NEXT unlocks once it passes.")
 
-    render()
-    dialog.open()
+    async def open(self):
+        """Build the dialog, show the current step and start checks."""
 
-    # First check runs once the dialog is up; the timer lives in
-    # action_host so a body rebuild cannot delete it mid-check.
-    if state["checks"] is None:
-        with action_host:
-            ui.timer(0.1, lambda: run_action(recheck), once=True)
+        self.dialog = ui.dialog().props("persistent maximized")
 
-    # Back from the camera driver's reboot: check it straight away.
-    if resumed and SETUP_WIZARD_STEPS[state["step"]] == "Camera":
-        with action_host:
-            ui.timer(
-                1.0,
-                lambda: run_action(
-                    lambda: run_verify("camera", verify_camera_driver)
-                ),
-                once=True,
+        with self.dialog, ui.card().classes("of-wizard w-full h-full column no-wrap"):
+            with ui.row().classes("w-full items-center no-wrap"):
+                ui.icon("rocket_launch").classes("text-primary text-h5")
+
+                self.title = ui.label("").classes(
+                    "of-section text-subtitle1 font-bold flex-grow"
+                )
+
+                ui.button(
+                    icon="close",
+                    on_click=lambda: self.close(),
+                ).props("flat round").tooltip(
+                    "Close for now. On a new install it opens again at the "
+                    "next start; reopen it any time from the Install tab."
+                )
+
+            self.progress = ui.linear_progress(
+                value=0, show_value=False,
+            ).props("rounded color=primary")
+
+            self.body_host = ui.column().classes("w-full gap-2 no-wrap").style(
+                "overflow-y: auto; flex: 1 1 0; min-height: 0"
             )
+
+            # Nested dialogs (install progress, rolling buffer wizard)
+            # are created here, outside the body that is rebuilt on
+            # every step, so a rebuild never deletes an open one.
+            self.action_host = ui.element("div").classes("hidden")
+
+            with ui.row().classes("w-full no-wrap"):
+                self.back_button = ui.button(
+                    "BACK", icon="chevron_left",
+                    on_click=lambda: self.go(self.state["step"] - 1, -1),
+                ).props("outline").classes("of-md-btn")
+
+                # Step-specific actions sit in the footer so they never
+                # scroll out of reach on the 7-inch screen.
+                self.footer_host = ui.row().classes(
+                    "flex-grow justify-center no-wrap gap-2"
+                )
+
+                self.next_button = ui.button(
+                    "NEXT",
+                    on_click=lambda: self.on_next(),
+                ).props("color=primary icon-right=chevron_right").classes(
+                    "of-md-btn"
+                )
+
+        self.render()
+
+        self.dialog.open()
+
+        # First check runs once the dialog is up; the timer lives in
+        # action_host so a body rebuild cannot delete it mid-check.
+        if self.state["checks"] is None:
+            with self.action_host:
+                ui.timer(0.1, lambda: self.run_action(self.recheck), once=True)
+
+        # Back from the camera driver's reboot: check it straight away.
+        if self.resumed and SETUP_WIZARD_STEPS[self.state["step"]] == "Camera":
+            with self.action_host:
+                ui.timer(
+                    1.0,
+                    lambda: self.run_action(
+                        lambda: self.run_verify("camera", verify_camera_driver)
+                    ),
+                    once=True,
+                )
+
+
+async def open_setup_wizard(start_step=0):
+    """The first-run setup wizard dialog.
+
+    start_step=None resumes where the saved progress left off.
+    """
+
+    await SetupWizard(start_step).open()
