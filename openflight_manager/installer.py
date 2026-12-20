@@ -110,7 +110,6 @@ async def check_openflight_update():
 async def install_openflight():
     """Clone OpenFlight from GitHub, with a download progress screen."""
 
-
     if shared.cloning:
         return
 

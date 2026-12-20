@@ -169,7 +169,6 @@ def ofh_scroll_diagnostics(coarse: str = "", type: str = "",
                            native: str = "", ua: str = ""):
     """Receive the kiosk browser's pointer/touch probe via JS."""
 
-
     if not shared.native_window_seen:
         # First UI connection of any kind — GTK's native window,
         # QtWebEngine, or a browser tab — means the app rendered.

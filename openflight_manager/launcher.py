@@ -131,7 +131,6 @@ def restore_manager():
 async def read_process_output(proc):
     """Read OpenFlight output in the background."""
 
-
     try:
         while True:
             line = await asyncio.to_thread(
@@ -188,7 +187,6 @@ async def read_process_output(proc):
 
 async def start_openflight():
     """Launch start-kiosk.sh; OpenFlight stops itself."""
-
 
     # Guard against touch double-taps: the script's instance
     # lock rejects a second server, but without this guard the

@@ -423,7 +423,6 @@ def system_checks():
              None: "not checked (no dpkg)"}[state],
         )
 
-
     # Raspberry Pi interfaces (read straight from the boot files)
     cmdline = _boot_file("cmdline.txt")
 
