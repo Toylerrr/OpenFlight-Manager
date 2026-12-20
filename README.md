@@ -151,7 +151,7 @@ Run the unit tests before pushing; CI runs the same suite, plus pyflakes, before
 ```bash
 pip install -r requirements.txt pytest pyflakes
 python -m pytest -q
-python -m pyflakes app.py sessions_viewer.py
+python -m pyflakes app.py openflight_manager tests
 ```
 
 The tests run against a throwaway home folder, so they never touch a rig's real settings.

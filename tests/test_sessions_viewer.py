@@ -2,7 +2,7 @@
 
 import json
 
-import sessions_viewer as viewer
+from openflight_manager import sessions_viewer as viewer
 
 
 def _make_session(root, name="session_20261201_120000_home.jsonl"):

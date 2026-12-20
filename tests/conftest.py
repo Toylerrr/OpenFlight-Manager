@@ -1,6 +1,6 @@
 """Shared test setup.
 
-app.py creates ~/.openflight and reads settings at import time, so
+openflight_manager creates ~/.openflight and reads settings at import time, so
 HOME points at a throwaway folder before anything imports it. Tests
 never touch the real rig's settings, logs or profiles.
 """
@@ -20,17 +20,23 @@ os.environ.pop("DISPLAY", None)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import app as manager  # noqa: E402
+from openflight_manager import config  # noqa: E402
 
 
 @pytest.fixture
-def app_module():
-    """The app module with fresh default settings for each test."""
+def fresh_settings():
+    """Default settings for one test, restored afterwards.
 
-    saved = manager.settings
-    manager.settings = copy.deepcopy(manager.DEFAULT_SETTINGS)
+    Modules share the one settings dict (from .config import
+    settings), so it is reset in place rather than replaced.
+    """
+
+    saved = copy.deepcopy(config.settings)
+    config.settings.clear()
+    config.settings.update(copy.deepcopy(config.DEFAULT_SETTINGS))
 
     try:
-        yield manager
+        yield config.settings
     finally:
-        manager.settings = saved
+        config.settings.clear()
+        config.settings.update(saved)
