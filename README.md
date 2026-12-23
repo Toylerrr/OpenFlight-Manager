@@ -6,7 +6,7 @@ A touch-friendly management interface for the [OpenFlight](https://github.com/op
 
 ![OpenFlight Control Center dashboard](docs/screenshots/dashboard.png)
 
-*All screenshots are from the 7-inch 800×480 rig display.*
+*Screenshots show v0.7.0 at the 7-inch rig display's 800×480 size, with sample data.*
 
 ## Getting Started
 
@@ -42,7 +42,9 @@ When a step changes something that only applies after a reboot (serial or I2C fi
 9. **Inclinometer:** wiring reminder, read the LIS3DH, calibrate its zero offset against a level reading of the floor and save the IWR6843 antenna tilt.
 10. **Finish** and reboot so serial, I2C and driver changes take effect.
 
-![Setup wizard system check](docs/screenshots/setup-wizard.png)
+| System check | Your hardware |
+|---|---|
+| ![Setup wizard system check](docs/screenshots/setup-wizard.png) | ![Setup wizard hardware step](docs/screenshots/setup-wizard-hardware.png) |
 
 ## Features
 
@@ -65,13 +67,15 @@ The profile card shows the active profile and a badge:
 
 **Swap** switches to another profile after a confirm step that lists every change.
 
+On rigs with a Geekworm UPS, the header shows the battery level on every tab.
+
 The tiles summarise the trigger, radars, camera, ballistics, Bluetooth, session location and launch flags. Tap a tile to open its Settings section. The **Session** tile opens a quick picker for the session location instead, so you can switch between range, course and home without leaving the Dashboard.
 
 **Enabled launch flags** at the bottom lists every flag passed to `start-kiosk.sh`, one per line.
 
-| Dashboard | Session location | Launch flags |
+| Swap profile | Session location | Launch flags |
 |---|---|---|
-| ![Dashboard](docs/screenshots/dashboard.png) | ![Session location picker](docs/screenshots/session-location.png) | ![Enabled launch flags](docs/screenshots/dashboard-flags.png) |
+| ![Swap profile](docs/screenshots/profile-swap.png) | ![Session location picker](docs/screenshots/session-location.png) | ![Enabled launch flags](docs/screenshots/dashboard-flags.png) |
 
 ### Sessions
 
@@ -82,9 +86,9 @@ The Sessions tab reads OpenFlight's session logs (`~/openflight_sessions`, or th
 - Shots with a capture can be replayed frame by frame. Controls cover play/pause, ±1 frame, jump to impact, speed (1× to 0.1×), loop, mirror and raw frames.
 - On the 7-inch screen the video sits on the left and every control on the right, so nothing needs scrolling.
 
-| Session list | Shot replay |
-|---|---|
-| ![Session list](docs/screenshots/sessions-list.png) | ![Shot replay](docs/screenshots/sessions-replay.png) |
+| Session list | Shot table | Shot replay |
+|---|---|---|
+| ![Session list](docs/screenshots/sessions-list.png) | ![Shot table](docs/screenshots/sessions-shots.png) | ![Shot replay](docs/screenshots/sessions-replay.png) |
 
 ### Install
 
@@ -104,15 +108,19 @@ Settings uses a section rail on the left. Each section opens on its own page, an
 | **IWR6843** | Angle radar and self-trigger flags |
 | **Camera** | High-speed camera capture flags |
 | **Inclinometer** | LIS3DH on/off and zero offset, read the sensor and calibrate |
-| **Hardware** | Read-only checks for the OPS243, battery (UPS), camera driver and IWR6843 |
+| **Hardware** | Checks for the OPS243, battery (UPS), camera driver and IWR6843, plus a camera exposure reset |
 | **Advanced** | Every other OpenFlight flag, grouped, plus additional CLI arguments |
 | **Backup & share** | Transfer settings by QR code, or export and import a JSON file |
 | **Startup** | Start the Control Center on boot |
 | **Developer** | Beta updates, Logs tab, repository URLs and cloud uploads |
 
-| Profiles | OPS243 | Hardware checks | Developer |
-|---|---|---|---|
-| ![Profiles](docs/screenshots/settings-profiles.png) | ![OPS243](docs/screenshots/settings-ops243.png) | ![Hardware checks](docs/screenshots/settings-hardware.png) | ![Developer](docs/screenshots/settings-developer.png) |
+| System | Profiles | OPS243 |
+|---|---|---|
+| ![System](docs/screenshots/settings-system.png) | ![Profiles](docs/screenshots/settings-profiles.png) | ![OPS243](docs/screenshots/settings-ops243.png) |
+
+| Inclinometer | Hardware checks | Developer |
+|---|---|---|
+| ![Inclinometer](docs/screenshots/settings-inclinometer.png) | ![Hardware checks](docs/screenshots/settings-hardware.png) | ![Developer](docs/screenshots/settings-developer.png) |
 
 ### Profiles
 
@@ -140,7 +148,7 @@ Turn on **Get beta updates** under Settings → Developer to be offered beta bui
 
 The Control Center manages OpenFlight through its official `start-kiosk.sh` launcher.
 
-When OpenFlight starts, the manager minimizes itself and returns when OpenFlight closes. OpenFlight remains responsible for its own processes.
+When OpenFlight starts, the manager gets out of the way and comes back when OpenFlight closes. Release builds close their browser window a few seconds after the start, which frees memory for OpenFlight; running from source minimizes the window instead. OpenFlight remains responsible for its own processes.
 
 Everything runs locally on the Raspberry Pi. An internet connection is only needed for downloads and updates.
 
@@ -158,6 +166,7 @@ Everything runs locally on the Raspberry Pi. An internet connection is only need
 | `launcher`, `profiles`, `transfer`, `cloud`, `routes`, `main` | Running OpenFlight, profiles, import/export, cloud, HTTP routes, startup |
 | `assets/` | CSS, JavaScript and the probe scripts run inside OpenFlight's venv |
 
+`photos/manager-logo.png` is the app icon. The release build bundles it and the desktop launcher downloads it from that exact path, so don't move or rename it.
 
 Run the unit tests before pushing; CI runs the same suite, plus pyflakes, before it builds a release:
 
