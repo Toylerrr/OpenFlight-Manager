@@ -77,8 +77,8 @@ ADVANCED_FLAG_GROUPS = [
          "distance, not from the ball (default: 4.6)", None),
         ("iwr6843_tilt_deg", "float", "Override mount tilt from the TI calibration JSON", None),
         ("iwr6843_radar_height_m", "float",
-         "Floor to antenna center in metres, case on its feet: 0.056 on the "
-         "v1 radar front, 0.050 on the experimental one. Measure yours "
+         "Floor to antenna center in metres, case on its feet: 0.050 on the "
+         "experimental radar front, 0.056 on the v1 one. Measure yours "
          "if it sits on a stand. Blank uses the old enclosure's 0.1524", None),
         ("iwr6843_ball_height_m", "float",
          "Floor to ball center in metres: mat height + 0.021, from the same "

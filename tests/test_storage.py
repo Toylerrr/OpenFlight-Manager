@@ -81,7 +81,7 @@ def test_load_settings_merges_new_flag_defaults(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("flags, expected", [
-    ({}, 0.056),
+    ({}, 0.05),
     ({"iwr6843_radar_height_m": 0.229}, 0.229),
     # Saved blank is a choice, not a gap for the default to fill.
     ({"iwr6843_radar_height_m": None}, None),
