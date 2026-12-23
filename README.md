@@ -144,6 +144,31 @@ When OpenFlight starts, the manager minimizes itself and returns when OpenFlight
 
 Everything runs locally on the Raspberry Pi. An internet connection is only needed for downloads and updates.
 
+## Development
+
+`app.py` is only the entry point. The code lives in the `openflight_manager` package:
+
+| Module | What it holds |
+| --- | --- |
+| `paths`, `storage`, `config`, `flag_registry`, `shared`, `logs` | Base layer: locations, crash-safe writes, settings, the flag registry, shared state, logging |
+| `page`, `tab_*` | The UI: `page.build_ui` builds the header and calls one builder per tab and settings section |
+| `wizard` | The first-run `SetupWizard` |
+| `installer`, `dependencies`, `self_update`, `autostart` | Installing and updating OpenFlight and the manager |
+| `ops243`, `ops243_wizard`, `iwr6843`, `camera_driver`, `power`, `geekworm`, `system_checks`, `system_settings` | Hardware checks and Pi system settings |
+| `launcher`, `profiles`, `transfer`, `cloud`, `routes`, `main` | Running OpenFlight, profiles, import/export, cloud, HTTP routes, startup |
+| `assets/` | CSS, JavaScript and the probe scripts run inside OpenFlight's venv |
+
+
+Run the unit tests before pushing; CI runs the same suite, plus pyflakes, before it builds a release:
+
+```bash
+pip install -r requirements.txt pytest pyflakes
+python -m pytest -q
+python -m pyflakes app.py openflight_manager tests
+```
+
+The tests run against a throwaway home folder, so they never touch a rig's real settings.
+
 ## Releasing
 
 Push a `vX.Y.Z` tag to build and publish a stable release that every manager is offered.

@@ -1,0 +1,857 @@
+:root {
+    --of-bg: #0e0f10;
+    --of-surface: #16181a;
+    --of-accent: #d4af37;
+    --of-accent-fg: #0b0b0c;
+    --of-text: #ffffff;
+    --of-text-muted: rgba(242, 241, 236, 0.78);
+    --of-text-faint: rgba(242, 241, 236, 0.45);
+    --of-border: rgba(242, 241, 236, 0.32);
+    --of-border-soft: rgba(242, 241, 236, 0.2);
+    --of-radius: 4px;
+}
+
+/* Light theme values from OpenFlight's index.css
+ * [data-theme='light'] block. dark values above are the default.
+ * NiceGUI toggles Quasar's body--dark / body--light classes. */
+body.body--light {
+    --of-bg: #f4f2ec;
+    --of-surface: #f4f2ec;
+    --of-accent: #d4af37;
+    --of-accent-fg: #14140f;
+    --of-text: #14140f;
+    --of-text-muted: rgba(20, 20, 15, 0.72);
+    --of-text-faint: rgba(20, 20, 15, 0.45);
+    --of-border: rgba(20, 20, 15, 0.28);
+    --of-border-soft: rgba(20, 20, 15, 0.16);
+}
+
+.of-footer {
+    color: var(--of-text-faint);
+}
+
+body {
+    background: var(--of-bg) !important;
+    color: var(--of-text);
+    font-family: 'Outfit', system-ui, -apple-system, sans-serif;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    /* A control panel: scroll drags must not sweep text into
+     * selection; editable fields keep their own selection. */
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+}
+
+input, textarea {
+    -webkit-user-select: text;
+    user-select: text;
+}
+
+.q-header {
+    background: var(--of-surface) !important;
+    border-bottom: 1px solid var(--of-border-soft);
+    padding-left: 10px;
+    padding-right: 6px;
+    flex-wrap: nowrap;
+}
+
+/* Compact header for the 7-inch kiosk: single row, logo instead
+ * of icon+text, inline tabs without a second bar look. */
+.of-logo {
+    flex-shrink: 0;
+    padding: 0 10px 0 4px;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    line-height: 1;
+    white-space: nowrap;
+    user-select: none;
+}
+
+.of-logo .of-wm-a {
+    color: var(--of-text);
+}
+
+.of-logo .of-wm-b {
+    color: var(--of-accent);
+}
+
+.q-header .q-icon {
+    font-size: 22px;
+}
+
+.q-header .q-btn .q-icon {
+    font-size: 22px;
+}
+
+.q-header .q-tabs {
+    flex-grow: 1;
+    background: transparent;
+    border-bottom: none;
+    min-height: 44px;
+    max-width: none;
+    margin-left: 2px;
+    margin-right: 2px;
+}
+
+/* Slim header: icon beside its label (inline-label), so the
+ * bar is one 44px row and the 7-inch screen keeps its height
+ * for content. Narrow screens drop the tab icons to fit. */
+.q-header {
+    min-height: 48px;
+    padding-top: 2px !important;
+    padding-bottom: 2px !important;
+}
+
+.q-header .q-tab {
+    min-height: 44px;
+    font-size: 0.78rem;
+    padding: 0 8px;
+}
+
+.q-header .q-tab__icon {
+    font-size: 18px;
+    margin-bottom: 0;
+}
+
+.q-header .q-tab__label {
+    line-height: 1.2;
+}
+
+@media (max-width: 1000px) {
+    .q-header .q-tab__icon {
+        display: none;
+    }
+
+    .q-header .q-tab__label {
+        padding-left: 0 !important;
+    }
+}
+
+.q-header .q-btn--round {
+    width: 44px;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0;
+}
+
+/* Day mode: the page boots dark and theme switching happens
+ * client-side, so the header keeps boot-time white text unless
+ * pinned here — white on the cream surface is unreadable. */
+body.body--light .q-header .q-tab,
+body.body--light .q-header .q-btn,
+body.body--light .q-header .q-icon,
+body.body--light .q-header .q-tabs {
+    color: var(--of-text) !important;
+}
+
+body.body--light .q-header .q-tab.q-tab--active {
+    color: var(--of-accent) !important;
+}
+
+/* Touch targets: kiosk-scaled, finger-sized like the OpenFlight
+ * kiosk (44px+ minimums, 56px tabs). */
+.q-tab {
+    min-height: 60px;
+    font-size: 16px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    font-weight: 600;
+}
+
+.q-tab__indicator {
+    background: var(--of-accent) !important;
+}
+
+.q-btn {
+    border-radius: var(--of-radius);
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    font-weight: 600;
+    min-height: 44px;
+    font-size: 14px;
+    user-select: none;
+}
+
+.of-big-btn {
+    min-height: 56px !important;
+    font-size: 15px !important;
+    letter-spacing: 0.1em !important;
+}
+
+.of-md-btn {
+    min-height: 48px !important;
+    font-size: 13px !important;
+}
+
+.of-qr-card {
+    background: #f4f2ec !important;
+    color: #14140f;
+    max-width: min(94vw, 720px);
+    width: max-content;
+}
+
+.of-qr-image {
+    /* Small kiosk: the QR must fit inside the viewport
+     * height, not just the width, or the dialog clips it. */
+    width: min(78vw, 64vh, 520px) !important;
+    height: min(78vw, 64vh, 520px) !important;
+    border-radius: 4px;
+}
+
+.of-qr-text {
+    max-width: min(42vw, 260px);
+}
+
+/* openflight-cloud status/push output: keep its line layout. */
+.of-cloud-report {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+/* Scanner card: locked size so it never jumps as the
+ * resolution, frame count and status lines update. */
+.of-scan-card {
+    background: #f4f2ec !important;
+    color: #14140f;
+    width: min(94vw, 700px);
+    height: min(88vh, 440px);
+    max-width: 94vw;
+    max-height: 88vh;
+}
+
+.of-scan-info {
+    max-width: min(40vw, 240px);
+    min-width: 180px;
+}
+
+.of-scan-accent {
+    color: var(--of-accent);
+    font-weight: 700;
+}
+
+.of-scan-message {
+    min-height: 44px;
+    font-weight: 700;
+}
+
+/* Preview only: mirror like a selfie view so aiming the
+ * camera feels natural. Decoded frames are unaffected. */
+.of-mirror {
+    transform: scaleX(-1);
+}
+
+/* Alignment guide: line the QR up with the gold brackets
+ * so it lands inside the detector's sweet spot. */
+.of-scan-wrap {
+    position: relative;
+    width: max-content;
+    margin: 0 auto;
+}
+
+.of-scan-guide {
+    position: absolute;
+    inset: 9%;
+    pointer-events: none;
+    border: 1px dashed rgba(228, 58, 58, 0.6);
+    border-radius: 4px;
+}
+
+.of-diff-scroll {
+    max-height: 40vh;
+    border: 1px solid var(--of-border-soft);
+    border-radius: 4px;
+    padding: 4px 8px;
+}
+
+.of-diff-line {
+    font-family: ui-monospace, SFMono-Regular,
+        Menlo, Consolas, monospace;
+    font-size: 0.88rem;
+    line-height: 1.35;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.of-diff-scroll .q-scrollarea__content {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.of-preview-wrap {
+    position: relative;
+    width: min(64vw, 330px);
+    height: min(48vw, 250px);
+    margin: 0 auto;
+    overflow: hidden;
+}
+
+.of-preview-wrap img {
+    position: absolute;
+    inset: 0;
+    width: 100% !important;
+    height: 100% !important;
+    object-fit: contain;
+    transition: opacity 60ms ease;
+}
+
+.q-expansion-item .q-item {
+    min-height: 46px;
+}
+
+.q-field__control {
+    border-radius: var(--of-radius);
+    min-height: 46px;
+    font-size: 0.9rem;
+}
+
+.q-field__label {
+    font-size: 0.85rem;
+}
+
+.q-checkbox {
+    padding: 8px 6px;
+}
+
+.q-select__dropdown-icon {
+    padding: 4px;
+}
+
+/* Tighter page gutters for the 7-inch kiosk. */
+.nicegui-content {
+    padding: 14px 12px 28px !important;
+    max-width: none;
+}
+
+.q-field--filled .q-field__control {
+    background-color: var(--of-surface) !important;
+}
+
+.q-field__label {
+    opacity: 0.6;
+}
+
+.q-expansion-item {
+    background: var(--of-surface);
+    border: 1px solid var(--of-border-soft);
+    border-radius: var(--of-radius);
+}
+
+.q-card {
+    background: var(--of-surface);
+}
+
+.q-tab-panels {
+    background: transparent;
+}
+
+.q-notification {
+    border-radius: var(--of-radius);
+}
+
+/* Toast buttons (DISMISS) take the toast's own text colour, with
+ * an outline: Quasar paints toast actions in the primary colour,
+ * and our gold primary vanished on the yellow warning toast. */
+.q-notification .q-notification__actions {
+    color: inherit !important;
+}
+
+.q-notification .q-notification__actions .q-btn {
+    color: inherit !important;
+    border: 1px solid currentColor;
+    margin-left: 8px;
+}
+
+.of-section {
+    text-transform: uppercase;
+    letter-spacing: 0.14em;
+}
+
+.font-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.q-tab.q-tab--active {
+    color: var(--of-accent) !important;
+}
+
+/* Dashboard: profile card and settings tiles. */
+.of-dash-card {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: var(--of-surface);
+    border: 1px solid var(--of-border-soft);
+    border-left: 3px solid var(--of-accent);
+    border-radius: var(--of-radius);
+    padding: 8px 12px;
+}
+
+.of-dash-id {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.of-dash-kicker {
+    font-size: 10.5px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--of-text-faint);
+}
+
+.of-dash-name {
+    font-size: 22px;
+    font-weight: 700;
+    line-height: 1.15;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.of-dash-status {
+    font-size: 12.5px;
+    color: var(--of-text-muted);
+}
+
+.of-dot {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    margin-right: 6px;
+    background: var(--of-text-faint);
+}
+
+.of-dot.of-dot-on {
+    background: #4ade80;
+}
+
+.of-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: var(--of-radius);
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    white-space: nowrap;
+}
+
+.of-badge.of-badge-ok {
+    background: rgba(74, 222, 128, 0.16);
+    color: #16a34a;
+}
+
+body.body--dark .of-badge.of-badge-ok {
+    color: #4ade80;
+}
+
+.of-badge.of-badge-mod {
+    background: rgba(212, 175, 55, 0.18);
+    color: #a07f12;
+}
+
+body.body--dark .of-badge.of-badge-mod {
+    color: var(--of-accent);
+}
+
+.of-badge.of-badge-off {
+    background: rgba(128, 128, 128, 0.18);
+    color: var(--of-text-muted);
+}
+
+.of-dash-actions {
+    flex: 0 0 auto;
+    gap: 8px;
+}
+
+.of-dash-actions .q-btn {
+    min-height: 44px;
+}
+
+.of-dash-start {
+    min-width: 120px;
+}
+
+.of-dash-tiles {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 8px;
+}
+
+.of-dash-tile {
+    background: var(--of-surface);
+    border: 1px solid var(--of-border-soft);
+    border-radius: var(--of-radius);
+    padding: 7px 10px;
+    cursor: pointer;
+    min-width: 0;
+    transition: border-color 0.15s;
+}
+
+.of-dash-tile:active,
+.of-dash-tile:hover {
+    border-color: var(--of-accent);
+}
+
+.of-dash-tile > * {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.of-dash-tile-title {
+    font-size: 10.5px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--of-text-faint);
+}
+
+.of-dash-tile-value {
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 1.25;
+}
+
+.of-dash-tile-sub {
+    font-size: 11.5px;
+    color: var(--of-text-muted);
+}
+
+.of-dash-tile.of-dash-off .of-dash-tile-value {
+    color: var(--of-text-faint);
+}
+
+.of-dash-flags {
+    margin-top: 8px;
+    background: var(--of-surface);
+    border: 1px solid var(--of-border-soft);
+    border-radius: var(--of-radius);
+}
+
+.of-dash-flag-list {
+    white-space: pre-wrap;
+    word-break: break-all;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--of-text-muted);
+    padding: 0 12px 10px;
+}
+
+.of-import-card {
+    width: min(640px, 96vw);
+    background: var(--of-surface);
+    color: var(--of-text);
+    gap: 8px;
+}
+
+.of-import-list {
+    width: 100%;
+    height: min(300px, 52vh);
+    border: 1px solid var(--of-border-soft);
+    border-radius: var(--of-radius);
+}
+
+.of-import-row {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    gap: 10px;
+    min-height: 48px;
+    padding: 4px 10px;
+    border-bottom: 1px solid var(--of-border-soft);
+    cursor: pointer;
+}
+
+.of-import-row:hover,
+.of-import-row:active {
+    background: rgba(212, 175, 55, 0.14);
+}
+
+.of-import-icon {
+    color: var(--of-accent);
+    font-size: 22px;
+}
+
+.of-import-text {
+    min-width: 0;
+}
+
+.of-import-name {
+    font-size: 14px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.of-import-meta {
+    font-size: 11.5px;
+    color: var(--of-text-muted);
+}
+
+.of-loc-card {
+    width: min(560px, 96vw);
+    background: var(--of-surface);
+    color: var(--of-text);
+    margin-top: 6px;
+    gap: 6px;
+}
+
+.of-loc-chip {
+    min-height: 40px;
+}
+
+.of-sys-head {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--of-accent);
+    margin-top: 14px;
+}
+
+.of-sys-headrow .of-sys-head {
+    margin-top: 0;
+}
+
+.of-sys-headrow {
+    margin-top: 14px;
+}
+
+.of-sys-power {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    width: 100%;
+}
+
+.of-sys-screen {
+    width: 100%;
+    padding: 8px 14px;
+    border: 1px solid var(--of-border);
+    border-radius: var(--of-radius);
+    background: var(--of-bg);
+}
+
+.of-sys-info {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    column-gap: 18px;
+    row-gap: 6px;
+    width: 100%;
+    padding: 10px 14px;
+    border: 1px solid var(--of-border);
+    border-radius: var(--of-radius);
+    background: var(--of-bg);
+}
+
+.of-sys-key {
+    color: var(--of-text-muted);
+    font-size: 14px;
+}
+
+.of-sys-val {
+    color: var(--of-text);
+    font-size: 14px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.of-sys-warn {
+    color: var(--q-negative, #e43a3a);
+}
+
+.of-swap-card {
+    width: min(560px, 86vw);
+}
+
+.of-swap-list {
+    width: 100%;
+    max-height: min(300px, 50vh);
+    overflow-y: auto;
+    flex-wrap: nowrap;
+}
+
+.of-swap-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    box-sizing: border-box;
+    min-height: 52px;
+    padding: 8px 14px;
+    margin-bottom: 8px;
+    border: 1px solid var(--of-border);
+    border-radius: var(--of-radius);
+    background: var(--of-bg);
+    color: var(--of-text);
+    cursor: pointer;
+}
+
+.of-swap-item:active {
+    border-color: var(--of-accent);
+}
+
+.of-swap-active {
+    border-color: var(--of-accent);
+}
+
+.of-swap-icon {
+    font-size: 22px;
+    color: var(--of-text-muted);
+}
+
+.of-swap-active .of-swap-icon {
+    color: var(--of-accent);
+}
+
+.of-swap-name {
+    flex: 1 1 auto;
+    font-size: 17px;
+    font-weight: 600;
+    color: var(--of-text);
+    overflow-wrap: anywhere;
+}
+
+@media (max-width: 600px) {
+    .of-dash-card {
+        flex-wrap: wrap;
+    }
+
+    .of-dash-tiles {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+/* Settings: section rail on the left, one section on the right. */
+.of-settings {
+    display: grid;
+    grid-template-columns: 142px minmax(0, 1fr);
+    gap: 10px;
+    align-items: start;
+}
+
+.of-settings-rail {
+    position: sticky;
+    top: 60px;
+    background: var(--of-surface);
+    border: 1px solid var(--of-border-soft);
+    border-radius: var(--of-radius);
+    padding: 2px 0;
+}
+
+.of-settings-rail .q-tab {
+    min-height: 40px;
+    justify-content: flex-start;
+    padding: 0 6px 0 8px;
+    font-size: 13px;
+    letter-spacing: 0.01em;
+    text-transform: none;
+    color: var(--of-text-muted);
+}
+
+.of-settings-rail .q-tab__content {
+    justify-content: flex-start;
+}
+
+.of-settings-rail .q-tab__icon {
+    font-size: 18px;
+}
+
+.of-settings-rail .q-tab__label {
+    padding-left: 6px !important;
+    white-space: nowrap;
+}
+
+/* Small screens: less padding around the whole Settings page. */
+@media (max-height: 720px) {
+    .q-tab-panel.of-settings-page,
+    .q-tab-panel.of-dash-page {
+        padding: 8px 10px !important;
+    }
+
+    .of-settings-rail {
+        top: 52px;
+    }
+}
+
+.of-settings-rail .q-tab--active {
+    background: rgba(212, 175, 55, 0.14);
+}
+
+.of-settings-rail .q-tab__indicator {
+    width: 3px !important;
+}
+
+.of-settings-pane,
+.of-settings-pane .q-tab-panel {
+    padding: 0 !important;
+    background: transparent;
+}
+
+.of-settings-pane .q-tab-panel > .nicegui-tab-panel,
+.of-settings-pane .q-tab-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.of-settings-status {
+    padding-left: 152px;
+}
+
+.of-settings-sub {
+    margin-top: 10px;
+    color: var(--of-accent);
+    font-size: 0.72rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.14em;
+}
+
+@media (max-width: 600px) {
+    .of-settings {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .of-settings-rail {
+        position: static;
+    }
+
+    .of-settings-status {
+        padding-left: 0;
+    }
+}
+
+:focus-visible {
+    outline: 2px solid var(--of-accent);
+    outline-offset: 2px;
+}
+
+/* Scrollbars: thin per the kiosk look, but wide enough to grab
+ * with a finger. Always visible. Scroll-dragging is handled by
+ * the touch script below, so this is mainly for mouse use. */
+::-webkit-scrollbar {
+    width: 14px;
+}
+
+::-webkit-scrollbar-track {
+    background: var(--of-surface);
+}
+
+::-webkit-scrollbar-thumb {
+    background: var(--of-border);
+    border-radius: 0;
+    min-height: 48px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: var(--of-text-muted);
+}

@@ -58,7 +58,7 @@ jobs:
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller pyflakes
+          pip install -r requirements.txt pyinstaller pyflakes pytest
 
       - name: Static sanity (undefined names)
         # py_compile only checks syntax - a NameError like a
@@ -66,7 +66,13 @@ jobs:
         # compiles fine and then dead-ends a UI button at runtime,
         # invisible on a headless kiosk. Pyflakes catches undefined
         # names before the app is ever packaged.
-        run: python -m pyflakes app.py sessions_viewer.py
+        run: python -m pyflakes app.py openflight_manager tests
+
+      - name: Unit tests
+        # Pure logic only (settings storage, import/export, launch
+        # command, update ordering, session file routes). Runs
+        # against a throwaway HOME; see tests/conftest.py.
+        run: python -m pytest -q
 
       - name: Build binary
         run: |
@@ -94,6 +100,7 @@ jobs:
             --add-data "$(python -c 'import nicegui, os; print(os.path.dirname(nicegui.__file__) + os.pathsep + "nicegui")')" \
             --add-data "build_version.txt:." \
             --add-data "photos/manager-logo.png:." \
+            --add-data "openflight_manager/assets:openflight_manager/assets" \
             app.py
 
       - name: Smoke test
