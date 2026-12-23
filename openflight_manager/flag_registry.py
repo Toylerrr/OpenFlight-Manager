@@ -78,7 +78,7 @@ ADVANCED_FLAG_GROUPS = [
         ("iwr6843_tilt_deg", "float", "Override mount tilt from the TI calibration JSON", None),
         ("iwr6843_radar_height_m", "float",
          "Floor to antenna center in metres, case on its feet: 0.056 on the "
-         "v1 radar front, 0.050 on the enclosure PR 12 front. Measure yours "
+         "v1 radar front, 0.050 on the experimental one. Measure yours "
          "if it sits on a stand. Blank uses the old enclosure's 0.1524", None),
         ("iwr6843_ball_height_m", "float",
          "Floor to ball center in metres: mat height + 0.021, from the same "
@@ -232,7 +232,7 @@ ADVANCED_FLAG_GROUPS = [
         ("iwr6843_array_depth_m", "float",
          "Antenna array depth behind the enclosure front, added to the "
          "tee and net ranges (default: calibration, else 0.027, which fits "
-         "the enclosure PR 12 front). The v1 front is shallower: 0.009 in "
+         "the experimental radar front). The v1 front is shallower: 0.009 in "
          "its CAD, 0.016 in OpenFlight's docs, so tape front face to board", None),
         ("iwr6843_ball_detector", "choice",
          "Firmware ball-placement detector: on locks the ball and drives "
