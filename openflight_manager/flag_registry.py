@@ -72,9 +72,12 @@ ADVANCED_FLAG_GROUPS = [
         ("iwr6843_net_m", "float", "Antenna-center to net range in metres (default: 4.6)", None),
         ("iwr6843_tilt_deg", "float", "Override mount tilt from the TI calibration JSON", None),
         ("iwr6843_radar_height_m", "float",
-         "Override antenna-center height from the TI calibration JSON", None),
+         "Floor to antenna center in metres, case on its feet: 0.056 on the "
+         "v1 radar front, 0.050 on the experimental one. Measure yours if it "
+         "sits on a stand. Blank uses the old enclosure's 0.1524", None),
         ("iwr6843_ball_height_m", "float",
-         "Ball-center height above the floor/mat in metres (default: 0.040)", None),
+         "Floor to ball center in metres: mat height + 0.021, from the same "
+         "floor as the radar height (default: 0.040)", None),
         ("iwr6843_tx_order", "choice", "TI TDM chirp order (default: auto)",
          ["auto", "normal", "reversed"]),
         ("iwr6843_capture_timeout", "float",
