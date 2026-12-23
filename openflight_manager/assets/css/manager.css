@@ -142,6 +142,7 @@ input, textarea {
 body.body--light .q-header .q-tab,
 body.body--light .q-header .q-btn,
 body.body--light .q-header .q-icon,
+body.body--light .q-header .text-caption,
 body.body--light .q-header .q-tabs {
     color: var(--of-text) !important;
 }
