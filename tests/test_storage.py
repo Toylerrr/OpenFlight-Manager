@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from openflight_manager import config, storage
 
 
@@ -76,6 +78,24 @@ def test_load_settings_merges_new_flag_defaults(monkeypatch, tmp_path):
     assert loaded["web_port"] == config.DEFAULT_SETTINGS["web_port"]
     assert loaded["flags"]["trigger_threshold"] == 50
     assert loaded["flags"]["camera_capture"] is True
+
+
+@pytest.mark.parametrize("flags, expected", [
+    ({}, 0.05),
+    ({"iwr6843_radar_height_m": 0.229}, 0.229),
+    # Saved blank is a choice, not a gap for the default to fill.
+    ({"iwr6843_radar_height_m": None}, None),
+])
+def test_load_settings_keeps_saved_radar_height(
+    monkeypatch, tmp_path, flags, expected,
+):
+    target = tmp_path / "settings.json"
+    monkeypatch.setattr(config, "SETTINGS_FILE", target)
+    storage.write_json_atomic(target, {"flags": flags})
+
+    loaded = config.load_settings()
+
+    assert loaded["flags"]["iwr6843_radar_height_m"] == expected
 
 
 def test_load_settings_defaults_when_missing(monkeypatch, tmp_path):

@@ -68,13 +68,21 @@ ADVANCED_FLAG_GROUPS = [
         ("iwr6843_cal", "text", "TI complex array/range calibration JSON", None),
         ("iwr6843_trigger_pin", "int",
          "BCM GPIO receiving the shared sound-trigger edge (default: 17)", None),
-        ("iwr6843_tee_m", "float", "Antenna-center to tee slant range in metres (default: 1.575)", None),
-        ("iwr6843_net_m", "float", "Antenna-center to net range in metres (default: 4.6)", None),
+        ("iwr6843_tee_m", "float",
+         "Distance to the ball center in metres (default: 1.575). On "
+         "feat/iwr-self-trigger, tape from the enclosure's front face at "
+         "antenna height; on main, measure from the antenna center", None),
+        ("iwr6843_net_m", "float",
+         "Distance to the net in metres, from the same point as the tee "
+         "distance, not from the ball (default: 4.6)", None),
         ("iwr6843_tilt_deg", "float", "Override mount tilt from the TI calibration JSON", None),
         ("iwr6843_radar_height_m", "float",
-         "Override antenna-center height from the TI calibration JSON", None),
+         "Floor to antenna center in metres: about 0.050 with the case on "
+         "its feet. Measure yours, especially on a stand. Blank uses the "
+         "old enclosure's 0.1524", None),
         ("iwr6843_ball_height_m", "float",
-         "Ball-center height above the floor/mat in metres (default: 0.040)", None),
+         "Floor to ball center in metres: mat height + 0.021, from the same "
+         "floor as the radar height (default: 0.040)", None),
         ("iwr6843_tx_order", "choice", "TI TDM chirp order (default: auto)",
          ["auto", "normal", "reversed"]),
         ("iwr6843_capture_timeout", "float",
@@ -142,7 +150,9 @@ ADVANCED_FLAG_GROUPS = [
         ("camera_capture_gain", "float",
          "Analogue gain seed for startup calibration (default: 4.0)", None),
         ("camera_capture_mount_height_m", "float",
-         "Camera optical-center height above the hitting surface (default: 0.20955)", None),
+         "Floor to lens center in metres: about 0.093 with the case on its "
+         "feet. Measure from the same floor as the radar height, not the mat "
+         "top. Blank uses the original assembly's 0.20955", None),
         ("camera_capture_horizontal_offset_deg", "float",
          "Target-line correction for horizontal launch angles (default: 0)", None),
         ("camera_capture_lateral_offset_m", "float",
@@ -223,8 +233,8 @@ ADVANCED_FLAG_GROUPS = [
          "no lead or offset (default: from the calibration)", None),
         ("iwr6843_array_depth_m", "float",
          "Antenna array depth behind the enclosure front, added to the "
-         "tee and net ranges (default: calibration, else 0.027; about "
-         "0.016 on the v1 front)", None),
+         "tee and net ranges (default: calibration, else 0.027, which fits "
+         "the experimental radar front)", None),
         ("iwr6843_ball_detector", "choice",
          "Firmware ball-placement detector: on locks the ball and drives "
          "the setup banner; follow also aims the trigger at the locked "
