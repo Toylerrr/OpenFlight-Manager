@@ -68,13 +68,18 @@ ADVANCED_FLAG_GROUPS = [
         ("iwr6843_cal", "text", "TI complex array/range calibration JSON", None),
         ("iwr6843_trigger_pin", "int",
          "BCM GPIO receiving the shared sound-trigger edge (default: 17)", None),
-        ("iwr6843_tee_m", "float", "Antenna-center to tee slant range in metres (default: 1.575)", None),
-        ("iwr6843_net_m", "float", "Antenna-center to net range in metres (default: 4.6)", None),
+        ("iwr6843_tee_m", "float",
+         "Distance to the ball center in metres (default: 1.575). On "
+         "feat/iwr-self-trigger, tape from the enclosure's front face at "
+         "antenna height; on main, measure from the antenna center", None),
+        ("iwr6843_net_m", "float",
+         "Distance to the net in metres, from the same point as the tee "
+         "distance, not from the ball (default: 4.6)", None),
         ("iwr6843_tilt_deg", "float", "Override mount tilt from the TI calibration JSON", None),
         ("iwr6843_radar_height_m", "float",
          "Floor to antenna center in metres, case on its feet: 0.056 on the "
-         "v1 radar front, 0.050 on the experimental one. Measure yours if it "
-         "sits on a stand. Blank uses the old enclosure's 0.1524", None),
+         "v1 radar front, 0.050 on the enclosure PR 12 front. Measure yours "
+         "if it sits on a stand. Blank uses the old enclosure's 0.1524", None),
         ("iwr6843_ball_height_m", "float",
          "Floor to ball center in metres: mat height + 0.021, from the same "
          "floor as the radar height (default: 0.040)", None),
@@ -226,8 +231,9 @@ ADVANCED_FLAG_GROUPS = [
          "no lead or offset (default: from the calibration)", None),
         ("iwr6843_array_depth_m", "float",
          "Antenna array depth behind the enclosure front, added to the "
-         "tee and net ranges (default: calibration, else 0.027; about "
-         "0.016 on the v1 front)", None),
+         "tee and net ranges (default: calibration, else 0.027, which fits "
+         "the enclosure PR 12 front). The v1 front is shallower: 0.009 in "
+         "its CAD, 0.016 in OpenFlight's docs, so tape front face to board", None),
         ("iwr6843_ball_detector", "choice",
          "Firmware ball-placement detector: on locks the ball and drives "
          "the setup banner; follow also aims the trigger at the locked "
