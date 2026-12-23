@@ -150,7 +150,9 @@ ADVANCED_FLAG_GROUPS = [
         ("camera_capture_gain", "float",
          "Analogue gain seed for startup calibration (default: 4.0)", None),
         ("camera_capture_mount_height_m", "float",
-         "Camera optical-center height above the hitting surface (default: 0.20955)", None),
+         "Floor to lens center in metres: about 0.093 with the case on its "
+         "feet. Measure from the same floor as the radar height, not the mat "
+         "top. Blank uses the original assembly's 0.20955", None),
         ("camera_capture_horizontal_offset_deg", "float",
          "Target-line correction for horizontal launch angles (default: 0)", None),
         ("camera_capture_lateral_offset_m", "float",

@@ -95,6 +95,12 @@ DEFAULT_SETTINGS = {
         # enclosure.
         # Ball height has no default here: it depends on the mat.
         "iwr6843_radar_height_m": 0.05,
+        # Floor to lens center on the enclosure repo's v1 camera front:
+        # 87.8 mm above the case bottom, plus 5 mm feet. Unset,
+        # OpenFlight uses 0.20955 from the original assembly, which
+        # tilts the camera model and the attack angle with it. The lens
+        # sits in line with the IWR, so the lateral offset stays unset.
+        "camera_capture_mount_height_m": 0.093,
     },
 }
 

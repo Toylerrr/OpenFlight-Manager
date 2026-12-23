@@ -26,6 +26,8 @@ def test_build_command_with_defaults(fresh_settings):
     # Unset, OpenFlight would assume the old enclosure's 0.1524 m.
     index = command.index("--iwr6843-radar-height-m")
     assert command[index + 1] == "0.05"
+    index = command.index("--camera-capture-mount-height-m")
+    assert command[index + 1] == "0.093"
 
 
 def test_build_command_skips_unset_and_splits_extra_args(fresh_settings):
