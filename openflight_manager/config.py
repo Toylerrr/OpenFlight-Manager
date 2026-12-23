@@ -91,8 +91,8 @@ DEFAULT_SETTINGS = {
         "session_location": "home",
         # Floor to antenna center on the enclosure repo's experimental
         # radar front: 45.3 mm above the case bottom in the CAD, plus
-        # 5 mm feet (v1 front: 0.056). Unset, OpenFlight uses 0.1524
-        # from the old enclosure.
+        # 5 mm feet. Unset, OpenFlight uses 0.1524 from the old
+        # enclosure.
         # Ball height has no default here: it depends on the mat.
         "iwr6843_radar_height_m": 0.05,
     },
