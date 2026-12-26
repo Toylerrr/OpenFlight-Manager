@@ -4,6 +4,9 @@
 
 A touch-friendly management interface for the [OpenFlight](https://github.com/open-flight/openflight) golf launch monitor, designed for Raspberry Pi.
 
+> [!WARNING]
+> **Built with AI.** Much of this project's code and documentation was written with AI assistance. It may contain mistakes. The Manager installs packages, changes system settings and can reboot your Pi, so back up anything important and use it at your own risk.
+
 ![OpenFlight Control Center dashboard](docs/screenshots/dashboard.png)
 
 *Screenshots show v0.7.0 at the 7-inch rig display's 800×480 size, with sample data.*
