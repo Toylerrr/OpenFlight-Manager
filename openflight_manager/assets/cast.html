@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OpenFlight</title>
+<style>
+html, body { height: 100%; margin: 0; background: #0b0c0d; overflow: hidden; }
+body { font-family: Outfit, Roboto, system-ui, sans-serif; color: #f4f1e8; }
+/* OpenFlight's display page is taller than a TV at the TV's own size,
+ * and nobody can scroll a TV. At this size all of it fits; the script
+ * scales it to the screen. */
+iframe {
+    position: fixed; left: 0; top: 0; width: 3200px; height: 1800px;
+    border: 0; transform-origin: 0 0;
+}
+#waiting {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 2vh;
+}
+#name { font-size: 9vh; font-weight: 700; letter-spacing: .06em; }
+#name span { color: #d4af37; }
+#text { font-size: 4vh; opacity: .7; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div id="waiting">
+    <div id="name">OPEN<span>FLIGHT</span></div>
+    <div id="text">Waiting for session start</div>
+</div>
+<script>
+/* Shown on the TV by the Manager's Cast button (cast.py).
+ *
+ * It frames OpenFlight's own /display page while OpenFlight runs, and
+ * a waiting screen while it doesn't, so casting can start first. */
+(function () {
+    var POLL_MS = 2000;
+    var GIVE_UP_MS = 120000;
+
+    var waiting = document.getElementById("waiting");
+    var frame = null;
+    var misses = 0;
+    var lastContact = Date.now();
+    var receiver = null;
+
+    function fit() {
+        if (!frame) { return; }
+        var scale = Math.min(innerWidth / 3200, innerHeight / 1800);
+        frame.style.transform = "scale(" + scale + ")";
+        frame.style.left = (innerWidth - 3200 * scale) / 2 + "px";
+        frame.style.top = (innerHeight - 1800 * scale) / 2 + "px";
+    }
+
+    addEventListener("resize", fit);
+
+    function show(port) {
+        if (frame) { return; }
+        frame = document.createElement("iframe");
+        frame.src = "http://" + location.hostname + ":" + port + "/display";
+        document.body.appendChild(frame);
+        fit();
+        waiting.hidden = true;
+    }
+
+    function hide() {
+        if (!frame) { return; }
+        frame.remove();
+        frame = null;
+        waiting.hidden = false;
+    }
+
+    function poll() {
+        fetch("state", { cache: "no-store" })
+            .then(function (reply) { return reply.json(); })
+            .then(function (state) {
+                lastContact = Date.now();
+                // One missed check can be a busy Pi; two is a stop.
+                misses = state.running ? 0 : misses + 1;
+                if (state.running) { show(state.port); }
+                else if (misses >= 2) { hide(); }
+            })
+            .catch(function () {
+                // The Manager is gone: hand the TV back. Its idle
+                // timeout is off, so nothing else would.
+                if (receiver && Date.now() - lastContact > GIVE_UP_MS) {
+                    receiver.stop();
+                }
+            })
+            .then(function () { setTimeout(poll, POLL_MS); });
+    }
+
+    poll();
+
+    // Opening this page replaced the receiver app that a Chromecast
+    // watches. Without a new one the TV returns to its home screen
+    // after some minutes. Only cast devices have "CrKey" in the agent.
+    if (navigator.userAgent.indexOf("CrKey") >= 0) {
+        var sdk = document.createElement("script");
+        sdk.src = "https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js";
+        sdk.onload = function () {
+            receiver = cast.framework.CastReceiverContext.getInstance();
+            receiver.start({
+                disableIdleTimeout: true,
+                skipPlayersLoad: true,
+                statusText: "OpenFlight",
+                customNamespaces: {
+                    "urn:x-cast:com.madmod.dashcast":
+                        cast.framework.system.MessageType.JSON
+                }
+            });
+        };
+        document.head.appendChild(sdk);
+    }
+})();
+</script>
+</body>
+</html>

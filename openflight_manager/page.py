@@ -6,7 +6,7 @@ import json
 from nicegui import app, ui
 
 from . import (
-    tab_dashboard, tab_install, tab_settings, dashboard, power,
+    cast_ui, tab_dashboard, tab_install, tab_settings, dashboard, power,
     self_update, sessions_viewer, shared,
 )
 from .paths import APP_STAMP, APP_VERSION, asset_text
@@ -196,6 +196,8 @@ def build_header():
             power.battery_ui["row"] = battery_row
             power.battery_ui["icon"] = battery_icon
             power.battery_ui["label"] = battery_label
+
+        cast_ui.build_button()
 
         # Client-side toggle, mirroring OpenFlight's theme switch;
         # js_handler without emit() keeps the server out of it.
