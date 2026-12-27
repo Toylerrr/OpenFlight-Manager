@@ -105,7 +105,7 @@ Settings uses a section rail on the left. Each section opens on its own page, an
 
 | Section | Contents |
 |---|---|
-| **System** | The landing page: close the Control Center, reboot or shut down the Pi (each confirmed); a Wi-Fi picker (scan, join, forget, on/off, via NetworkManager); brightness for every screen that allows it (Pi Touch Displays and other backlit DSI panels, plus HDMI monitors with DDC/CI when `ddcutil` is installed); and About this Pi (model, OS, IP, CPU temperature, power-supply warnings, storage, memory, uptime) |
+| **System** | The landing page: close the Control Center, reboot or shut down the Pi (each confirmed); a Wi-Fi picker (scan, join, forget, on/off, via NetworkManager); a [hotspot](#hotspot) for places without Wi-Fi; brightness for every screen that allows it (Pi Touch Displays and other backlit DSI panels, plus HDMI monitors with DDC/CI when `ddcutil` is installed); and About this Pi (model, OS, IP, CPU temperature, power-supply warnings, storage, memory, uptime) |
 | **Profiles** | Save, apply and delete profiles, and reset to defaults |
 | **OPS243** | Radar port, trigger mode, IWR6843 on/off, Bluetooth LE, mock mode, trigger and radar flags |
 | **IWR6843** | Angle radar and self-trigger flags |
@@ -124,6 +124,18 @@ Settings uses a section rail on the left. Each section opens on its own page, an
 | Inclinometer | Hardware checks | Developer |
 |---|---|---|
 | ![Inclinometer](docs/screenshots/settings-inclinometer.png) | ![Hardware checks](docs/screenshots/settings-hardware.png) | ![Developer](docs/screenshots/settings-developer.png) |
+
+### Hotspot
+
+For places without Wi-Fi, such as a driving range, the Pi can make its own network with its built-in Wi-Fi. Tap **SET UP HOTSPOT** under Settings → System, then pick a name and password. **PASSWORD** shows them with a QR code that phones can scan to join.
+
+- **Start when there's no Wi-Fi** starts the hotspot after about 30 seconds without a saved network (90 if the Pi is stuck trying to join one). A small system service does this at every start, even when the Manager is closed. While you pick a network in the Wi-Fi list, it waits three minutes.
+- **TURN ON** and **BACK TO WI-FI** switch by hand. One Wi-Fi radio can't do both, so the Pi leaves your Wi-Fi while the hotspot is on.
+- A hotspot that started by itself stops for a moment every 10 minutes while nothing is connected, to look for your saved Wi-Fi. One you turned on by hand stays on until you tap **BACK TO WI-FI** or restart.
+- Every restart tries your saved Wi-Fi first, and a hotspot that fails to start hands the radio back to Wi-Fi. Saved networks are never changed.
+- On the hotspot, the Pi's address is always `10.42.0.1`. There is no internet unless a network cable is plugged in.
+
+**CHANGE** edits the name and password or removes the hotspot, including everything it installed: a NetworkManager profile, `openflight-hotspot.service`, `/etc/openflight-hotspot.conf` and `/usr/local/lib/openflight/hotspot-watch.sh`.
 
 ### Profiles
 
@@ -165,9 +177,9 @@ Everything runs locally on the Raspberry Pi. An internet connection is only need
 | `page`, `tab_*` | The UI: `page.build_ui` builds the header and calls one builder per tab and settings section |
 | `wizard` | The first-run `SetupWizard` |
 | `installer`, `dependencies`, `self_update`, `autostart` | Installing and updating OpenFlight and the manager |
-| `ops243`, `ops243_wizard`, `iwr6843`, `camera_driver`, `power`, `geekworm`, `system_checks`, `system_settings` | Hardware checks and Pi system settings |
+| `ops243`, `ops243_wizard`, `iwr6843`, `camera_driver`, `power`, `geekworm`, `system_checks`, `system_settings`, `hotspot`, `hotspot_ui` | Hardware checks and Pi system settings |
 | `launcher`, `profiles`, `transfer`, `cloud`, `routes`, `main` | Running OpenFlight, profiles, import/export, cloud, HTTP routes, startup |
-| `assets/` | CSS, JavaScript and the probe scripts run inside OpenFlight's venv |
+| `assets/` | CSS, JavaScript and the probe scripts run inside OpenFlight's venv, plus the hotspot's setup and background scripts |
 
 `photos/manager-logo.png` is the app icon. The release build bundles it and the desktop launcher downloads it from that exact path, so don't move or rename it.
 

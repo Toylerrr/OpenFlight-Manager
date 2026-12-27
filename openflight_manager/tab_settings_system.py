@@ -4,7 +4,7 @@ import asyncio
 
 from nicegui import app, ui
 
-from . import camera_driver, cloud, system_settings
+from . import camera_driver, cloud, hotspot, hotspot_ui, system_settings
 from .paths import APP_STAMP, APP_VERSION
 from .logs import _safe_set, log, notify
 
@@ -93,6 +93,8 @@ def build():
 
         status = await asyncio.to_thread(system_settings.wifi_status)
 
+        sharing = await asyncio.to_thread(hotspot.active)
+
         # Remember the state first, so the switch's change handler can
         # tell this refresh apart from a tap.
         system_ui["radio"] = status["radio"]
@@ -102,6 +104,8 @@ def build():
             text = "No Wi-Fi adapter found."
         elif not status["radio"]:
             text = "Wi-Fi is off."
+        elif sharing:
+            text = "Off while the hotspot is on. Tap BACK TO WI-FI to join a network."
         elif status["ssid"]:
             text = f"Connected to {status['ssid']}"
         else:
@@ -109,11 +113,13 @@ def build():
 
         _safe_set(label, text)
 
-        if not scan or not status["radio"] or status["device"] is None:
-            if not status["radio"]:
+        if sharing or not scan or not status["radio"] \
+                or status["device"] is None:
+            if sharing or not status["radio"]:
                 box.clear()
             return
 
+        hotspot.hold()
         box.clear()
 
         with box:
@@ -161,6 +167,7 @@ def build():
                         ui.icon("lock").classes("of-swap-icon")
 
     async def open_wifi_join(network, known):
+        hotspot.hold()
         ssid = network["ssid"]
         dialog = ui.dialog()
 
@@ -310,7 +317,8 @@ def build():
 
     async def refresh_system():
         await asyncio.gather(
-            refresh_wifi(scan=True), refresh_screens(), refresh_info(),
+            refresh_wifi(scan=True), refresh_hotspot(), refresh_screens(),
+            refresh_info(),
         )
 
     ui.label("SYSTEM").classes(
@@ -367,6 +375,8 @@ def build():
     system_ui["wifi_list"] = ui.column().classes(
         "w-full gap-0"
     )
+
+    refresh_hotspot = hotspot_ui.build(refresh_wifi)
 
     with ui.row().classes(
         "w-full items-center no-wrap of-sys-headrow"
