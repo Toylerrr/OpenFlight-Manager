@@ -80,6 +80,14 @@ The tiles summarise the trigger, radars, camera, ballistics, Bluetooth, session 
 |---|---|---|
 | ![Swap profile](docs/screenshots/profile-swap.png) | ![Session location picker](docs/screenshots/session-location.png) | ![Enabled launch flags](docs/screenshots/dashboard-flags.png) |
 
+### Show shots on a TV
+
+Tap the **Cast** button in the header and pick a Chromecast, Google TV or TV with Google Cast built in. The TV shows "Waiting for session start" right away, switches to OpenFlight's display page when OpenFlight starts, and goes back to waiting when it closes. Tap the button again to stop. Closing the Control Center also ends the cast, after about two minutes.
+
+- Pick the TV before pressing **START**: while OpenFlight runs, its own screen covers the Control Center.
+- The TV and the Pi must be on the same network (not a guest network), and the TV needs an internet connection to load its cast app, [DashCast](https://github.com/madmod/dashcast). On the Pi's own hotspot without internet, casting does not work; open `http://10.42.0.1:8080/display` in a tablet's browser instead.
+- Only shot data is sent, not video, so it costs the Pi very little.
+
 ### Sessions
 
 The Sessions tab reads OpenFlight's session logs (`~/openflight_sessions`, or the `--log-dir` you set) and its high-speed camera captures.
@@ -178,7 +186,7 @@ Everything runs locally on the Raspberry Pi. An internet connection is only need
 | `wizard` | The first-run `SetupWizard` |
 | `installer`, `dependencies`, `self_update`, `autostart` | Installing and updating OpenFlight and the manager |
 | `ops243`, `ops243_wizard`, `iwr6843`, `camera_driver`, `power`, `geekworm`, `system_checks`, `system_settings`, `hotspot`, `hotspot_ui` | Hardware checks and Pi system settings |
-| `launcher`, `profiles`, `transfer`, `cloud`, `routes`, `main` | Running OpenFlight, profiles, import/export, cloud, HTTP routes, startup |
+| `launcher`, `profiles`, `transfer`, `cloud`, `cast`, `cast_ui`, `routes`, `main` | Running OpenFlight, profiles, import/export, cloud, casting to a TV, HTTP routes, startup |
 | `assets/` | CSS, JavaScript and the probe scripts run inside OpenFlight's venv, plus the hotspot's setup and background scripts |
 
 `photos/manager-logo.png` is the app icon. The release build bundles it and the desktop launcher downloads it from that exact path, so don't move or rename it.

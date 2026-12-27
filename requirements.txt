@@ -10,3 +10,4 @@ nicegui>=4.0
 pywebview>=4.0
 pyserial>=3.5
 segno>=1.6
+pychromecast>=14.0; python_version >= "3.11"

@@ -147,6 +147,17 @@ body.body--light .q-header .q-tabs {
     color: var(--of-text) !important;
 }
 
+/* Room for the battery and the Logs tab on the 800 px rig display. */
+@media (max-width: 1000px) {
+    .q-header .of-cast-button {
+        margin: 0 -7px;
+    }
+}
+
+.q-header .of-cast-on .q-icon {
+    color: var(--of-accent) !important;
+}
+
 body.body--light .q-header .q-tab.q-tab--active {
     color: var(--of-accent) !important;
 }

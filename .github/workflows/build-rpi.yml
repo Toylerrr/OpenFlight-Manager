@@ -97,6 +97,8 @@ jobs:
             --collect-all serial \
             --collect-all segno \
             --collect-all nicegui \
+            --collect-submodules pychromecast \
+            --collect-submodules zeroconf \
             --add-data "$(python -c 'import nicegui, os; print(os.path.dirname(nicegui.__file__) + os.pathsep + "nicegui")')" \
             --add-data "build_version.txt:." \
             --add-data "photos/manager-logo.png:." \
