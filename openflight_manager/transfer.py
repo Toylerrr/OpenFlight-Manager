@@ -283,7 +283,7 @@ async def scan_settings_from_camera():
             text=True,
             stdout=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
-            timeout=5,
+            timeout=5000,
         )
 
         if check.returncode == 0:
@@ -500,7 +500,7 @@ async def scan_settings_from_camera():
         ui.notify(
             "The scanned QR matches the current settings.",
             type="info",
-            timeout=4,
+            timeout=4000,
         )
         return
 
@@ -538,7 +538,7 @@ async def scan_settings_from_camera():
 
         log("Camera QR import discarded by the operator.")
 
-        ui.notify("Import discarded.", type="info", timeout=3)
+        ui.notify("Import discarded.", type="info", timeout=3000)
         return
 
     # The update channel belongs to the rig, not the export: an
@@ -564,7 +564,7 @@ async def scan_settings_from_camera():
     ui.notify(
         "Settings imported from the QR.",
         type="positive",
-        timeout=5,
+        timeout=5000,
     )
 
 def settings_diff_lines(incoming):

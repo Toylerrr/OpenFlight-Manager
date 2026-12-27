@@ -29,7 +29,8 @@ def notify(message, **kwargs):
     elif 0 < timeout < TOAST_SECONDS:
         timeout = TOAST_SECONDS
 
-    kwargs["timeout"] = timeout
+    # Quasar counts in milliseconds.
+    kwargs["timeout"] = timeout * 1000
 
     ui.notify(message, **kwargs)
 
