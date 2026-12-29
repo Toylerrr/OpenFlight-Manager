@@ -2,9 +2,10 @@
 
 A Birdy (github.com/toylerrr/openflight-birdy) is a second Raspberry Pi
 with its own web page on port 8080. It works without the Manager; this
-only reads what that page reads. /settings never wakes its camera, so
-that is what the search asks. /state and /frame.jpg do wake it, and it
-goes back to sleep by itself some time after the last request.
+uses the same addresses as that page, so the Manager can offer the same
+controls. /settings never wakes its camera, so that is what the search
+asks. /state and /frame.jpg do wake it, and it goes back to sleep by
+itself some time after the last request.
 """
 
 import ipaddress
@@ -32,6 +33,7 @@ SETTINGS_KEYS = {"exp", "gain", "flip", "ltr"}
 CONNECT_TIMEOUT = 1.0
 READ_TIMEOUT = 4.0
 MAX_REPLY = 200_000
+MAX_PICTURE = 2_000_000
 
 # Interfaces that never have a Birdy behind them.
 VIRTUAL = ("lo", "docker", "veth", "br-", "virbr")
@@ -112,10 +114,48 @@ def state(target):
 
     return _ask(target, "/state")
 
+def change_settings(target, **changes):
+    """Change some camera settings; returns all of them as now set."""
+
+    # The Birdy wants the whole set, and may have changed the brightness
+    # itself since it was last read.
+    return _ask(target, "/settings", {**camera_settings(target), **changes})
+
+def mark_ball(target, x, y):
+    """Mark the ball at a spot in the picture."""
+
+    _ask(target, "/ball", {"x": x, "y": y})
+
 def find_ball(target):
     """Forget the marked ball and look in the green square again."""
 
-    _ask(target, "/ball", {"x": None, "y": None})
+    mark_ball(target, None, None)
+
+def aim(target, step, **details):
+    """One step of the aim setup. Returns None, or why it was refused."""
+
+    answer = _ask(target, "/aim", {"step": step, **details})
+
+    if answer.get("ok"):
+        return None
+
+    return str(answer.get("why") or "Birdy refused that.")
+
+def picture(target, path):
+    """A JPEG from the Birdy: /frame.jpg or /strobe.jpg?<putt>."""
+
+    try:
+        # The first frame waits for the camera to start.
+        with _opener.open(f"http://{target}{path}", timeout=9) as reply:
+            body = reply.read(MAX_PICTURE)
+
+    except Exception as error:
+        raise BirdyError(f"{type(error).__name__}: {error}") from error
+
+    if not body.startswith(b"\xff\xd8"):
+        raise BirdyError("not a picture")
+
+    return body
 
 # ============================================================
 # Finding it
@@ -199,6 +239,50 @@ def find():
         f"{', '.join(found) or 'none'}.")
 
     return [f"{NAME if host == named else host}:{PORT}" for host in found]
+
+# ============================================================
+# Placement checks
+# ============================================================
+
+BALL_MM = 42.67
+WIDTH, HEIGHT = 640, 400
+
+def placement(ball, ltr, light=None):
+    """[(ok, name, value, advice)] like the checks on Birdy's own page.
+
+    light is what the browser measured on the picture: the ball's mean
+    brightness and the share of it that is blown out.
+    """
+
+    wide = WIDTH / (2 * ball["r"] / BALL_MM) / 10
+    across = ball["x"] / WIDTH * 100
+    start = across if ltr else 100 - across
+    down = ball["y"] / HEIGHT * 100
+
+    checks = [
+        (60 <= wide <= 100, "Distance", f"{wide:.0f} cm wide",
+         "Move Birdy back." if wide < 60
+         else "Move Birdy closer." if wide > 100 else ""),
+        (10 <= start <= 30, "Ball position", f"{start:.0f}% in",
+         "" if 10 <= start <= 30
+         else f"Put the ball in the square on the "
+              f"{'left' if ltr else 'right'}."),
+        (45 <= down <= 80, "Height", f"{down:.0f}% down",
+         "Aim the camera up a little." if down < 45
+         else "Aim the camera down a little." if down > 80 else ""),
+    ]
+
+    if light:
+        mean, hot = light["mean"], light["hot"]
+        bright = mean > 225 or hot >= 0.05
+        checks.append((
+            mean >= 90 and not bright, "Light", f"{mean:.0f} of 255",
+            "Too bright. Lower gain or exposure." if bright
+            else "Too dark. Add light first, then raise gain."
+            if mean < 90 else "",
+        ))
+
+    return checks
 
 # ============================================================
 # Putts in words

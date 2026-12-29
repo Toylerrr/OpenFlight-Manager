@@ -10,7 +10,7 @@ from time import sleep
 from fastapi import Request
 from nicegui import app
 
-from . import main, openflight, sessions_viewer, shared
+from . import birdy, main, openflight, sessions_viewer, shared
 from .paths import APP_STAMP, APP_VERSION
 from .config import settings
 from .logs import _log_diag, log
@@ -63,6 +63,43 @@ def of_kiosk_reopen():
     """
 
     return {"reopened": main.unpark_kiosk_browser()}
+
+# ============================================================
+# Birdy pictures
+# ============================================================
+#
+# Passed on rather than loaded from the Birdy by the page, because a
+# browser won't let a page measure a picture from another address, and
+# the light and focus checks do.
+
+def _birdy_picture(path):
+    from fastapi import HTTPException
+    from fastapi.responses import Response
+
+    target = birdy.address()
+
+    if not target:
+        raise HTTPException(status_code=404)
+
+    try:
+        body = birdy.picture(target, path)
+    except birdy.BirdyError:
+        raise HTTPException(status_code=503)
+
+    return Response(body, media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store"})
+
+@app.get("/of-birdy/frame.jpg")
+def of_birdy_frame():
+    """The Birdy's live picture. Wakes its camera."""
+
+    return _birdy_picture("/frame.jpg")
+
+@app.get("/of-birdy/strobe.jpg")
+def of_birdy_strobe(putt: int):
+    """The ball's positions through one putt."""
+
+    return _birdy_picture(f"/strobe.jpg?{putt}")
 
 # ============================================================
 # Session viewer routes (read-only)

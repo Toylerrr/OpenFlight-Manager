@@ -872,17 +872,30 @@ body.body--dark .of-birdy-ready {
     line-height: 1.1;
 }
 
-.of-birdy-page {
+.of-birdy-setup {
     background: var(--of-bg);
-    padding: 6px;
+    color: var(--of-text);
+    padding: 6px 10px;
     gap: 6px;
 }
 
-.of-birdy-page iframe {
+.of-birdy-setup .q-tab {
+    min-height: 44px;
+}
+
+.of-birdy-tools .of-birdy-view {
     width: 100%;
-    flex: 1 1 auto;
-    border: 0;
-    border-radius: var(--of-radius);
+    cursor: crosshair;
+}
+
+.of-birdy-bright {
+    filter: brightness(3);
+}
+
+.of-birdy-putt {
+    width: min(620px, 94vw);
+    max-width: 94vw;
+    gap: 6px;
 }
 
 @media (max-width: 600px) {

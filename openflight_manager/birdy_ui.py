@@ -4,7 +4,7 @@ import asyncio
 
 from nicegui import ui
 
-from . import birdy
+from . import birdy, birdy_draw, birdy_setup
 from .logs import notify
 
 
@@ -12,7 +12,7 @@ from .logs import notify
 # ordinary on Wi-Fi.
 MISSES = 3
 
-# Polls between reads of /settings (which way the ball rolls).
+# Polls between reads of /settings.
 SETTINGS_EVERY = 10
 
 
@@ -24,40 +24,6 @@ def build(tabs, rail):
     _Section(tabs, rail)
 
 
-def _overlay(state, ltr):
-    """The green square, the ball and the aim line over the picture."""
-
-    left = 64 if ltr else 448
-    shapes = [
-        f'<rect x="{left}" y="180" width="128" height="140" '
-        'fill="rgba(95,208,138,.13)" stroke="#5fd08a" stroke-width="2"/>'
-    ]
-
-    try:
-        aim = state.get("aim") or {}
-
-        if aim.get("a") and aim.get("b"):
-            (x1, y1), (x2, y2) = aim["a"], aim["b"]
-            shapes.append(
-                f'<line x1="{x1:.0f}" y1="{y1:.0f}" x2="{x2:.0f}" '
-                f'y2="{y2:.0f}" stroke="#ffd54a" stroke-width="2"/>'
-            )
-
-        ball = state.get("ball")
-
-        if ball:
-            shapes.append(
-                f'<circle cx="{ball["x"]:.0f}" cy="{ball["y"]:.0f}" '
-                f'r="{ball["r"]:.0f}" fill="none" stroke="#5fd08a" '
-                'stroke-width="3"/>'
-            )
-
-    except (KeyError, TypeError, ValueError):
-        pass  # a newer Birdy that words this differently
-
-    return '<svg viewBox="0 0 640 400">' + "".join(shapes) + "</svg>"
-
-
 class _Section:
     """One client's view of the Birdy."""
 
@@ -67,7 +33,8 @@ class _Section:
         self.shown = None       # address the widgets were built for
         self.misses = 0
         self.polls = 0
-        self.ltr = True
+        self.camera = None      # the last known /settings
+        self.setup = None       # the open setup dialog
         self.putts = None
         self.overlay = None
 
@@ -124,11 +91,7 @@ class _Section:
             self.status = ui.label("Connecting...").classes("text-body2")
 
         with ui.element("div").classes("of-birdy w-full"):
-            with ui.element("div").classes("of-birdy-view"):
-                ui.element("canvas").props(
-                    f'id=of-birdy-picture data-address="{self.shown}"'
-                )
-                self.drawing = ui.html("", sanitize=False)
+            _canvas, self.drawing = birdy_setup.picture()
 
             with ui.column().classes("gap-1"):
                 self.message = ui.label("").classes("of-birdy-message")
@@ -140,12 +103,12 @@ class _Section:
             "display: grid; grid-template-columns: 1fr 1fr; gap: 8px"
         ):
             ui.button(
-                "SET UP CAMERA & AIM", icon="tune", on_click=self.open_page,
+                "SET UP BALL, AIM, CAMERA", icon="tune",
+                on_click=self.open_setup,
             ).props("color=primary").classes("of-md-btn w-full")
 
             ui.button(
-                "FIND BALL AGAIN", icon="sports_golf",
-                on_click=self.find_ball,
+                "LAST PUTT", icon="timeline", on_click=self.open_putt,
             ).classes("of-md-btn w-full")
 
             ui.button(
@@ -179,8 +142,9 @@ class _Section:
 
         try:
             if self.polls % SETTINGS_EVERY == 0:
-                answer = await asyncio.to_thread(birdy.camera_settings, target)
-                self.ltr = bool(answer["ltr"])
+                self.camera = await asyncio.to_thread(
+                    birdy.camera_settings, target,
+                )
 
             state = await asyncio.to_thread(birdy.state, target)
 
@@ -204,6 +168,9 @@ class _Section:
         self._show(state)
 
     def _show_lost(self):
+        if self.setup:
+            self.setup.lost()
+
         self.dot.classes(remove="of-dot-on")
         self.status.set_text(f"No answer from {self.shown}")
         self.message.classes(remove="of-birdy-ready")
@@ -228,7 +195,11 @@ class _Section:
             remove="" if ready else "of-birdy-ready",
         )
 
-        overlay = _overlay(state, self.ltr)
+        if self.setup:
+            self.setup.show(state, text, ready)
+            self.camera = self.setup.camera
+
+        overlay = birdy_draw.picture_overlay(state, self.camera["ltr"])
 
         if overlay != self.overlay:
             self.overlay = overlay
@@ -270,35 +241,61 @@ class _Section:
     # Actions
     # ------------------------------------------------------------
 
-    async def find_ball(self):
-        try:
-            await asyncio.to_thread(birdy.find_ball, self.shown)
-
-        except birdy.BirdyError:
-            notify("Birdy did not answer.", type="negative")
-
     def remove(self):
         birdy.save_address("")
         self.rebuild()
 
-    async def open_page(self):
-        """The Birdy's own page, which has every setting it knows."""
+    async def open_setup(self):
+        if self.camera is None or self.misses:
+            notify("Birdy is not answering yet.", type="warning")
+            return
+
+        if self.setup:
+            return
 
         with self.dialogs:
-            dialog = ui.dialog().props("maximized")
+            self.setup = birdy_setup.SetupDialog(self.shown, self.camera)
 
-        with dialog, ui.card().classes("of-birdy-page no-wrap"):
-            with ui.row().classes("w-full items-center no-wrap"):
-                ui.label("Birdy's own page").classes(
-                    "of-section text-subtitle1 font-bold flex-grow q-pl-sm"
+        try:
+            await self.setup.run()
+        finally:
+            self.setup = None
+
+    async def open_putt(self):
+        """The last putt from overhead, and the ball's positions."""
+
+        if not self.putts:
+            notify("No putts yet.", type="info")
+            return
+
+        putt = self.putts[0]
+        speed, lines = birdy.describe_putt(putt)
+        drawing = birdy_draw.overhead(putt)
+
+        with self.dialogs:
+            dialog = ui.dialog()
+
+        with dialog, ui.card().classes("of-birdy-putt no-wrap"):
+            with ui.row().classes("w-full items-center no-wrap gap-2"):
+                ui.label(" · ".join([speed, *filter(None, lines)])).classes(
+                    "text-body2 font-bold flex-grow"
                 )
                 ui.button(
                     "CLOSE", icon="close", on_click=dialog.close,
                 ).props("flat").classes("of-md-btn")
 
-            ui.element("iframe").props(
-                f'src="http://{self.shown}/" title="Birdy"'
-            )
+            if drawing:
+                ui.html(drawing, sanitize=False).classes("w-full")
+                ui.label(
+                    "Solid: seen by Birdy. Dashed: an estimate for a flat, "
+                    "straight roll. Sideways is stretched."
+                ).classes("text-caption opacity-60")
+
+            if isinstance(putt.get("id"), int):
+                ui.element("img").props(
+                    f'src="/of-birdy/strobe.jpg?putt={putt["id"]}" '
+                    'alt="" onerror="this.remove()"'
+                ).classes("w-full")
 
         await dialog
         dialog.delete()

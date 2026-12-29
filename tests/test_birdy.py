@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from openflight_manager import birdy, birdy_ui, profiles
+from openflight_manager import birdy, birdy_draw, profiles
 
 
 @pytest.fixture
@@ -142,11 +142,53 @@ def test_describe_putt():
 
 
 def test_overlay_survives_an_unknown_answer():
-    assert "<circle" in birdy_ui._overlay(
-        {"ball": {"x": 100, "y": 250, "r": 17}}, True,
-    )
-    assert "<circle" not in birdy_ui._overlay({"ball": {"x": "<b>"}}, True)
-    assert "<line" not in birdy_ui._overlay({"aim": {"a": 1, "b": 2}}, False)
+    draw = birdy_draw.picture_overlay
+
+    assert "<circle" in draw({"ball": {"x": 100, "y": 250, "r": 17}}, True)
+    assert "<circle" not in draw({"ball": {"x": "<b>"}}, True)
+    assert "<line" not in draw({"aim": {"a": 1, "b": 2}}, False)
+    assert "<polygon" in draw({}, True, [[1, 1], [9, 1], [9, 9], [1, 9]])
+
+
+def test_overhead_needs_a_path():
+    putt = {"path": [[0, 0], [2.1, 0.5]], "ft": 8, "roll_ft": 5.3,
+            "end_deg": 1.2}
+
+    assert "<polyline" in birdy_draw.overhead(putt)
+    assert birdy_draw.overhead({"mph": 3}) == ""
+    assert birdy_draw.overhead({**putt, "path": []}) == ""
+    assert birdy_draw.overhead({**putt, "roll_ft": None}) == ""
+
+
+def test_change_settings_sends_the_whole_set(device):
+    device.answers["/settings"] = BIRDY_SETTINGS
+    birdy.change_settings(device.target, ltr=False)
+    assert device.posts[0][1] == {**BIRDY_SETTINGS, "ltr": False}
+
+
+def test_aim_passes_on_why_birdy_refused(device):
+    device.answers["/aim"] = {"ok": True}
+    assert birdy.aim(device.target, "begin") is None
+
+    device.answers["/aim"] = {"ok": False, "why": "I can't see the marker."}
+    assert birdy.aim(device.target, "marker") == "I can't see the marker."
+    assert [body for _kind, body in device.posts] == [
+        {"step": "begin"}, {"step": "marker"},
+    ]
+
+
+def test_placement_checks():
+    def failed(ball, ltr=True, light=None):
+        return [name for ok, name, _value, _advice
+                in birdy.placement(ball, ltr, light) if not ok]
+
+    good = {"x": 128, "y": 240, "r": 17}
+    assert failed(good, light={"mean": 150, "hot": 0}) == []
+    assert failed(good, ltr=False) == ["Ball position"]
+    assert failed({**good, "r": 30}) == ["Distance"]
+    assert failed({**good, "y": 100}) == ["Height"]
+    assert failed(good, light={"mean": 40, "hot": 0}) == ["Light"]
+    assert failed(good, light={"mean": 150, "hot": 0.2}) == ["Light"]
 
 
 def test_the_address_stays_with_the_rig(fresh_settings):
