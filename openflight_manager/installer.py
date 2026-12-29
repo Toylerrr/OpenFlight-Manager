@@ -300,6 +300,49 @@ async def install_openflight():
 # Updating
 # ============================================================
 
+# Setup runs `npm install`, which rewrites this tracked file on the
+# rig. Git then refuses every update that also changes it.
+_NPM_LOCK_FILE = "ui/package-lock.json"
+_NPM_PACKAGE_FILE = "ui/package.json"
+
+
+async def _changed_from_head(path):
+    """Whether a tracked file differs from the checked-out commit."""
+
+    # `git diff --quiet` exits 1 for changes; other codes are errors.
+    result = await asyncio.to_thread(
+        subprocess.run,
+        ["git", "diff", "--quiet", "HEAD", "--", path],
+        cwd=SOURCE,
+        env=execution.child_environment(),
+        capture_output=True,
+        check=False,
+    )
+    return result.returncode == 1
+
+
+async def discard_npm_lock_changes():
+    """Restore the lock file npm rewrote, so git can update it.
+
+    If package.json was edited too, someone changed the packages by
+    hand. Both files are then left alone.
+    """
+
+    if not await _changed_from_head(_NPM_LOCK_FILE):
+        return
+
+    if await _changed_from_head(_NPM_PACKAGE_FILE):
+        log(f"Keeping {_NPM_LOCK_FILE}: {_NPM_PACKAGE_FILE} was "
+            "edited too.")
+        return
+
+    log(f"Restoring {_NPM_LOCK_FILE}, which npm changed during setup.")
+    await execution.run_command(
+        ["git", "checkout", "HEAD", "--", _NPM_LOCK_FILE],
+        cwd=SOURCE,
+    )
+
+
 async def update_openflight():
     """Update OpenFlight using a safe Git fast-forward."""
 
@@ -388,6 +431,8 @@ async def update_openflight():
                type="negative")
         dashboard.refresh_status()
         return
+
+    await discard_npm_lock_changes()
 
     # Switch branches if necessary.
     current_branch = (
