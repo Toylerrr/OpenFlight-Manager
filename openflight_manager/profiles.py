@@ -34,6 +34,7 @@ from .logs import log, notify
 PROFILE_EXCLUDED_KEYS = (
     "branch", "web_port", "openflight_repo", "manager_repo",
     "update_channel", "show_logs", "active_profile",
+    "birdy_address",
 )
 
 def _profile_path(name):
@@ -781,6 +782,7 @@ async def import_settings_file():
     cleaned["update_channel"] = settings.get("update_channel", "stable")
     cleaned["show_logs"] = bool(settings.get("show_logs", False))
     cleaned["active_profile"] = str(settings.get("active_profile") or "")
+    cleaned["birdy_address"] = str(settings.get("birdy_address") or "")
 
     changes = transfer.settings_diff_lines(cleaned)
 

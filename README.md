@@ -119,6 +119,7 @@ Settings uses a section rail on the left. Each section opens on its own page, an
 | **IWR6843** | Angle radar and self-trigger flags |
 | **Camera** | High-speed camera capture flags |
 | **Inclinometer** | LIS3DH on/off and zero offset, read the sensor and calibrate |
+| **Birdy** | Find and use a [Birdy](#birdy) side camera |
 | **Hardware** | Checks for the OPS243, battery (UPS), camera driver and IWR6843, plus a camera exposure reset |
 | **Advanced** | Every other OpenFlight flag, grouped, plus additional CLI arguments |
 | **Backup & share** | Transfer settings by QR code, or export and import a JSON file |
@@ -144,6 +145,18 @@ For places without Wi-Fi, such as a driving range, the Pi can make its own netwo
 - On the hotspot, the Pi's address is always `10.42.0.1`. There is no internet unless a network cable is plugged in.
 
 **CHANGE** edits the name and password or removes the hotspot, including everything it installed: a NetworkManager profile, `openflight-hotspot.service`, `/etc/openflight-hotspot.conf` and `/usr/local/lib/openflight/hotspot-watch.sh`.
+
+### Birdy
+
+[OpenFlight Birdy](https://github.com/toylerrr/openflight-birdy) is a small wireless camera that sits beside the ball and reads putts. Put it on the same network as the Pi and tap **FIND BIRDY** under Settings → Birdy, or type its address.
+
+![Birdy](docs/screenshots/settings-birdy.png)
+
+- The section shows Birdy's live picture, what it is waiting for, and the speed, direction and estimated roll of the last putts.
+- **SET UP CAMERA & AIM** opens Birdy's own page for the aim, brightness and other camera settings.
+- Birdy's camera is only used while this section is open. It goes back to sleep by itself some time after you leave.
+- Birdy works on its own and doesn't need the Manager. Its putts are not sent to OpenFlight yet.
+- The search looks for Birdy on port 8080 of every address on the Pi's own networks (at most 254 per network). The address found stays with this rig and is not part of profiles.
 
 ### Profiles
 
@@ -185,7 +198,7 @@ Everything runs locally on the Raspberry Pi. An internet connection is only need
 | `page`, `tab_*` | The UI: `page.build_ui` builds the header and calls one builder per tab and settings section |
 | `wizard` | The first-run `SetupWizard` |
 | `installer`, `dependencies`, `self_update`, `autostart` | Installing and updating OpenFlight and the manager |
-| `ops243`, `ops243_wizard`, `iwr6843`, `camera_driver`, `power`, `geekworm`, `system_checks`, `system_settings`, `hotspot`, `hotspot_ui` | Hardware checks and Pi system settings |
+| `ops243`, `ops243_wizard`, `iwr6843`, `camera_driver`, `power`, `geekworm`, `system_checks`, `system_settings`, `hotspot`, `hotspot_ui`, `birdy`, `birdy_ui` | Hardware checks, Pi system settings and the Birdy side camera |
 | `launcher`, `profiles`, `transfer`, `cloud`, `cast`, `cast_ui`, `routes`, `main` | Running OpenFlight, profiles, import/export, cloud, casting to a TV, HTTP routes, startup |
 | `assets/` | CSS, JavaScript and the probe scripts run inside OpenFlight's venv, plus the hotspot's setup and background scripts |
 

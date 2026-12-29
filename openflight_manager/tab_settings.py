@@ -5,7 +5,7 @@ import asyncio
 from nicegui import ui
 
 from . import (
-    tab_settings_developer, tab_settings_system, autostart, dashboard,
+    birdy_ui, tab_settings_developer, tab_settings_system, autostart, dashboard,
     dependencies, iwr6843, power, profiles, serial_ports, settings_ui,
     shared, transfer, wizard,
 )
@@ -589,6 +589,7 @@ def build(settings_tab, tabs, dashboard_tab, logs_tab):
                 st_iwr = ui.tab("IWR6843", icon="radar")
                 st_camera = ui.tab("Camera", icon="videocam")
                 st_incl = ui.tab("Inclinometer", icon="screen_rotation")
+                st_birdy = ui.tab("Birdy", icon="linked_camera")
                 st_checks = ui.tab("Hardware", icon="build")
                 st_advanced = ui.tab("Advanced", icon="tune")
                 st_backup = ui.tab("Backup & share", icon="swap_horiz")
@@ -627,6 +628,9 @@ def build(settings_tab, tabs, dashboard_tab, logs_tab):
 
                 with ui.tab_panel(st_incl):
                     _inclinometer_section()
+
+                with ui.tab_panel(st_birdy):
+                    birdy_ui.build(tabs, settings_rail)
 
                 with ui.tab_panel(st_checks):
                     _hardware_checks_section()

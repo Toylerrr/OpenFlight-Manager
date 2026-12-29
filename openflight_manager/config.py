@@ -59,6 +59,9 @@ DEFAULT_SETTINGS = {
     # Name of the profile last applied or saved, shown on the
     # Dashboard. Per rig, so profiles and imports never carry it.
     "active_profile": "",
+    # "host:port" of this rig's Birdy side camera, blank for none. Per
+    # rig as well.
+    "birdy_address": "",
     # The OpenFlight kiosk defaults its own UI to 8080; the
     # Control Center sits alongside it on 8081 to avoid the clash.
     "web_port": 8081,
