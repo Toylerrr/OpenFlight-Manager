@@ -95,15 +95,13 @@ def test_own_networks(monkeypatch):
 
     links = [link("lo", "127.0.0.1", 8), link("docker0", "172.17.0.1", 16),
              link("wlan0", "10.1.2.3", 16), {"ifname": "eth0"}]
-    monkeypatch.setattr(
-        birdy, "_run_quiet", lambda *_args: (True, json.dumps(links)),
-    )
+    monkeypatch.setattr(birdy, "_ip_addresses", lambda: json.dumps(links))
 
     assert birdy.own_networks() == [
         (ipaddress.ip_address("10.1.2.3"), ipaddress.ip_network("10.1.2.0/24")),
     ]
 
-    monkeypatch.setattr(birdy, "_run_quiet", lambda *_args: (False, "no ip"))
+    monkeypatch.setattr(birdy, "_ip_addresses", lambda: "")
     assert birdy.own_networks() == []
 
 
@@ -118,6 +116,7 @@ def test_find_skips_this_pi_and_prefers_the_name(monkeypatch):
     monkeypatch.setattr(birdy, "_named_hosts", lambda: {
         "10.0.0.20": "openflight-birdy.local",
     })
+    monkeypatch.setattr(birdy, "_announced", lambda: {"10.0.0.9"})
     monkeypatch.setattr(birdy, "own_networks", lambda: [
         (ipaddress.ip_address("10.0.0.5"), ipaddress.ip_network("10.0.0.0/24")),
     ])

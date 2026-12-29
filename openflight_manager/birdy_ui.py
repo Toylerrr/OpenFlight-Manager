@@ -4,7 +4,7 @@ import asyncio
 
 from nicegui import ui
 
-from . import birdy, birdy_draw, birdy_setup
+from . import birdy, birdy_admin, birdy_admin_ui, birdy_draw, birdy_setup
 from .logs import notify
 
 
@@ -14,6 +14,9 @@ MISSES = 3
 
 # Polls between reads of /settings.
 SETTINGS_EVERY = 10
+
+# Failed polls between searches for a paired Birdy that moved.
+SEARCH_EVERY = 20
 
 
 def build(tabs, rail):
@@ -80,9 +83,8 @@ class _Section:
         ).props("color=primary").classes("of-md-btn w-full")
 
         ui.label(
-            "Without a Wi-Fi it knows, a Birdy makes its own network called "
-            "Birdy, if that was set up on it. Join it under Settings → "
-            "System, then search again."
+            "A new Birdy that isn't on your Wi-Fi yet makes its own network "
+            "called Birdy. FIND BIRDY can set it up over that."
         ).classes("text-caption opacity-60")
 
     def _build_live(self):
@@ -117,7 +119,8 @@ class _Section:
             ).props("outline").classes("of-md-btn w-full")
 
             ui.button(
-                "REMOVE", icon="link_off", on_click=self.remove,
+                "WI-FI & DEVICE", icon="settings_remote",
+                on_click=self.open_device,
             ).props("outline").classes("of-md-btn w-full")
 
         ui.label(
@@ -161,11 +164,31 @@ class _Section:
             if self.misses >= MISSES:
                 self._show_lost()
 
+            if self.misses % SEARCH_EVERY == MISSES:
+                await self._search_moved(target)
+
             return
 
         self.misses = 0
         self.polls += 1
+
+        if self.polls == 1:
+            await asyncio.to_thread(birdy_admin.note_address, None, target)
         self._show(state)
+
+    async def _search_moved(self, target):
+        """A paired Birdy can prove who it is, so follow it."""
+
+        birdy_id = birdy_admin.paired_at(target)
+
+        if not birdy_id:
+            return
+
+        found = await asyncio.to_thread(birdy_admin.find_again, birdy_id)
+
+        if found and found != target and birdy.address() == target:
+            birdy.save_address(found)
+            birdy_admin.note_address(birdy_id, found)
 
     def _show_lost(self):
         if self.setup:
@@ -260,6 +283,12 @@ class _Section:
             await self.setup.run()
         finally:
             self.setup = None
+
+    async def open_device(self):
+        with self.dialogs:
+            dialog = birdy_admin_ui.DeviceDialog(self.shown, self.remove)
+
+        await dialog.run()
 
     async def open_putt(self):
         """The last putt from overhead, and the ball's positions."""
@@ -381,8 +410,18 @@ class _Section:
                     "outline"
                 ).classes("of-md-btn")
 
+            async def new_birdy():
+                dialog.close()
+
+                with self.dialogs:
+                    await birdy_admin_ui.set_up_new(use)
+
             problem = ui.label("").classes("text-caption")
             results = ui.column().classes("of-swap-list gap-0")
+
+            ui.button(
+                "NOT ON YOUR WI-FI YET?", icon="wifi_find", on_click=new_birdy,
+            ).props("outline").classes("of-md-btn w-full")
 
             with ui.row().classes("w-full no-wrap"):
                 again = ui.button(
