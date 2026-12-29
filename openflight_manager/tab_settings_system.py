@@ -218,8 +218,10 @@ def build():
                 return
 
             _safe_set(system_ui["wifi_label"], f"Connecting to {ssid}...")
-            await birdy_admin.before_wifi(ssid, secret, network["secure"])
-            ok, message = await system_settings.wifi_connect(ssid, secret, saved=known)
+            ok, message = await birdy_admin.join_wifi(
+                ssid, secret, network["secure"], known,
+                lambda text: _safe_set(system_ui["wifi_label"], text),
+            )
             notify(message, type="positive" if ok else "warning")
 
         secret = None

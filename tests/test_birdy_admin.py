@@ -227,36 +227,162 @@ def test_birdy_follows_to_the_hotspot(device, monkeypatch):
     ]
 
 
-def test_birdy_follows_only_from_the_same_wifi(device, monkeypatch):
+class Radio:
+    """This Pi's Wi-Fi: which connection is up, and what was done."""
+
+    def __init__(self, device, monkeypatch, on="home"):
+        self.on, self.steps, self.works = on, [], {"range", "home"}
+        self.reach = {"home", hotspot.UUID}  # where the Birdy answers
+        names = {"home": "Home", "range": "Range"}
+        ask = birdy_admin.Admin.ask
+
+        def run(command, _timeout):
+            return True, self.on or ""
+
+        async def nmcli(command, _why):
+            self.steps.append(f"up {command[-1]}")
+            if command[-1] in self.works | {hotspot.UUID}:
+                self.on = command[-1]
+                return True, ""
+            return False, ""
+
+        async def connect(ssid, _password=None, saved=False):
+            self.steps.append(f"connect {ssid}")
+            self.on = "range" if "range" in self.works else None
+            return (True, "Connected.") if self.on else (False, "Wrong?")
+
+        def reachable(admin, *args, **kwargs):
+            if self.on not in self.reach:
+                raise birdy_admin.AdminError("no_answer", "")
+            return ask(admin, *args, **kwargs)
+
+        async def quick(_seconds):
+            pass
+
+        async def details(ask=False):
+            return "Range", "saved password"
+
+        monkeypatch.setattr(system_settings, "_run_quiet", run)
+        monkeypatch.setattr(system_settings, "wifi_connect", connect)
+        monkeypatch.setattr(system_settings, "wifi_status",
+                            lambda: {"ssid": names.get(self.on)})
+        monkeypatch.setattr(hotspot, "_nmcli", nmcli)
+        monkeypatch.setattr(hotspot, "active", lambda: self.on == hotspot.UUID)
+        monkeypatch.setattr(hotspot, "_active_wifi_uuid",
+                            lambda: self.on if self.on in names else None)
+        monkeypatch.setattr(birdy_admin.Admin, "ask", reachable)
+        monkeypatch.setattr(birdy_admin, "wifi_details", details)
+        monkeypatch.setattr(birdy_admin.asyncio, "sleep", quick)
+
+    def join(self, password="range password", saved=False):
+        return asyncio.run(
+            birdy_admin.join_wifi("Range", password, True, saved))
+
+
+def changes(device):
+    return [call for call in device.calls if not call[0].startswith("system")]
+
+
+def test_birdy_follows_to_a_wifi_that_works(device, monkeypatch):
     paired(device)
-    here = {"ssid": "Home"}
-    monkeypatch.setattr(system_settings, "wifi_status", lambda: here)
+    radio = Radio(device, monkeypatch)
 
-    asyncio.run(birdy_admin.before_wifi("Range", "range password", True))
-    assert [name for name, _body in device.calls] == ["wifi/save", "wifi/join"]
+    assert radio.join() == (True, "Connected.")
+    assert radio.steps == ["connect Range", "up home", "up range"]
+    assert changes(device) == [
+        ("wifi/save", {"ssid": "Range", "password": "range password"}),
+        ("wifi/join", {"ssid": "Range", "wait_s": 0}),
+    ]
 
-    device.calls.clear()
-    here["ssid"] = None
-    asyncio.run(birdy_admin.before_wifi("Range", "range password", True))
-    assert [name for name, _body in device.calls] == ["wifi/save"]
 
-    # Saved on this Pi but unknown to the Birdy: refused, never raised.
-    device.calls.clear()
-    here["ssid"] = "Home"
-    asyncio.run(birdy_admin.before_wifi("Office", None, True))
-    assert [name for name, _body in device.calls] == ["wifi/join"]
+def test_a_saved_wifi_is_passed_on_with_its_password(device, monkeypatch):
+    paired(device)
+    radio = Radio(device, monkeypatch)
+    radio.reach.add("range")  # two names of one router
+
+    assert radio.join(None, saved=True)[0]
+    assert radio.steps == ["connect Range"]
+    assert device.networks["Range"] == "saved password"
+
+
+def test_birdy_stays_when_this_pi_fails(device, monkeypatch):
+    paired(device)
+    device.networks["Range"] = "good password"
+    radio = Radio(device, monkeypatch)
+    radio.works.discard("range")
+
+    assert radio.join("mistyped") == (False, "Wrong?")
+    assert radio.on == "home"
+    assert changes(device) == []
+    assert device.networks["Range"] == "good password"
+
+
+def test_failing_to_return_says_where_birdy_went(device, monkeypatch):
+    paired(device)
+    radio = Radio(device, monkeypatch)
+    nmcli = hotspot._nmcli
+
+    async def once(command, why):
+        if command[-1] == "range":
+            return False, ""
+        return await nmcli(command, why)
+
+    monkeypatch.setattr(hotspot, "_nmcli", once)
+    ok, message = radio.join()
+    assert not ok and "Birdy has moved there" in message
+
+
+def test_leaving_the_hotspot(device, monkeypatch):
+    paired(device)
+    radio = Radio(device, monkeypatch, on=hotspot.UUID)
+
+    assert radio.join()[0]
+    assert radio.steps == ["connect Range"]
+    assert device.networks["Range"] == "range password"
+
+
+def test_leaving_the_hotspot_fails(device, monkeypatch):
+    paired(device)
+    radio = Radio(device, monkeypatch, on=hotspot.UUID)
+    radio.works.discard("range")
+
+    assert not radio.join("mistyped")[0]
+    assert radio.on == hotspot.UUID
+    assert "Range" not in device.networks
+
+    # One the Birdy already knew is never touched.
+    device.networks["Range"] = "good password"
+    assert not radio.join("mistyped")[0]
+    assert device.networks["Range"] == "good password"
+
+
+def test_birdy_on_another_network_is_left_alone(device, monkeypatch):
+    paired(device)
+    device.wifi["ssid"] = None
+    radio = Radio(device, monkeypatch)
+
+    assert radio.join()[0]
+    assert radio.steps == ["connect Range"]
+    assert changes(device) == []
 
 
 def test_changes_go_ahead_without_a_birdy(device, monkeypatch):
+    async def connect(*_args, **_kwargs):
+        return True, "Connected."
+
+    monkeypatch.setattr(system_settings, "wifi_connect", connect)
+    monkeypatch.setattr(birdy, "find", lambda: [])
+    join = birdy_admin.join_wifi
+
     # Not paired: nothing is asked.
-    asyncio.run(birdy_admin.before_wifi("Range", "range password", True))
+    assert asyncio.run(join("Range", "password", True, False))[0]
     asyncio.run(birdy_admin.before_hotspot())
     assert device.calls == []
 
     # Paired, but switched off.
     paired(device)
     monkeypatch.setattr(birdy, "address", lambda: "127.0.0.1:1")
-    asyncio.run(birdy_admin.before_wifi("Range", "range password", True))
+    assert asyncio.run(join("Range", "password", True, False))[0]
     assert device.calls == []
 
 

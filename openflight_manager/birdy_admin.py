@@ -432,9 +432,10 @@ async def share_networks(admin):
 # Bringing the Birdy along when this Pi changes networks
 # ============================================================
 #
-# Called before the change, while the Birdy can still be reached. They
-# never raise and never hold the change up for long: without a Birdy
-# there is nothing to do, and one that stays behind can be found again.
+# These never raise and never stop the change: without a Birdy there is
+# nothing to do, and one that stays behind can be found again. The
+# hotspot ones come before the change: the Birdy stays where it is until
+# the hotspot appears.
 
 async def before_hotspot():
     """The hotspot is about to start: the Birdy should follow."""
@@ -476,31 +477,170 @@ async def before_hotspot_change(ssid, password, active):
     except AdminError as error:
         log(f"Birdy: could not be told about the hotspot: {error}")
 
-async def before_wifi(ssid, password, secure):
-    """This Pi is about to join ssid. password is None if it is saved."""
+async def join_wifi(ssid, password, secure, saved, say=lambda _text: None):
+    """Join a network with this Pi and bring a paired Birdy along.
+
+    The Birdy hears about it only once this Pi has been on the network,
+    so a wrong password or a network that doesn't work never moves it
+    or replaces a password it has. Returns (ok, message) like
+    system_settings.wifi_connect.
+    """
+
+    def connect():
+        return system_settings.wifi_connect(ssid, password, saved=saved)
 
     admin = await asyncio.to_thread(current)
 
     if admin is None:
-        return
+        return await connect()
+
+    if await asyncio.to_thread(hotspot.active):
+        return await _join_from_hotspot(admin, ssid, password, secure, connect)
 
     try:
-        if password or not secure:
+        wifi = await asyncio.to_thread(admin.ask, "wifi")
+
+    except AdminError:
+        wifi = {}
+
+    here = (await asyncio.to_thread(system_settings.wifi_status))["ssid"]
+    previous = await asyncio.to_thread(hotspot._active_wifi_uuid)
+
+    # With a cable on either side, the Birdy may be fine where it is.
+    together = bool(here and previous and wifi.get("ssid") == here)
+
+    if not together:
+        return await connect()
+
+    hotspot.hold()
+    ok, message = await connect()
+
+    if not ok:
+        await _back_to(previous)
+        return ok, message
+
+    current_uuid = await asyncio.to_thread(hotspot._active_wifi_uuid)
+
+    if current_uuid == previous:
+        return ok, message
+
+    if secure and not password:
+        details = await wifi_details()
+        password = details[1] if details and details[0] == ssid else None
+
+    # The other name of the same router, or a cable: no need to go back.
+    if await _tell(admin, ssid, password, secure, tries=1):
+        return ok, message
+
+    say("Going back for Birdy...")
+    told = await _back_to(previous) \
+        and await _tell(admin, ssid, password, secure, tries=5)
+    say(f"Connecting to {ssid} again...")
+
+    for _attempt in range(3):
+        if await _back_to(current_uuid):
+            return True, message if told else (
+                f"{message} Birdy could not be told and is still on {here}."
+            )
+
+        await asyncio.sleep(2)
+
+    return False, (
+        f"Could not get back on {ssid}."
+        + (" Birdy has moved there, so try it again." if told else "")
+    )
+
+async def _tell(admin, ssid, password, secure, tries):
+    """Send the Birdy to a network known to work. True if it is going."""
+
+    for attempt in range(tries):
+        if attempt:
+            await asyncio.sleep(2)
+
+        try:
+            await asyncio.to_thread(admin.ask, "wifi", None, 3)
+
+        except AdminError:
+            continue
+
+        try:
+            if password or not secure:
+                await asyncio.to_thread(
+                    admin.save_network, ssid, password or None,
+                )
+
+            await asyncio.to_thread(admin.join, ssid)
+            log(f"Birdy: told to follow to {ssid}.")
+            return True
+
+        except AdminError as error:
+            log(f"Birdy: could not be told about {ssid}: {error}")
+            return False
+
+    return False
+
+async def _back_to(uuid):
+    """Be on a saved connection, switching only if needed."""
+
+    ok, active = await asyncio.to_thread(
+        system_settings._run_quiet,
+        ["nmcli", "-t", "-f", "UUID", "connection", "show", "--active"], 10,
+    )
+
+    if ok and uuid in active.split():
+        return True
+
+    ok, _out = await hotspot._nmcli(
+        ["nmcli", "-w", "45", "connection", "up", "uuid", uuid],
+        "Switching Wi-Fi needs sudo.",
+    )
+
+    return bool(ok)
+
+async def _join_from_hotspot(admin, ssid, password, secure, connect):
+    """Leave the hotspot for a Wi-Fi network.
+
+    The Birdy loses the hotspot then and looks for a network it knows
+    by itself, so it only has to know this one. A password it already
+    has stays; one added for this is taken back if this Pi fails.
+    """
+
+    added = False
+
+    try:
+        wifi = await asyncio.to_thread(admin.ask, "wifi")
+        known = {entry.get("ssid") for entry in wifi.get("networks") or []}
+
+        if ssid not in known and (password or not secure):
             await asyncio.to_thread(
                 admin.save_network, ssid, password or None,
             )
-
-        wifi = await asyncio.to_thread(admin.ask, "wifi")
-        here = (await asyncio.to_thread(system_settings.wifi_status))["ssid"]
-
-        # Only when they are on the same Wi-Fi: with a cable on either
-        # side, the Birdy may be fine where it is.
-        if here and wifi.get("ssid") == here:
-            await asyncio.to_thread(admin.join, ssid)
-            log(f"Birdy: told to follow to {ssid}.")
+            added = True
 
     except AdminError as error:
         log(f"Birdy: could not be told about {ssid}: {error}")
+
+    ok, message = await connect()
+
+    if ok:
+        return ok, message
+
+    # The Birdy is waiting for the hotspot too.
+    if await _back_to(hotspot.UUID) and added:
+        for _attempt in range(10):
+            try:
+                await asyncio.to_thread(
+                    admin.ask, "wifi/forget", {"ssid": ssid}, 3,
+                )
+                break
+
+            except AdminError:
+                await asyncio.sleep(2)
+
+        else:
+            log(f"Birdy: may still have {ssid} saved.")
+
+    return ok, message
 
 # ============================================================
 # A new Birdy, over its own Wi-Fi
