@@ -286,6 +286,9 @@ TAB_SCROLL_JS = asset_text("js/tab-scroll.js")
 # the wide scrollbar.
 TOUCH_SCROLL_JS = asset_text("js/touch-scroll.js")
 
+# The live picture under Settings > Birdy.
+BIRDY_JS = asset_text("js/birdy.js")
+
 KEYBOARD_JS = asset_text("js/keyboard.js")
 
 startup_notes_shown = False
@@ -298,6 +301,7 @@ async def inject_client_scripts():
     ui.run_javascript(TOUCH_SCROLL_JS)
     ui.run_javascript(KEYBOARD_JS)
     ui.run_javascript(TAB_SCROLL_JS)
+    ui.run_javascript(BIRDY_JS)
     ui.run_javascript(sessions_viewer.SESSIONS_JS)
 
     # Recovery notes (damaged settings restored from the backup, an

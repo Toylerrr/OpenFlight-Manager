@@ -4,7 +4,7 @@ import asyncio
 
 from nicegui import app, ui
 
-from . import camera_driver, cloud, hotspot, hotspot_ui, system_settings
+from . import birdy_admin, camera_driver, cloud, hotspot, hotspot_ui, system_settings
 from .paths import APP_STAMP, APP_VERSION
 from .logs import _safe_set, log, notify
 
@@ -218,7 +218,10 @@ def build():
                 return
 
             _safe_set(system_ui["wifi_label"], f"Connecting to {ssid}...")
-            ok, message = await system_settings.wifi_connect(ssid, secret, saved=known)
+            ok, message = await birdy_admin.join_wifi(
+                ssid, secret, network["secure"], known,
+                lambda text: _safe_set(system_ui["wifi_label"], text),
+            )
             notify(message, type="positive" if ok else "warning")
 
         secret = None

@@ -4,7 +4,7 @@ import asyncio
 
 from nicegui import ui
 
-from . import cloud, hotspot, system_settings, transfer
+from . import birdy_admin, cloud, hotspot, system_settings, transfer
 from .logs import _safe_set, log, notify
 
 
@@ -136,7 +136,11 @@ def build(refresh_wifi):
             ):
                 return
 
-            await run("Starting the hotspot...", hotspot.start())
+            async def start():
+                await birdy_admin.before_hotspot()
+                return await hotspot.start()
+
+            await run("Starting the hotspot...", start())
 
         await refresh()
         await refresh_wifi(scan=not state["active"])
@@ -249,11 +253,24 @@ def build(refresh_wifi):
         choice = await dialog
 
         if choice == "save":
-            await run(
-                "Setting up the hotspot...",
-                hotspot.save(name.value.strip(), secret.value,
-                             state["auto"] if ready else True),
-            )
+            async def save():
+                await birdy_admin.before_hotspot_change(
+                    name.value.strip(), secret.value, state["active"],
+                )
+                ok, message = await hotspot.save(
+                    name.value.strip(), secret.value,
+                    state["auto"] if ready else True,
+                )
+
+                # Nothing changed after all: the Birdy needs the old one.
+                if not ok and ready:
+                    await birdy_admin.before_hotspot_change(
+                        state["ssid"], current, state["active"],
+                    )
+
+                return ok, message
+
+            await run("Setting up the hotspot...", save())
 
         elif choice == "remove":
             if not await cloud.confirm_action("Remove the hotspot?", "REMOVE"):

@@ -546,6 +546,7 @@ async def scan_settings_from_camera():
     cleaned["update_channel"] = settings.get("update_channel", "stable")
     cleaned["show_logs"] = bool(settings.get("show_logs", False))
     cleaned["active_profile"] = str(settings.get("active_profile") or "")
+    cleaned["birdy_address"] = str(settings.get("birdy_address") or "")
 
     settings.clear()
     settings.update(cleaned)
