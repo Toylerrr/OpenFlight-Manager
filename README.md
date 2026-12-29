@@ -159,7 +159,7 @@ For places without Wi-Fi, such as a driving range, the Pi can make its own netwo
 - **LAST PUTT** draws the putt from overhead.
 - **WI-FI & DEVICE** pairs with Birdy, then manages its Wi-Fi, updates, restart and shut down. This needs a Birdy with the device API; the other controls work with older ones too.
 - **FIND BIRDY → NOT ON YOUR WI-FI YET?** sets up a new Birdy over its own Wi-Fi: this Pi joins it for about a minute, hands over your networks and comes back.
-- A paired Birdy follows this Pi. When you turn on the hotspot, change its name or password, or join another Wi-Fi from Settings → System, the Manager tells Birdy first. If its address changes, the Manager finds it again.
+- A paired Birdy follows this Pi. When you turn on the hotspot, change its name or password, or join another Wi-Fi from Settings → System, the Manager tells Birdy first. If its address changes, at home or on the hotspot, the Manager searches for it and recognizes it by its id, so it stays paired.
 - The pairing key is in `~/.openflight/config/birdy-keys.json`, readable only by your user, and never in exports. Wi-Fi passwords go to Birdy encrypted, and only if it shows the certificate seen while pairing.
 - Birdy's camera is only used while this section is open. It goes back to sleep by itself some time after you leave.
 - Birdy also works on its own, from its own page, without the Manager or OpenFlight. Its putts are not sent to OpenFlight yet.

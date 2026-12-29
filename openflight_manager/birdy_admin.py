@@ -293,6 +293,9 @@ def current():
     if not target or not _load():
         return None
 
+    # It may have moved since the Birdy section was last open.
+    target = moved(target) or target
+
     try:
         about = info(target)
         return Admin(target, about["id"]) if about else None
@@ -314,6 +317,31 @@ def find_again(birdy_id):
             return target
 
     return None
+
+def moved(target):
+    """Where the paired Birdy last seen at target is now.
+
+    None if it is still there, isn't paired or can't be found. It goes
+    by the Birdy's id: after a router hands out new addresses, another
+    Birdy may answer at the old one. The search asks every address, so
+    it also works where the network blocks announcements.
+    """
+
+    birdy_id = paired_at(target)
+
+    if birdy_id is None:
+        return None
+
+    try:
+        if (info(target) or {}).get("id") == birdy_id:
+            return None
+
+    except birdy.BirdyError:
+        pass
+
+    found = find_again(birdy_id)
+
+    return found if found != target else None
 
 # ============================================================
 # This Pi's own networks

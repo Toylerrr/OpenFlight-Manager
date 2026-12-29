@@ -9,7 +9,7 @@ import pytest
 from fake_birdy import FakeBirdy, make_certificate
 
 from openflight_manager import (
-    birdy, birdy_admin, hotspot, system_settings,
+    birdy, birdy_admin, birdy_ui, hotspot, system_settings,
 )
 
 
@@ -152,6 +152,49 @@ HOME = {
     "802-11-wireless-security.key-mgmt": "wpa-psk",
     "802-11-wireless-security.psk": "home password",
 }
+
+
+def test_a_paired_birdy_is_followed_by_its_id(device, tmp_path, monkeypatch):
+    birdy_id = birdy_admin.pair(device.target)
+    assert birdy_admin.moved(device.target) is None
+
+    # The router gave its old address to nobody, then to another Birdy.
+    other = FakeBirdy(make_certificate(tmp_path, "other"))
+    other.id = "f" * 16
+
+    # No announcements: only the address search finds anything.
+    monkeypatch.setattr(birdy, "find", lambda: [other.target, device.target])
+
+    try:
+        for old in ("127.0.0.1:9", other.target):
+            birdy_admin.note_address(birdy_id, old)
+            birdy.settings["birdy_address"] = old
+
+            assert birdy_admin.moved(old) == device.target
+            assert birdy_admin.current().ask("system")["version"] == "1.1.0"
+
+        # Not found: the pairing is kept for the next try.
+        monkeypatch.setattr(birdy, "find", lambda: [other.target])
+        assert birdy_admin.moved(other.target) is None
+        assert birdy_admin.pairing(birdy_id)
+
+    finally:
+        other.close()
+
+
+def test_the_section_moves_along(device, monkeypatch):
+    birdy_id = birdy_admin.pair(device.target)
+    old = "127.0.0.1:9"
+    birdy_admin.note_address(birdy_id, old)
+    birdy.settings["birdy_address"] = old
+    monkeypatch.setattr(birdy, "find", lambda: [device.target])
+
+    section = birdy_ui._Section.__new__(birdy_ui._Section)
+
+    assert asyncio.run(section._search_moved(old))
+    assert birdy.address() == device.target
+    assert birdy_admin.paired_at(device.target) == birdy_id
+    assert not asyncio.run(section._search_moved(device.target))
 
 
 def test_wifi_details(monkeypatch):

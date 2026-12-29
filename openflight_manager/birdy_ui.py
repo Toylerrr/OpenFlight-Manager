@@ -34,6 +34,7 @@ class _Section:
         self.tabs = tabs
         self.rail = rail
         self.shown = None       # address the widgets were built for
+        self.picked = None      # address just chosen by hand
         self.misses = 0
         self.polls = 0
         self.camera = None      # the last known /settings
@@ -173,22 +174,30 @@ class _Section:
         self.polls += 1
 
         if self.polls == 1:
-            await asyncio.to_thread(birdy_admin.note_address, None, target)
+            if self.picked == target or not birdy_admin.paired_at(target):
+                await asyncio.to_thread(
+                    birdy_admin.note_address, None, target,
+                )
+                self.picked = None
+
+            elif await self._search_moved(target):
+                return
+
         self._show(state)
 
     async def _search_moved(self, target):
-        """A paired Birdy can prove who it is, so follow it."""
+        """Follow a paired Birdy to its new address. True if it moved."""
 
         birdy_id = birdy_admin.paired_at(target)
+        found = await asyncio.to_thread(birdy_admin.moved, target)
 
-        if not birdy_id:
-            return
+        if not found or birdy.address() != target:
+            return False
 
-        found = await asyncio.to_thread(birdy_admin.find_again, birdy_id)
+        birdy.save_address(found)
+        birdy_admin.note_address(birdy_id, found)
 
-        if found and found != target and birdy.address() == target:
-            birdy.save_address(found)
-            birdy_admin.note_address(birdy_id, found)
+        return True
 
     def _show_lost(self):
         if self.setup:
@@ -338,6 +347,7 @@ class _Section:
             dialog = ui.dialog().props("position=top")
 
         def use(target):
+            self.picked = target
             birdy.save_address(target)
             dialog.close()
             self.rebuild()
