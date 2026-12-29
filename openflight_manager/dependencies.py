@@ -1,17 +1,19 @@
 """OpenFlight dependency install and terminal helpers."""
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
 from pathlib import Path
+from time import monotonic
 
 from nicegui import ui
 
 from . import execution, openflight, profiles, shared
 from .paths import SOURCE
 from .config import settings
-from .shared import flag_controls, log_lines
+from .shared import flag_controls
 from .logs import _safe_set, log, notify
 
 
@@ -225,8 +227,6 @@ async def install_dependencies():
 
     # Blocking modal: the deploy takes minutes and the operator
     # should not touch settings while the rig is mid-deploy.
-    stage = {"text": "Starting the setup script..."}
-
     setup_modal = ui.dialog().props("persistent").style(
         "width: min(90vw, 480px)"
     )
@@ -239,9 +239,16 @@ async def install_dependencies():
             "of-section text-subtitle1 font-bold"
         )
 
-        status = ui.label(stage["text"]).classes(
-            "text-caption"
+        status = ui.label("Starting the setup script...").classes(
+            "text-body2"
         )
+
+        # Newest line of output, on one line so the box keeps its size.
+        detail = ui.label("").classes(
+            "text-caption opacity-60 ellipsis w-full"
+        ).style("min-height: 1.25rem")
+
+        elapsed = ui.label("0:00 elapsed").classes("text-caption")
 
         ui.label(
             "This takes several minutes (Python, Node, UI build, "
@@ -250,25 +257,32 @@ async def install_dependencies():
 
     setup_modal.open()
 
-    async def update_stage():
-        """Mirror the currently running setup stage from the log."""
+    started = monotonic()
 
-        for line in reversed(log_lines[-40:]):
-            matched = setup_stage_from_log(line)
+    def update_elapsed():
+        minutes, seconds = divmod(int(monotonic() - started), 60)
+        _safe_set(elapsed, f"{minutes}:{seconds:02d} elapsed")
 
-            if matched:
-                if stage["text"] != matched:
-                    stage["text"] = matched
-                    _safe_set(status, matched)
+    # npm prints nothing for minutes; the clock shows it is not stuck.
+    elapsed_timer = ui.timer(1.0, update_elapsed)
 
-                break
+    def show_progress(line):
+        stage = setup_stage_from_log(line)
 
-    stage_timer = ui.timer(1.0, update_stage)
+        if stage:
+            _safe_set(status, stage)
+            _safe_set(detail, "")
+            return
+
+        text = setup_detail_from_log(line)
+
+        if text:
+            _safe_set(detail, text)
 
     pending_error = profiles.flush_pending_settings()
 
     if pending_error:
-        stage_timer.active = False
+        elapsed_timer.active = False
         setup_modal.close()
 
         ui.notify(f"Blocked: {pending_error}", type="negative")
@@ -282,9 +296,10 @@ async def install_dependencies():
         ],
         cwd=SOURCE,
         timeout=900,
+        on_line=show_progress,
     )
 
-    stage_timer.active = False
+    elapsed_timer.active = False
     setup_modal.close()
 
     if success:
@@ -300,25 +315,26 @@ async def install_dependencies():
             close_button="Dismiss",
         )
 
+# Lines OpenFlight's setup.sh prints as each part starts.
 _SETUP_STAGES = (
+    ("installing ffmpeg", "Step 1 of 6: Installing FFmpeg..."),
+    ("installing uv", "Step 1 of 6: Installing uv..."),
     ("creating python virtual environment",
-     "Creating the Python environment..."),
+     "Step 2 of 6: Creating the Python environment..."),
     ("installing python dependencies",
-     "Installing Python dependencies (this can take a few minutes)..."),
+     "Step 2 of 6: Installing Python packages..."),
     ("installing development dependencies",
-     "Installing development tools..."),
+     "Step 3 of 6: Installing development tools..."),
     ("installing node.js dependencies",
-     "Installing the web UI packages (npm)..."),
-    ("> openflight-ui@1.0.0 build",
-     "Building the web UI..."),
+     "Step 4 of 6: Installing the web UI packages..."),
+    ("building ui", "Step 5 of 6: Building the web UI..."),
     ("running tests to verify installation",
-     "Verifying the installation (test suite)..."),
-    ("setup complete",
-     "Finishing up..."),
+     "Step 6 of 6: Testing the installation..."),
+    ("setup complete", "Finishing up..."),
 )
 
 def setup_stage_from_log(line):
-    """Match a log line to a human setup stage, or None."""
+    """Match a setup output line to a human setup stage, or None."""
 
     lowered = (line or "").lower()
 
@@ -327,3 +343,17 @@ def setup_stage_from_log(line):
             return stage
 
     return None
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_PYTEST_PROGRESS_RE = re.compile(r"^[.FEsxX]+\s+\[\s*(\d+)%\]$")
+
+def setup_detail_from_log(line):
+    """One setup output line as readable text, "" when it has none."""
+
+    text = _ANSI_RE.sub("", line or "").replace("[OpenFlight]", "").strip()
+
+    if match := _PYTEST_PROGRESS_RE.match(text):
+        return f"{match.group(1)}% of tests done"
+
+    # Skip banner borders and rows of dots.
+    return text if re.search(r"\w", text) else ""

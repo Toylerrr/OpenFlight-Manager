@@ -1,8 +1,9 @@
 """Running child processes with the right environment."""
 
 import asyncio
+import codecs
 import os
-import subprocess
+import re
 
 from .paths import ROOT
 from .logs import log
@@ -50,41 +51,81 @@ def child_environment(**overrides):
 
     return env
 
-async def run_command(command, cwd=None, timeout=300):
-    """Execute a command asynchronously."""
+async def _output_lines(stream):
+    """Yield a process's output one line at a time, as it arrives.
+
+    Reads in chunks because progress output can go a long way without
+    a newline, which StreamReader.readline() refuses past 64 KB.
+    """
+
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    pending = ""
+
+    while chunk := await stream.read(65536):
+        pending += decoder.decode(chunk)
+        *lines, pending = re.split(r"\r\n|\r|\n", pending)
+
+        for line in lines:
+            yield line
+
+    if pending:
+        yield pending
+
+async def run_command(command, cwd=None, timeout=300, on_line=None):
+    """Execute a command asynchronously, logging its output live.
+
+    on_line, when given, is called with each output line.
+    """
 
     command = [str(arg) for arg in command]
 
     log("$ " + " ".join(command))
 
-    try:
-        result = await asyncio.to_thread(
-            subprocess.run,
-            command,
+    process = None
+
+    async def run():
+        nonlocal process
+
+        process = await asyncio.create_subprocess_exec(
+            *command,
             cwd=cwd or ROOT,
             env=child_environment(),
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            check=False,
-            timeout=timeout,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            stdin=asyncio.subprocess.DEVNULL,
         )
 
-        output = result.stdout or ""
+        output = []
 
-        for line in output.splitlines():
+        async for line in _output_lines(process.stdout):
+            output.append(line)
             log(line)
 
-        if result.returncode != 0:
-            log(f"Command failed: exit code {result.returncode}")
+            if on_line:
+                on_line(line)
 
-        return result.returncode == 0, output.splitlines()
+        return await process.wait(), output
 
-    except subprocess.TimeoutExpired:
+    try:
+        returncode, output = await asyncio.wait_for(run(), timeout)
+
+        if returncode != 0:
+            log(f"Command failed: exit code {returncode}")
+
+        return returncode == 0, output
+
+    except asyncio.TimeoutError:
         log("Command timed out.")
+
+        if process and process.returncode is None:
+            process.kill()
+
         return False, []
 
     except Exception as error:
         log(f"Command error: {error}")
+
+        if process and process.returncode is None:
+            process.kill()
+
         return False, []
