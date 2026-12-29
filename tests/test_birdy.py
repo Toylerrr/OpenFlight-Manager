@@ -115,12 +115,14 @@ def test_find_skips_this_pi_and_prefers_the_name(monkeypatch):
         return host if host in ("10.0.0.9", "10.0.0.20") else None
 
     monkeypatch.setattr(birdy, "_probe", probe)
-    monkeypatch.setattr(birdy, "_named_host", lambda: "10.0.0.20")
+    monkeypatch.setattr(birdy, "_named_hosts", lambda: {
+        "10.0.0.20": "openflight-birdy.local",
+    })
     monkeypatch.setattr(birdy, "own_networks", lambda: [
         (ipaddress.ip_address("10.0.0.5"), ipaddress.ip_network("10.0.0.0/24")),
     ])
 
-    assert birdy.find() == ["10.0.0.9:8080", "birdy.local:8080"]
+    assert birdy.find() == ["10.0.0.9:8080", "openflight-birdy.local:8080"]
     assert "10.0.0.5" not in asked
     assert len(asked) == 253
 

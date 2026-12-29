@@ -22,9 +22,9 @@ from .system_settings import _run_quiet
 
 PORT = 8080
 
-# Tried on top of the search, and kept instead of the number when it
+# Tried on top of the search, and kept instead of the number when one
 # matches: a name still works after the router hands out a new address.
-NAME = "birdy.local"
+NAMES = ("openflight-birdy.local", "birdy.local")
 
 # What a Birdy's /settings always holds. Other things answer on port
 # 8080 too, OpenFlight itself among them.
@@ -204,12 +204,19 @@ def _probe(host):
 
     return host
 
-def _named_host():
-    try:
-        return socket.gethostbyname(NAME)
+def _named_hosts():
+    """{address: name} for the usual names that exist here."""
 
-    except OSError:
-        return None
+    found = {}
+
+    for name in NAMES:
+        try:
+            found.setdefault(socket.gethostbyname(name), name)
+
+        except OSError:
+            continue
+
+    return found
 
 def find():
     """Addresses of every Birdy on this Pi's networks (a few seconds)."""
@@ -221,12 +228,8 @@ def find():
         str(host) for _own, network in networks for host in network.hosts()
     }
 
-    named = _named_host()
-
-    if named:
-        hosts.add(named)
-
-    hosts -= own
+    named = _named_hosts()
+    hosts = (hosts | named.keys()) - own
 
     if not hosts:
         return []
@@ -238,7 +241,7 @@ def find():
     log(f"Birdy: searched {len(hosts)} addresses, found "
         f"{', '.join(found) or 'none'}.")
 
-    return [f"{NAME if host == named else host}:{PORT}" for host in found]
+    return [f"{named.get(host, host)}:{PORT}" for host in found]
 
 # ============================================================
 # Placement checks
