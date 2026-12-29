@@ -24,8 +24,8 @@ from .logs import log
 
 PORT = 8080
 
-# Tried on top of the search, and kept instead of the number when one
-# matches: a name still works after the router hands out a new address.
+# Guesses for a Birdy too old to announce its name. Any name works: the
+# search finds a Birdy by its answer, never by what it is called.
 NAMES = ("openflight-birdy.local", "birdy.local")
 
 # What a Birdy's /settings always holds. Other things answer on port
@@ -221,12 +221,12 @@ def _probe(host):
 
     return host
 
-def _named_hosts():
-    """{address: name} for the usual names that exist here."""
+def _named_hosts(names):
+    """{address: name} for those names that this Pi can look up."""
 
     found = {}
 
-    for name in NAMES:
+    for name in names:
         try:
             found.setdefault(socket.gethostbyname(name), name)
 
@@ -236,24 +236,28 @@ def _named_hosts():
     return found
 
 def _announced():
-    """Addresses that call themselves a Birdy on the network (mDNS)."""
+    """{address: name} of what calls itself a Birdy here (mDNS)."""
 
     try:
         from zeroconf import ServiceBrowser, Zeroconf
 
     except ImportError:  # not there on Python before 3.11
-        return set()
+        return {}
 
-    found = set()
+    found = {}
 
     class Listener:
         def add_service(self, network, kind, name):
             service = network.get_service_info(kind, name, 1000)
-            found.update(
-                address for address in
-                (service.parsed_addresses() if service else [])
-                if ":" not in address
-            )
+
+            if service is None:
+                return
+
+            host = str(service.server or "").rstrip(".").lower()
+
+            for address in service.parsed_addresses():
+                if ":" not in address:
+                    found[address] = host
 
         def update_service(self, *_args):
             pass
@@ -265,7 +269,7 @@ def _announced():
         network = Zeroconf()
 
     except OSError:  # no network at all
-        return set()
+        return {}
 
     try:
         ServiceBrowser(network, "_birdy._tcp.local.", Listener())
@@ -274,7 +278,7 @@ def _announced():
     finally:
         network.close()
 
-    return set(found)
+    return dict(found)
 
 def find():
     """Addresses of every Birdy on this Pi's networks (a few seconds)."""
@@ -286,8 +290,14 @@ def find():
         str(host) for _own, network in networks for host in network.hosts()
     }
 
-    named = _named_hosts()
-    hosts = (hosts | named.keys() | _announced()) - own
+    announced = _announced()
+
+    # A name is kept instead of the number when it leads to the same
+    # place: it still works after the router hands out a new address.
+    named = _named_hosts([
+        name for name in announced.values() if clean_address(name)
+    ] + list(NAMES))
+    hosts = (hosts | named.keys() | announced.keys()) - own
 
     if not hosts:
         return []

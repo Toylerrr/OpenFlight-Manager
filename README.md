@@ -163,7 +163,7 @@ For places without Wi-Fi, such as a driving range, the Pi can make its own netwo
 - The pairing key is in `~/.openflight/config/birdy-keys.json`, readable only by your user, and never in exports. Wi-Fi passwords go to Birdy encrypted, and only if it shows the certificate seen while pairing.
 - Birdy's camera is only used while this section is open. It goes back to sleep by itself some time after you leave.
 - Birdy also works on its own, from its own page, without the Manager or OpenFlight. Its putts are not sent to OpenFlight yet.
-- The search looks for Birdy on port 8080 of every address on the Pi's own networks (at most 254 per network). The address found stays with this rig and is not part of profiles.
+- Birdy can have any name on the network. The search listens for its announcement (`_birdy._tcp`) and looks on port 8080 of every address on the Pi's own networks (at most 254 per network). The address found stays with this rig and is not part of profiles.
 
 ### Profiles
 

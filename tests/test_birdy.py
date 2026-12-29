@@ -105,23 +105,33 @@ def test_own_networks(monkeypatch):
     assert birdy.own_networks() == []
 
 
-def test_find_skips_this_pi_and_prefers_the_name(monkeypatch):
+def test_find_works_whatever_birdy_is_called(monkeypatch):
     asked = []
+    birdys = ("10.0.0.9", "10.0.0.20", "10.0.0.30")
 
     def probe(host):
         asked.append(host)
-        return host if host in ("10.0.0.9", "10.0.0.20") else None
+        return host if host in birdys else None
+
+    def look_up(name):
+        if name == "ah-openflight-birdy.local":
+            return "10.0.0.20"
+        raise OSError("unknown name")
 
     monkeypatch.setattr(birdy, "_probe", probe)
-    monkeypatch.setattr(birdy, "_named_hosts", lambda: {
-        "10.0.0.20": "openflight-birdy.local",
+    monkeypatch.setattr(birdy.socket, "gethostbyname", look_up)
+    monkeypatch.setattr(birdy, "_announced", lambda: {
+        "10.0.0.20": "ah-openflight-birdy.local",
+        "10.0.0.30": "not-looked-up.local",
     })
-    monkeypatch.setattr(birdy, "_announced", lambda: {"10.0.0.9"})
     monkeypatch.setattr(birdy, "own_networks", lambda: [
         (ipaddress.ip_address("10.0.0.5"), ipaddress.ip_network("10.0.0.0/24")),
     ])
 
-    assert birdy.find() == ["10.0.0.9:8080", "openflight-birdy.local:8080"]
+    # By name where that works, else by number, announced or not.
+    assert birdy.find() == [
+        "10.0.0.9:8080", "ah-openflight-birdy.local:8080", "10.0.0.30:8080",
+    ]
     assert "10.0.0.5" not in asked
     assert len(asked) == 253
 
