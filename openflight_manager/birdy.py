@@ -12,12 +12,14 @@ import ipaddress
 import json
 import re
 import socket
+import subprocess
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from time import sleep
 
+from . import execution
 from .config import save_settings, settings
 from .logs import log
-from .system_settings import _run_quiet
 
 
 PORT = 8080
@@ -44,6 +46,8 @@ _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 class BirdyError(Exception):
     """The Birdy did not answer, or something else did."""
+
+    status = None   # the HTTP status, when there was one
 
 
 # ============================================================
@@ -92,7 +96,9 @@ def _ask(target, path, body=None):
             answer = json.loads(reply.read(MAX_REPLY))
 
     except Exception as error:  # HTTP, socket and decoding errors alike
-        raise BirdyError(f"{type(error).__name__}: {error}") from error
+        problem = BirdyError(f"{type(error).__name__}: {error}")
+        problem.status = getattr(error, "code", None)
+        raise problem from error
 
     if not isinstance(answer, dict):
         raise BirdyError("unexpected answer")
@@ -161,13 +167,24 @@ def picture(target, path):
 # Finding it
 # ============================================================
 
+def _ip_addresses():
+    """What `ip` says about this Pi's addresses, as JSON text."""
+
+    try:
+        return subprocess.run(
+            ["ip", "-j", "-4", "addr", "show", "up"], text=True,
+            capture_output=True, timeout=10,
+            env=execution.child_environment(),
+        ).stdout
+
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
 def own_networks():
     """[(own address, network)] for each network this Pi is on."""
 
-    ok, out = _run_quiet(["ip", "-j", "-4", "addr", "show", "up"], 10)
-
     try:
-        links = json.loads(out) if ok else []
+        links = json.loads(_ip_addresses())
 
     except ValueError:
         links = []
@@ -218,6 +235,47 @@ def _named_hosts():
 
     return found
 
+def _announced():
+    """Addresses that call themselves a Birdy on the network (mDNS)."""
+
+    try:
+        from zeroconf import ServiceBrowser, Zeroconf
+
+    except ImportError:  # not there on Python before 3.11
+        return set()
+
+    found = set()
+
+    class Listener:
+        def add_service(self, network, kind, name):
+            service = network.get_service_info(kind, name, 1000)
+            found.update(
+                address for address in
+                (service.parsed_addresses() if service else [])
+                if ":" not in address
+            )
+
+        def update_service(self, *_args):
+            pass
+
+        def remove_service(self, *_args):
+            pass
+
+    try:
+        network = Zeroconf()
+
+    except OSError:  # no network at all
+        return set()
+
+    try:
+        ServiceBrowser(network, "_birdy._tcp.local.", Listener())
+        sleep(1.5)
+
+    finally:
+        network.close()
+
+    return set(found)
+
 def find():
     """Addresses of every Birdy on this Pi's networks (a few seconds)."""
 
@@ -229,7 +287,7 @@ def find():
     }
 
     named = _named_hosts()
-    hosts = (hosts | named.keys()) - own
+    hosts = (hosts | named.keys() | _announced()) - own
 
     if not hosts:
         return []
